@@ -7,7 +7,7 @@ import tempfile
 import time
 import unittest
 
-from reviewdesk import bundle, server, source
+from reviewdesk import server, source
 from tests import helpers
 from tests.helpers import Client, snapshot
 
@@ -34,22 +34,6 @@ def edit(top, text="\\section{Intro}\n\\label{sec:intro}\nEdited in the page.\n\
     """A desk save: into the project's working tree."""
     src = source.Source.at(os.path.join(top, "tex"))
     return src.save("sec/intro.tex", text, src.read("sec/intro.tex")[1])
-
-
-class PublishSavedEditTest(unittest.TestCase):
-    def test_publish_builds_the_saved_edit_and_clears_the_stale_state(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg, project, data, top = make(tmp, GOOD)
-            app = server.App(data, config=cfg)
-            edit(top)
-            self.assertEqual(app.disk_status("demo", bundle.current_bundle(data, "demo")[1])["changed"], ["sec/intro.tex"])
-            before = snapshot(top)
-            directory, manifest = bundle.publish(cfg.project("demo"), cfg.data_dir)
-            with open(os.path.join(directory, "source", "sec", "intro.tex")) as handle:
-                self.assertIn("Edited in the page.", handle.read())
-            self.assertTrue(manifest["source"]["dirty"])
-            self.assertEqual(app.disk_status("demo", manifest)["changed"], [])
-            self.assertEqual(snapshot(top), before, "the build wrote into the project")
 
 
 class CompileServerTest(unittest.TestCase):

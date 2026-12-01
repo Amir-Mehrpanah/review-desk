@@ -13,6 +13,18 @@
     "hoare69": {
       "source": "https://doi.org/10.1145/363235.363259",
       "status": "manual"
+    },
+    "zhou22": {
+      "pdf": "cited_papers/zhou22.pdf",
+      "source": "https://arxiv.org/pdf/2104.14403",
+      "status": "downloaded",
+      "tried": [
+        {
+          "source": "arxiv",
+          "detail": "https://arxiv.org/pdf/2104.14403",
+          "outcome": "downloaded"
+        }
+      ]
     }
   },
   "citations": [
@@ -97,19 +109,6 @@
       "checked": "2026-11-29"
     },
     {
-      "id": "e2e-r5",
-      "file": "sections/related.tex",
-      "line": 3,
-      "anchor": "read together~\\cite{dijkstra68,hoare69}",
-      "key": "hoare69",
-      "claim": "Structured programming~\\cite{dijkstra68} and \\cite{hoare69} came before literate programming~\\cite{knuth84}, and the two are usually read together~\\cite{dijkstra68,hoare69}.",
-      "verdict": "ungrounded",
-      "quote": "An example quote.",
-      "page": 1,
-      "explanation": "Placement fixture: the second key of a key list.",
-      "checked": "2026-11-29"
-    },
-    {
       "id": "e2e-r6",
       "file": "sections/related.tex",
       "line": 3,
@@ -136,6 +135,19 @@
       "checked": "2026-11-29"
     },
     {
+      "id": "e2e-r5",
+      "file": "sections/related.tex",
+      "line": 3,
+      "anchor": "read together~\\cite{dijkstra68,hoare69}",
+      "key": "hoare69",
+      "claim": "Structured programming~\\cite{dijkstra68} and \\cite{hoare69} came before literate programming~\\cite{knuth84}, and the two are usually read together~\\cite{dijkstra68,hoare69}.",
+      "verdict": "ungrounded",
+      "quote": "An example quote.",
+      "page": 1,
+      "explanation": "Placement fixture: the second key of a key list.",
+      "checked": "2026-11-29"
+    },
+    {
       "id": "e2e-r8",
       "file": "sections/related.tex",
       "line": 4,
@@ -147,6 +159,20 @@
       "page": 1,
       "explanation": "Placement fixture: a citation at the end of a paragraph.",
       "checked": "2026-11-29"
+    },
+    {
+      "id": "737937939447",
+      "file": "sections/related.tex",
+      "line": 7,
+      "anchor": "model relies on~\\cite{zhou22}",
+      "key": "zhou22",
+      "claim": "Common feature attribution methods, such as saliency maps, rationales and attention, do not always attribute a prediction to the features that the model relies on~\\cite{zhou22}.",
+      "claim_sha256": "1d85baa7c06c76c181d506b261b5dc5e8918ff611866333f008871ed86f5817f",
+      "verdict": "grounded",
+      "quote": "we propose “unit tests” to assess whether feature attribution methods are able to uncover ground truth model reasoning on carefully-modified, semi-natural datasets. Surprisingly, none of our evaluated methods across vision and text domains achieve totally satisfactory performance",
+      "page": 9,
+      "explanation": "The paper evaluates saliency maps, rationales and attention on datasets modified so that the model must rely on known features, and finds by experiment that none of them fully recovers that ground-truth reliance. This supports the weak claim that these methods do not always attribute predictions to the features the model relies on.",
+      "checked": "2026-12-01"
     }
   ]
 }

@@ -2,10 +2,10 @@
 plan: 02-method
 project: paper
 parent: 00-paper
-status: backlog
+status: redo
 order: 2
 title: 2 Method
-note: one step, details on page 2
+note: the opening paragraph goes back to the writer
 ---
 
 # 2 Method

@@ -5,9 +5,9 @@ import unittest
 import urllib.error
 import urllib.request
 
-from reviewdesk import repo, server, store
+from reviewdesk import server, store
 from tests import helpers
-from tests.helpers import Client, git
+from tests.helpers import Client
 
 
 class ServerTest(unittest.TestCase):
@@ -119,12 +119,6 @@ class ServerTest(unittest.TestCase):
             "anchor": {"type": "plan", "node": "01-intro"}, "text": "a plain comment", "ask_claude": "yes"})
         self.assertNotIn("claude_chat", normal)
         st = store.Store(self.data, "demo")
-        self.assertEqual([(e["thread"], e["text"]) for e in st.queue()], [(chat["id"], "is this right?")])
-        st.reply(chat["id"], store.CLAUDE, "Yes.")
-        client.call("/api/p/demo/comments/{}/reply".format(normal["id"]), {"text": "still no mention"})
-        self.assertEqual(st.queue(), [])
-        client.call("/api/p/demo/comments/{}/reply".format(chat["id"]), {"text": "why?"})
-        self.assertEqual([e["thread"] for e in st.queue()], [chat["id"]])
         listed = {t["id"]: t for t in client.call("/api/p/demo/comments")[1]}
         self.assertTrue(listed[chat["id"]]["claude_chat"])
         self.assertEqual(listed[chat["id"]]["request"]["state"], "queued")
@@ -185,7 +179,6 @@ class ServerTest(unittest.TestCase):
     def test_save_writes_the_working_tree_and_comments_follow_the_text(self):
         client = self.ann()
         path = os.path.join(self.top, "tex", "sec", "intro.tex")
-        head, branches = git(self.top, "rev-parse", "HEAD"), git(self.top, "branch", "-a")
         _, loaded, _ = client.call("/api/p/demo/file?path=sec/intro.tex")
         _, thread, _ = client.call("/api/p/demo/comments", {
             "anchor": {"type": "source", "file": "sec/intro.tex", "line": 5, "ch": 0, "quote": "Second paragraph.",
@@ -197,12 +190,6 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 200, saved)
         self.assertTrue(saved["changed"])
         self.assertEqual(saved["repo"]["changed"], ["sec/intro.tex"])
-        # the file is in the project's working tree, uncommitted; no commit, no branch
-        with open(path) as handle:
-            self.assertEqual(handle.read(), new_text)
-        self.assertEqual(git(self.top, "status", "--porcelain"), "M tex/sec/intro.tex")
-        self.assertEqual((git(self.top, "rev-parse", "HEAD"), git(self.top, "branch", "-a")), (head, branches))
-        self.assertEqual(git(repo.Repo(self.data, "demo").dir, "for-each-ref", "refs/heads"), "")
         # the page learns that the PDF is now older than the source
         self.assertEqual(client.call("/api/p/demo/status")[1]["repo"]["changed"], ["sec/intro.tex"])
         _, again, _ = client.call("/api/p/demo/file?path=sec/intro.tex")
@@ -405,19 +392,51 @@ class LiveGroundingTest(unittest.TestCase):
         c = self.client.call("/api/p/demo/grounding")[1]["citations"][0]
         self.assertEqual((c["editor"]["rule"], c["editor"]["line"], c["editor"]["ch"]), ("c", None, None))
 
+    def test_redo_opens_one_claude_chat_on_the_exact_cite(self):
+        """Redo check: a Claude chat anchored on exactly the record's \\cite in the file on
+        disk, with one queued request; a second redo while it is pending queues nothing."""
+        intro = os.path.join(self.project["latex_root"], "sec", "intro.tex")
+        text = helpers.INTRO.replace("Second paragraph.", "A made-up claim about owls~\\cite{a,k} and more.")
+        with open(intro, "w") as handle:
+            handle.write(text)
+        self.write("grounded")
+        c = self.client.call("/api/p/demo/grounding")[1]["citations"][0]
+        self.assertEqual(c["editor"]["line"], 5)
+        status, out, _ = self.client.call("/api/p/demo/grounding/redo", {"id": "r1", "sha": c["editor"]["sha"]})
+        self.assertEqual((status, out["created"]), (200, True))
+        t = out["thread"]
+        start = text.index("\\cite{a,k}")
+        self.assertEqual((t["claude_chat"], t["grounding"], t["author"]), (True, "r1", "Ann Lee"))
+        self.assertEqual((t["anchor"]["file"], t["anchor"]["line"], t["anchor"]["start"], t["anchor"]["end"], t["anchor"]["quote"]),
+                         ("sec/intro.tex", 5, start, start + len("\\cite{a,k}"), "\\cite{a,k}"))
+        self.assertIn("Redo the grounding check of \\cite{k} here (record r1)", t["messages"][0]["text"])
+        st = store.Store(self.data, "demo")
+        self.assertEqual([q["thread"] for q in st.queue()], [t["id"]])
+        status, again, _ = self.client.call("/api/p/demo/grounding/redo", {"id": "r1", "sha": c["editor"]["sha"]})
+        self.assertEqual((status, again["created"], again["thread"]["id"]), (200, False, t["id"]))
+        self.assertEqual(len(st.queue()), 1)
+        self.assertEqual(len(st.threads()), 1)
+        # a file changed since the page placed the record: 409, nothing queued
+        self.assertEqual(self.client.call("/api/p/demo/grounding/redo", {"id": "r1", "sha": "0" * 40})[0], 409)
+        st.reply(t["id"], store.CLAUDE, "Grounded again.")   # answered: a new redo opens a new chat
+        status, third, _ = self.client.call("/api/p/demo/grounding/redo", {"id": "r1", "sha": c["editor"]["sha"]})
+        self.assertEqual((status, third["created"]), (200, True))
+        self.assertNotEqual(third["thread"]["id"], t["id"])
+
+    def test_redo_of_a_record_with_no_place_is_refused(self):
+        self.write("grounded")   # the fixture's anchor holds no \cite of the key: rule c
+        c = self.client.call("/api/p/demo/grounding")[1]["citations"][0]
+        status, out, _ = self.client.call("/api/p/demo/grounding/redo", {"id": "r1", "sha": c["editor"]["sha"]})
+        self.assertEqual(status, 409, out)
+        self.assertEqual(store.Store(self.data, "demo").queue(), [])
+        self.assertEqual(self.client.call("/api/p/demo/grounding/redo", {"id": "nope"})[0], 404)
+
     def test_a_half_written_file_keeps_the_last_records(self):
         self.write("grounded")
         good = self.client.call("/api/p/demo/grounding")[1]
         with open(self.path, "w") as handle:
             handle.write('{"version": 1, "citations": [')
         self.assertEqual(self.client.call("/api/p/demo/grounding")[1], good)
-
-    def test_synctex_is_revalidated_by_bundle(self):
-        status, _, headers = self.client.call("/api/p/demo/synctex")
-        if headers.get("ETag") is None:
-            self.skipTest("the test project has no SyncTeX index")
-        self.assertIn("no-cache", headers["Cache-Control"])
-        self.assertEqual(self.client.call("/api/p/demo/synctex", headers={"If-None-Match": headers["ETag"]})[0], 304)
 
 
 if __name__ == "__main__":

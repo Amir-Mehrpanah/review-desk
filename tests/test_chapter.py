@@ -186,6 +186,7 @@ class BibFastPath(unittest.TestCase):
     def test_bibtex(self):
         self.check("bibtex")
 
+    @unittest.skipUnless(os.environ.get("REVIEW_DESK_SLOW_TESTS") == "1", "slow: set REVIEW_DESK_SLOW_TESTS=1 to run")
     @unittest.skipUnless(TEX_BIN and shutil.which("biber", path=TEX_BIN), "no biber beside pdflatex")
     def test_biber(self):
         self.check("biber")

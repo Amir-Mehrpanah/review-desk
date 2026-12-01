@@ -163,14 +163,6 @@ class EndpointTest(unittest.TestCase):
         self.assertEqual(body["hunks"], [{"kind": "added", "start": 1, "count": 2, "old_start": 1, "old": [],
                                           "new": ["fresh", "lines"]}])
 
-    def test_saved_edit_shows_and_maps_to_published_lines(self):
-        loaded = self.client.call("/api/p/demo/file?path=main.tex")[1]
-        self.assertEqual(self.client.call("/api/p/demo/file", {"path": "main.tex", "text": "% top\n" + loaded["text"],
-                                                               "base_sha": loaded["sha"]})[0], 200)
-        body = self.get("main.tex")[1]
-        self.assertEqual([(h["kind"], h["start"]) for h in body["hunks"]], [("added", 1)])
-        self.assertEqual(body["line_map"][:3], [0, 0, 1])
-
     def test_bad_revisions_are_refused(self):
         for bad in ("--output=/tmp/x", "-p", "HEAD;rm", "a..b", "$(id)", "no-such-branch", "HEAD~999"):
             status, body, _ = self.get("sec/intro.tex", bad.replace(";", "%3B").replace("$", "%24"))

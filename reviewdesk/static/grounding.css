@@ -34,6 +34,9 @@
 .gr-badge.gr-stale { background: var(--gr-stale); color: var(--panel); }
 .gr-stale-note { color: var(--warn); font-weight: 600; }
 .gr-accepted { font-weight: 600; }
+.gr-redo { display: inline-flex; align-items: center; gap: 4px; margin-top: 4px; }
+.gr-redo svg { flex: 0 0 auto; }
+.gr-redo.pending { border-color: var(--accent); }
 
 /* the citation hover card (js/citehover.js) */
 .cite-card .cite-title { font-weight: 600; }

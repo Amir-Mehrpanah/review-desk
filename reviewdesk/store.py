@@ -90,19 +90,39 @@ class Store:
         anchor = clean_anchor(anchor)
         text = _clean_text(text)
         with self._locked():
-            thread = {
-                "id": util.new_id("c"),
-                "project": self.project,
-                "status": "open",
-                "author": author,
-                "created": util.now(),
-                "anchor": anchor,
-                "messages": [],
-            }
-            if claude_chat:
-                thread["claude_chat"] = True
-            self._append(thread, author, text)
+            return self._new_thread(author, anchor, text, claude_chat)
+
+    def _new_thread(self, author, anchor, text, claude_chat, extra=None):
+        thread = {
+            "id": util.new_id("c"),
+            "project": self.project,
+            "status": "open",
+            "author": author,
+            "created": util.now(),
+            "anchor": anchor,
+            "messages": [],
+        }
+        if claude_chat:
+            thread["claude_chat"] = True
+        thread.update(extra or {})
+        self._append(thread, author, text)
         return thread
+
+    def redo_grounding(self, author, anchor, text, record_id):
+        """Ask Claude to ground citation record `record_id` again: a Claude chat
+        on `anchor` (its \\cite) whose thread carries `grounding: record_id`.
+        While such an open chat has a request queued or being worked on, that
+        thread is returned instead and nothing is queued. -> (thread, created)"""
+        anchor = clean_anchor(anchor)
+        text = _clean_text(text)
+        record_id = str(record_id)
+        with self._locked():
+            pending = self.requests()
+            for thread in self.threads():
+                if (thread.get("grounding") == record_id and thread.get("claude_chat") and
+                        thread["status"] == "open" and thread["id"] in pending):
+                    return thread, False
+            return self._new_thread(author, anchor, text, True, {"grounding": record_id}), True
 
     def reply(self, thread_id, author, text):
         text = _clean_text(text)

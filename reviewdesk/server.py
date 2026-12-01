@@ -343,6 +343,8 @@ class Handler(BaseHTTPRequestHandler):
             if get and what == "grounding" and not rest:   # live grounding (App.grounding)
                 stamp, data = self.app.grounding(project, directory, manifest)
                 return self.send_json(dict(data, stamp=stamp))
+            if post and what == "grounding" and rest == ["redo"]:   # redo a grounding check
+                return self.redo_grounding(project, directory, manifest, user)
             if get and what == "live" and not rest:   # the page's cheap poll: a new bundle, new grounding records, a new HEAD
                 source = self.app.source(project)   # head: a commit outside the desk moves the diff base
                 # files: each source file's blob id in the working tree now, so the editor
@@ -626,6 +628,42 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(409, "{}: {}; reload it and select the text again".format(path, error))
         store.Store(self.app.data_dir, project).put_blob(text)
         return made
+
+    def redo_grounding(self, project, directory, manifest, user):
+        """{"id": record id, "sha": the blob id of the file the page placed the record
+        in}: a Claude chat anchored on exactly that record's \\cite in the file on
+        disk (its `editor` place: the live \\cite on its line ending at its column),
+        asking for a new grounding check. A record with no place, or a file that
+        changed since the page placed it: 409, nothing guessed. While a request of an
+        earlier redo of the record is pending, that thread instead.
+        -> {"thread", "created"}"""
+        body = self.read_json()
+        record_id = str(body.get("id") or "")
+        if not record_id:
+            raise HttpError(400, "the record id is required")
+        records = self.app.grounding(project, directory, manifest)[1]["citations"]
+        record = next((c for c in records if c.get("id") == record_id), None)
+        if record is None:
+            raise HttpError(404, "no grounding record " + record_id)
+        place = record.get("editor") or {}
+        if place.get("line") is None:
+            raise HttpError(409, "citation {} has no exact place in {} on disk ({}); nothing to anchor the request on".format(
+                record["key"], record["file"], place.get("stale_reason") or "not placed"))
+        text, sha, _ = self.app.file_text(project, manifest, directory, record["file"])
+        if place.get("sha") != sha or str(body.get("sha") or "") != sha:
+            raise HttpError(409, "{} changed on disk since the citation was placed: reload it and try again".format(record["file"]))
+        cites = [c for c in grounding_mod.live_cites(text) if c["line"] == place["line"] and c["ch"] == place["ch"]]
+        if len(cites) != 1:
+            raise HttpError(409, "no \\cite ends at {}:{} column {}".format(record["file"], place["line"], place["ch"]))
+        start, end = cites[0]["start"], cites[0]["end"]
+        line_start = text.rfind("\n", 0, start) + 1
+        made = anchor.make(text, record["file"], place["line"], place["line"], text[start:end], start - line_start)
+        st = store.Store(self.app.data_dir, project)
+        st.put_blob(text)
+        request = ("Redo the grounding check of \\cite{{{}}} here (record {}): ground it again against the "
+                   "sentence as it reads now, with the citation-grounding skill.").format(record["key"], record_id)
+        thread, created = st.redo_grounding(user.name, made, request, record_id)
+        return self.send_json({"thread": thread, "created": created})
 
     def angles(self, project, rest, user):
         st = store.Store(self.app.data_dir, project)

@@ -1530,7 +1530,14 @@ async function boot() {
   // selection comment: an icon above a selection in the editor or the PDF opens the composer
   window.reviewDesk.selComment = new SelComment({ cm, pdf, S, compose });
   // grounding: citation verdict icons in the PDF and the editor (grounding.js)
-  groundingMarks = new Grounding({ cm, pdf, S, api, curLineOf });
+  // redo: a Claude chat on the record's \cite asking for a new check (or the pending one), opened in the comments pane
+  const openThread = (id) => { ensureDetail(); select({ kind: 'thread', id }, { stay: true }); };
+  groundingMarks = new Grounding({ cm, pdf, S, api, curLineOf, openThread,
+    redo: async (c) => {
+      const out = await act('grounding/redo', { id: c.id, sha: c.editor && c.editor.sha });
+      if (out) { openThread(out.thread.id); say(out.created ? 'Asked Claude for a new grounding check' : 'A new grounding check is already asked for'); }
+      return out;
+    } });
   citeHover = new CiteHover({ pdf, S, api });   // the citation hover card
   window.reviewDesk.citeHover = citeHover;
   // comment highlights: a source comment's text highlighted; hover shows the thread, a click opens it

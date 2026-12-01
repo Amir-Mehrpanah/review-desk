@@ -11,12 +11,17 @@
 //   in the file on disk), right after its \cite. Nothing is searched for here.
 // Both places follow grounding.py's find_cite rules; a record with no place has no icon.
 // Green shield grounded, yellow warning partial, red danger ungrounded or unavailable;
-// a stale record (its claim changed since the check) is greyed. Hover or focus opens a
-// popover with verdict, claim, quote and page, explanation and date. A toolbar toggle
-// hides the icons; the choice is kept per browser (`rd-grounding`).
+// a stale record (its claim changed since the check) is greyed. Holding the pointer on an
+// icon for DELAY ms (like citehover.js), keyboard focus or a click opens a popover with
+// verdict, claim, quote and page, explanation and date; it stays while the pointer or
+// focus is in it. Its "Redo check" button asks Claude to ground the citation again
+// (app.redo: a Claude chat on exactly the record's \cite in the file on disk, opened in
+// the comments pane); while such a request is pending the button opens that thread. A
+// toolbar toggle hides the icons; the choice is kept per browser (`rd-grounding`).
 import { h } from './dom.js';
 
 const KEY = 'rd-grounding';
+const DELAY = 2000;    // ms the pointer stays on an icon before its popover opens
 const SIZE = 9;        // icon size in PDF points (at least 12 px)
 const VERDICT = {
   grounded: { label: 'Grounded', icon: 'shield' }, partial: { label: 'Partly grounded', icon: 'warning' },
@@ -29,10 +34,12 @@ const PATHS = {
            '<path stroke="#1d1d1b" stroke-width="2.4" stroke-linecap="round" d="M12 9.5v5M12 17.8v.1"/>',
   danger: '<path fill="currentColor" d="M8 2h8l6 6v8l-6 6H8l-6-6V8z"/>' +
           '<path stroke="#fff" stroke-width="2.4" stroke-linecap="round" d="M12 7v6.5M12 16.8v.1"/>',
+  redo: '<path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" ' +
+        'd="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5"/>',
 };
 const svg = (kind) => `<svg viewBox="0 0 24 24" width="100%" height="100%" aria-hidden="true" focusable="false">${PATHS[kind]}</svg>`;
 
-// app: {cm, pdf, S, api}
+// app: {cm, pdf, S, api, redo(record) -> promise, openThread(id)}
 export class Grounding {
   constructor(app) {
     this.app = app;
@@ -46,9 +53,10 @@ export class Grounding {
       this.button.setAttribute('aria-pressed', String(this.on));
       this.button.addEventListener('click', () => this.toggle());
     }
-    this.pop = h('div', { id: 'gr-pop', class: 'gr-pop', role: 'tooltip', hidden: true });
+    this.pop = h('div', { id: 'gr-pop', class: 'gr-pop', role: 'dialog', 'aria-label': 'Citation grounding', hidden: true });
     this.pop.addEventListener('mouseenter', () => clearTimeout(this.hideTimer));
     this.pop.addEventListener('mouseleave', () => this.hideSoon());
+    this.pop.addEventListener('focusout', (ev) => { if (!this.pop.contains(ev.relatedTarget) && ev.relatedTarget !== this.popFor) this.hideSoon(); });
     document.body.append(this.pop);
     document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && !this.pop.hidden) this.hidePop(); });
     const { cm, pdf } = app;
@@ -87,10 +95,19 @@ export class Grounding {
       dataset: { id: c.id || '', key: c.key, verdict: c.verdict, stale: c.stale ? 'true' : 'false' }, ...extra });
     if (tag === 'button') el.type = 'button';
     el.innerHTML = svg(v.icon);
-    el.addEventListener('mouseenter', () => this.showPop(c, el));
-    el.addEventListener('mouseleave', () => this.hideSoon());
+    el.addEventListener('mouseenter', () => {
+      clearTimeout(this.hideTimer);
+      if (this.popFor === el && !this.pop.hidden) return;
+      clearTimeout(this.showTimer);
+      this.showTimer = setTimeout(() => { if (el.isConnected && el.matches(':hover')) this.showPop(c, el); }, DELAY);
+    });
+    el.addEventListener('mouseleave', () => { clearTimeout(this.showTimer); this.hideSoon(); });
     el.addEventListener('focus', () => this.showPop(c, el));
-    el.addEventListener('blur', () => this.hideSoon());
+    el.addEventListener('blur', (ev) => { if (!this.pop.contains(ev.relatedTarget)) this.hideSoon(); });
+    el.addEventListener('keydown', (ev) => {   // Tab from the icon goes into its popover (its buttons)
+      const first = this.popFor === el && !this.pop.hidden && this.pop.querySelector('button:not([disabled])');
+      if (ev.key === 'Tab' && !ev.shiftKey && first) { ev.preventDefault(); first.focus(); }
+    });
     el.addEventListener('mousedown', (ev) => ev.stopPropagation());
     el.addEventListener('click', (ev) => { ev.stopPropagation(); this.showPop(c, el); });
     el.addEventListener('dblclick', (ev) => ev.stopPropagation());
@@ -100,6 +117,7 @@ export class Grounding {
   // ---- popover ----
   showPop(c, el) {
     clearTimeout(this.hideTimer);
+    clearTimeout(this.showTimer);
     const v = VERDICT[c.verdict] || VERDICT.unavailable;
     const quote = c.quote ? h('blockquote', { class: 'gr-quote' }, c.quote, c.page ? h('span', { class: 'muted' }, ` (p. ${c.page})`) : null) : null;
     this.pop.replaceChildren(...[
@@ -113,7 +131,9 @@ export class Grounding {
       c.accepted ? h('p', { class: 'gr-accepted' }, `Accepted as supported by ${c.accepted.by} on ${c.accepted.date}` +
         (c.assessed ? ` (the check judged it ${VERDICT[c.assessed] ? VERDICT[c.assessed].label.toLowerCase() : c.assessed})` : '') + '.') : null,
       c.explanation ? h('p', {}, c.explanation) : null,
-      c.checked ? h('p', { class: 'muted small' }, `Checked ${c.checked}`) : null].filter(Boolean));
+      c.checked ? h('p', { class: 'muted small' }, `Checked ${c.checked}`) : null,
+      this.redoButton(c)].filter(Boolean));
+    this.popFor = el;
     this.pop.hidden = false;
     for (const other of document.querySelectorAll('[aria-describedby="gr-pop"]')) other.removeAttribute('aria-describedby');
     el.setAttribute('aria-describedby', 'gr-pop');
@@ -122,10 +142,50 @@ export class Grounding {
     this.pop.style.top = (r.bottom + ht + 6 < window.innerHeight ? r.bottom + 4 : Math.max(4, r.top - ht - 4)) + 'px';
   }
 
-  hideSoon() { clearTimeout(this.hideTimer); this.hideTimer = setTimeout(() => this.hidePop(), 250); }
+  // An open Claude chat of an earlier redo of record `c` whose request is queued or being
+  // worked on (the comments as last fetched), else null.
+  pendingRedo(c) {
+    return (this.app.S.threads || []).find((t) => c.id && t.grounding === c.id && t.claude_chat &&
+      t.status === 'open' && t.request) || null;
+  }
+
+  // "Redo check": a Claude chat on the record's \cite asking for a new check; disabled
+  // (the reason in its title) when the record has no exact place in the file on disk.
+  redoButton(c) {
+    const pending = this.pendingRedo(c);
+    const e = c.editor;
+    const reason = !c.id ? 'This record has no id to name in the request.'
+      : !e || e.line == null ? `No exact place of this \cite in ${c.file} on disk (${(e && e.stale_reason) || 'not placed'}): nothing to anchor the request on.`
+      : '';
+    const label = pending ? `Redo ${pending.request.state === 'working' ? 'in progress' : 'queued'}: open thread` : 'Redo check';
+    const b = h('button', { type: 'button', class: 'gr-redo' + (pending ? ' pending' : ''),
+      title: pending ? 'A new grounding check of this citation is already asked for; open its thread'
+        : reason || 'Ask Claude to ground this citation again; the request opens as a chat in the comments pane',
+      ...(reason && !pending ? { disabled: true } : {}) });
+    b.innerHTML = svg('redo').replace('width="100%" height="100%"', 'width="14" height="14"');
+    b.append(' ' + label);
+    b.addEventListener('click', async () => {
+      if (pending) { this.hidePop(); this.app.openThread(pending.id); return; }
+      b.disabled = true;
+      const out = await this.app.redo(c);
+      if (out) this.hidePop(); else b.disabled = false;
+    });
+    return b;
+  }
+
+  // hidden after 250 ms unless the pointer or the focus is in the popover by then
+  hideSoon() {
+    clearTimeout(this.hideTimer);
+    this.hideTimer = setTimeout(() => {
+      if (this.pop.matches(':hover') || this.pop.contains(document.activeElement)) return;
+      this.hidePop();
+    }, 250);
+  }
 
   hidePop() {
     clearTimeout(this.hideTimer);
+    clearTimeout(this.showTimer);
+    this.popFor = null;
     this.pop.hidden = true;
     for (const el of document.querySelectorAll('[aria-describedby="gr-pop"]')) el.removeAttribute('aria-describedby');
   }

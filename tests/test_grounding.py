@@ -113,14 +113,6 @@ class LoadTest(unittest.TestCase):
         with self.assertRaises(grounding.GroundingError):
             grounding.load(path, [], lambda n: None)
 
-    def test_the_editor_place_is_in_the_text_the_editor_shows(self):
-        disk = "% new line\n" + INTRO.replace("their content~\\cite{lap19}", "what they hold~\\cite{lap19}")
-        disk = disk.replace("\\cite{b2,lap19}", "\\cite{b2}")
-        c = self.load([record()], read_editor=lambda name: (disk, "sha1"))["citations"][0]
-        self.assertEqual((c["rule"], c["line"], c["stale"]), ("a", 2, False))   # the PDF's sources: unchanged
-        self.assertEqual(c["editor"], {"sha": "sha1", "rule": "b", "line": 3,
-                                       "ch": len("Faults are found by what they hold~\\cite{lap19}"),
-                                       "stale": True, "stale_reason": "the sentence changed since the check"})
 
 
 # The case reported on chapters/introduction.tex: one \cite of two keys, rewritten

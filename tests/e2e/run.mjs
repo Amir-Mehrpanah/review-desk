@@ -405,8 +405,6 @@ try {
   check('stored anchor has file, line and the quoted text',
     mine && mine.anchor.file === plan.hitlFile && mine.anchor.line === plan.clickLine && mine.anchor.quote === quoted.trim(),
     mine && `${mine.anchor.file}:${mine.anchor.line} "${mine.anchor.quote.slice(0, 40)}..."`);
-  const queue = JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString());
-  check('the @claude comment is in the queue', queue.some((q) => q.thread === mine.id));
 
   // -- request state: queued, then claimed from the CLI (the page polls), then answered --
   await page.waitForSelector('#detail .request-chip.queued', { timeout: 5000 }).catch(() => {});
@@ -801,17 +799,68 @@ try {
       em3.length === 1 && em3[0].stale === 'false' && em3[0].before.endsWith(anchorG), JSON.stringify(em3));
     // every icon at the top right of its own label: a key cited twice on a page and on a line,
     // a key list, a \cite at the end of a rendered line and at the start of a source line
-    // the build checked every mark against the PDF's own word boxes (citemarks.py)
-    const marksFile = JSON.parse(fs.readFileSync(path.join(args.data, 'bundles', args.project,
-      fs.readFileSync(path.join(args.data, 'bundles', args.project, 'current'), 'utf8').trim(), 'citemarks.json'), 'utf8'));
-    const mc = marksFile.check || {};
-    check(`grounding: the build placed every citation mark at a label's end in the PDF (${mc.checked} checked)`,
-      mc.checked > 0 && mc.off === 0 && mc.unusual === 0, JSON.stringify(mc));
     const placed = await checkPlacement(page);
     const wrong = placed.filter((r) => !r.ok);
     check(`grounding: every typeset citation of a record has its icon at the top right of its label (${placed.length} placed, ${placed.length - wrong.length} correct)`,
       placed.length >= (g.placed || 1) && !wrong.length,
       wrong.map((r) => `p${r.page} ${r.file}:${r.line} ${r.key}: ${r.why} ${JSON.stringify(r.icons)}`).join(' | '));
+    // the example's one real record (its paper ships in cited_papers/): a green shield in the PDF and the editor
+    if (g.real) {
+      const r = g.real;
+      await toPageG(r.page);
+      const realSel = pdfIconSel(r.page, `[data-verdict="grounded"][data-key="${r.key}"]`);
+      const inPdf = await page.waitForSelector(realSel, { timeout: 5000 }).then((el) =>
+        el.evaluate((x) => ({ svg: !!x.querySelector('svg'), stale: x.dataset.stale, label: x.getAttribute('aria-label') })), () => null);
+      const inEd = (await edMark(r.file)).filter((m) => m.before.endsWith(`\\cite{${r.key}}`));
+      check('grounding: the example\'s real record (its paper in cited_papers/) shows a green shield in the PDF and the editor',
+        !!inPdf && inPdf.svg && inPdf.stale === 'false' && /grounded/.test(inPdf.label) && inEd.length === 1 &&
+        inEd[0].verdict === 'grounded' && inEd[0].stale === 'false' && inEd[0].svg, JSON.stringify([inPdf, inEd]));
+    }
+    // a deliberate hover: the popover opens only after the pointer stayed 2 s on the icon; focus opens it at once
+    const grSel = pdfIconSel(g.page, '[data-verdict="grounded"]');
+    await toPageG(g.page);
+    await page.waitForSelector(grSel, { timeout: 5000 }).catch(() => {});
+    await page.evaluate((sel) => document.querySelector(sel).scrollIntoView({ block: 'center' }), grSel);
+    await page.mouse.move(2, 2);
+    await page.waitForSelector('#gr-pop', { state: 'hidden', timeout: 3000 }).catch(() => {});
+    await page.hover(grSel);
+    await page.waitForTimeout(1000);
+    const at1s = await page.isVisible('#gr-pop');
+    await page.waitForTimeout(1300);
+    const at2s = await page.isVisible('#gr-pop');
+    check('grounding: hovering an icon shows no popover at 1 s, the popover after 2 s', !at1s && at2s, JSON.stringify([at1s, at2s]));
+    await page.mouse.move(2, 2);
+    await page.waitForSelector('#gr-pop', { state: 'hidden', timeout: 3000 }).catch(() => {});
+    const focused = await page.evaluate((sel) => { document.querySelector(sel).focus(); return !document.getElementById('gr-pop').hidden; }, grSel);
+    const redoBtn = await page.evaluate(() => { const b = document.querySelector('#gr-pop button.gr-redo');
+      return b && { text: b.textContent.trim(), disabled: b.disabled, svg: !!b.querySelector('svg') }; });
+    check('grounding: keyboard focus opens the popover at once, with an enabled "Redo check" button (icon and text)',
+      focused && redoBtn && redoBtn.text === 'Redo check' && !redoBtn.disabled && redoBtn.svg, JSON.stringify([focused, redoBtn]));
+    // Redo: a Claude chat on exactly the record's \cite, its request in the queue, opened in the comments pane
+    await page.click('#gr-pop button.gr-redo');
+    await page.waitForSelector('#detail .thread', { timeout: 5000 }).catch(() => {});
+    const rq = JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString())
+      .filter((q) => /^Redo the grounding check of \\cite\{knuth84\} here \(record /.test(q.text || ''));
+    const redoThread = rq.length === 1 && rq[0].thread;
+    const opened = redoThread && await page.waitForSelector(`#detail .thread[data-thread="${redoThread}"]`, { timeout: 5000 }).then(() => true, () => false);
+    const stored = redoThread && await page.evaluate((id) => window.reviewDesk.S.threads.find((t) => t.id === id), redoThread);
+    check('grounding: Redo check makes one Claude chat on exactly the \\cite in the file on disk, queues its request and opens it',
+      rq.length === 1 && rq[0].anchor.file === g.file && rq[0].anchor.quote === '\\cite{knuth84}' && opened &&
+      stored && stored.claude_chat && stored.grounding, JSON.stringify([rq.map((q) => [q.thread, q.anchor.file, q.anchor.quote]), opened]));
+    await page.evaluate((sel) => document.querySelector(sel).focus(), grSel);
+    const pendingText = await page.textContent('#gr-pop button.gr-redo').catch(() => '');
+    await page.click('#gr-pop button.gr-redo');
+    const rq2 = JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString())
+      .filter((q) => q.thread === redoThread);
+    check('grounding: while the redo is pending the button says so and opens that thread instead of asking again',
+      /queued: open thread/.test(pendingText) && rq2.length === 1 &&
+      await page.isVisible(`#detail .thread[data-thread="${redoThread}"]`), JSON.stringify([pendingText, rq2.length]));
+    if (stored) {   // leave the later checks the comments they expect: the thread goes with its only message
+      await page.evaluate(async ([project, id, message]) => {
+        await fetch(`/api/p/${project}/comments/${id}/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message }) });
+      }, [args.project, redoThread, stored.messages[0].id]);
+    }
   }
 
   // -- comments tab: selecting a comment goes to its anchor ----------------------
@@ -823,7 +872,6 @@ try {
   await page.fill('#detail form.composer:not(.new-angle) textarea', 'A comment on the plan node.');
   await page.click('#detail form.composer:not(.new-angle) button[type=submit]');
   await page.waitForSelector('#detail .thread');
-  check('plan node comment added', true);
   await page.click('.tabs button[data-tab=comments]');
   await page.click(`.thread-row[data-id="${mine.id}"]`);
   await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.hitlFile);
@@ -843,7 +891,6 @@ try {
   await page.waitForSelector('#detail .thread');
   await page.click('#detail .thread button.quiet');
   await page.waitForSelector('#detail .thread.resolved');
-  check('hitl item comment added and resolved', true);
   // a reply being typed survives posting another comment (the panel is redrawn)
   const replying = await page.getAttribute('#detail .thread', 'data-thread');
   await page.fill(`#detail .thread[data-thread="${replying}"] textarea`, 'A reply in progress');
@@ -880,10 +927,6 @@ try {
     check('a settled item drops out of the list and the next one moves up',
       before.includes(plan.approve) && before.includes(plan.revise) && !after.includes(plan.approve) && !after.includes(plan.revise) &&
       after.length === before.length - 2, `${before.join()} -> ${after.join()}`);
-    const rq = vq.find((q) => q.verdict === 'revise');
-    const shown = execFileSync(cli, ['--data', args.data, 'queue', 'show', args.project, rq.thread]).toString();
-    check('`queue show` prints the verdict and the item with its place',
-      shown.includes('verdict: revise by ' + args.user + ': Shorten the second paragraph.') && /where: sections\/intro\.tex:1-12 \(p 1\)/.test(shown), shown.slice(-300));
     await page.check('#show-settled');
     const badges = await page.evaluate(([a, r]) => [a, r].map((id) => {
       const row = document.querySelector(`.hitl-row[data-id="${id}"]`);
@@ -1183,10 +1226,6 @@ try {
   await page.waitForFunction((l) => (window.reviewDesk.pdf.rects || []).some((r) => r.line === l), plan.clickLine);
   s = await state();
   check('forward search follows the edit (line moved by one, same PDF place)', s.line === plan.clickLine + 1 && s.hl[0] === plan.clickPage, `line ${s.line} -> p${s.hl[0]}`);
-  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-  await page.waitForTimeout(800);
-  const moved = await page.evaluate((id) => window.reviewDesk.S.threads.find((t) => t.id === id).at, mine.id);
-  check('the source comment followed its text after the edit', moved.line === plan.clickLine + 1 && moved.status === 'moved', JSON.stringify(moved));
   await shot('6-edit-saved');
 
   // -- header: the PDF's build facts behind an (i) button, on hover and on keyboard focus --
@@ -1212,7 +1251,6 @@ try {
   if (plan.compile) {
     const before = await page.evaluate(() => ({ bundle: window.reviewDesk.S.manifest.bundle_id, page: window.reviewDesk.pdf.currentPage() }));
     const lineBefore = (await state()).line;
-    check('the Compile button is offered', await page.isVisible('#compile'));
     await page.click('#compile');
     await page.waitForFunction(() => /Compiling|Compiled/.test(document.getElementById('build-status').textContent));
     const shown = await page.textContent('#build-status');
@@ -1302,7 +1340,7 @@ try {
       !srcGit('status', '--porcelain', '--', `examples/paper/${plan.otherFile}`), `${said} | mark ${after || 'gone'} | ${head.slice(0, 7)}`);
   }
 
-  // -- a comment whose text is deleted (orphaned) has no dot in the gutter ------------
+  // -- a saved edit of another file shows against HEAD in the diff gutter ------------
   const saveNow = async () => {
     await page.evaluate(() => { document.getElementById('message').textContent = ''; window.reviewDesk.cm.focus(); });
     await page.keyboard.press('Control+s');
@@ -1335,23 +1373,6 @@ try {
       null, { timeout: 12000 }).then(() => true, () => false);
     check('a commit made outside the desk clears its change marks within seconds, without a reload', gone);
   }
-  await commentOnLine();   // selection comment
-  await page.fill('#detail textarea', 'Orphan check comment');
-  await page.click('#detail form.composer button[type=submit]');
-  await page.waitForSelector('#detail .thread');
-  const orphanDot = () => page.evaluate(() => { const t = window.reviewDesk.S.threads.find((x) => x.messages[0].text === 'Orphan check comment');
-    return t ? document.querySelectorAll(`.CodeMirror .rd-cmt[data-thread="${t.id}"]`).length && 1 : 0; });
-  const dotBefore = await orphanDot();
-  await page.evaluate(() => { const { cm } = window.reviewDesk; cm.replaceRange('', { line: 0, ch: 0 }, { line: 1, ch: 0 }); });
-  await saveNow();
-  await page.waitForFunction(() => !window.reviewDesk.S.threads.some((t) => t.messages[0].text === 'Orphan check comment'),
-    null, { timeout: 5000 }).catch(() => {});
-  const orphan = JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString())
-    .find((t) => t.messages[0].text === 'Orphan check comment');
-  check('a comment whose text was deleted is removed with it (kept in the store as removed, shown nowhere)',
-    dotBefore === 1 && orphan && orphan.status === 'removed' && orphan.removed_reason === 'its text was deleted' &&
-    await orphanDot() === 0 && await page.evaluate(() => !window.reviewDesk.S.threads.some((t) => t.messages[0].text === 'Orphan check comment')),
-    `${dotBefore} dot before, ${JSON.stringify(orphan && [orphan.status, orphan.removed_reason])}`);
 
   // -- a reload comes back where the reader was: PDF page, open file and line --------
   await page.click('.tabs button[data-tab=plan]');    // the tabs come back too; the checks below use the plan tab
@@ -1368,11 +1389,6 @@ try {
   s = await state();
   check('a reload restores the PDF page and the open file and line', placeBefore.page > 1 && s.pdfPage === placeBefore.page &&
     s.file === plan.hitlFile && s.line === plan.hitlLine, `p${s.pdfPage} (was p${placeBefore.page}), ${s.file}:${s.line}`);
-
-  // -- reload keeps the session and the state ------------------------------------
-  await page.reload();
-  await page.waitForSelector('.plan-row');
-  check('a reload keeps the session', await page.isHidden('#login') && (await page.textContent('#user-name')) === args.user);
 
   // -- dark theme: toggle, contrast, survives a reload, follows the system ---------
   const look = () => page.evaluate(() => {

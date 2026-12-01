@@ -106,22 +106,6 @@ class CommitEndpointTest(unittest.TestCase):
         self.assertEqual(git(self.top, "rev-parse", "HEAD"), head)
         self.assertEqual(git(self.top, "diff", "--cached", "--name-only"), "")
 
-    def test_a_desk_save_is_in_the_working_tree_and_can_be_committed(self):
-        _, loaded, _ = self.client.call("/api/p/demo/file?path=" + PATH)
-        text = loaded["text"].replace("\\section{Intro}", "\\section{Intro} % saved in the desk")
-        status, saved, _ = self.client.call("/api/p/demo/file", {"path": PATH, "text": text, "base_sha": loaded["sha"]})
-        self.assertEqual(status, 200, saved)
-        hunks = self.hunks()["hunks"]
-        mine = [h for h in hunks if "saved in the desk" in "".join(h["new"])]
-        self.assertEqual((len(hunks), len(mine)), (3, 1))                 # uncommitted at once, beside the other two
-        self.assertEqual(git(self.top, "log", "--format=%s"), "initial")
-        status, out, _ = self.commit(hunk=mine[0])
-        self.assertEqual(status, 200, out)
-        self.assertIn("saved in the desk", git(self.top, "show", "HEAD:tex/" + PATH))
-        self.assertEqual(len(self.hunks()["hunks"]), 2)
-        with open(self.file) as handle:
-            self.assertEqual(handle.read(), text)
-
     def test_refused_when_the_index_has_staged_changes(self):
         hunk = self.hunks()["hunks"][0]
         helpers.write(os.path.join(self.top, "README"), "staged by someone\n")

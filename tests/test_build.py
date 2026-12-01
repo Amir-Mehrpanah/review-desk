@@ -50,7 +50,8 @@ class BuildTest(unittest.TestCase):
             self.assertIn(b"texbuild: pdflatex", proc.stdout)
             index = synctex.Index(synctex.parse(os.path.join(src, "main.synctex.gz")))
             self.assertEqual(len(index.pages), 2)
-            self.assertEqual(sorted(index.files), ["main.tex", "sections/intro.tex", "sections/method.tex", "sections/related.tex"])
+            # main.bbl: the reference list, written by bibtex from references.bib
+            self.assertEqual(sorted(index.files), ["main.bbl", "main.tex", "sections/intro.tex", "sections/method.tex", "sections/related.tex"])
             details = index.forward("sections/method.tex", 10)
             self.assertEqual((details[0]["page"], details[0]["line"]), (2, 10))
             third = index.forward("sections/intro.tex", 9)[0]

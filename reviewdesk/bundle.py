@@ -110,7 +110,9 @@ def copy_tree(src, dst, mirror=False, skip=()):
     without it nothing is deleted). Files matching `skip` are not copied."""
     os.makedirs(dst, exist_ok=True)
     if shutil.which("rsync"):
-        command = ["rsync", "-a", "--exclude", ".git"] + ["--exclude=" + pattern for pattern in skip]
+        # mod times to the nanosecond: an edit of the same size in the same second as the
+        # last copy is otherwise skipped by rsync's quick check (whole seconds by default)
+        command = ["rsync", "-a", "--modify-window=-1", "--exclude", ".git"] + ["--exclude=" + pattern for pattern in skip]
         if mirror:
             command += ["--delete"] + ["--filter=P " + pattern for pattern in BUILD_OUTPUTS]
         subprocess.run(command + [src.rstrip("/") + "/", dst.rstrip("/") + "/"], check=True)

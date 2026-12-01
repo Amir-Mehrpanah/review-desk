@@ -5,3 +5,5 @@ __pycache__/
 docs/screenshots/private/
 review-desk.local.json
 tests/e2e/local/
+**/writing/grounding/
+.grounding.lock
