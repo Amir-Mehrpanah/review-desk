@@ -483,6 +483,23 @@ try {
   }, mine.id);
   check('a resolved source comment has a grey pin in the PDF, on the page of its line',
     !!pdfPin && pdfPin.page === pdfPin.want && pdfPin.resolved && pdfPin.color === greyWant, JSON.stringify([pdfPin, greyWant]));
+  // ... and on that line: the pin's middle within the line's first SyncTeX box (top to bottom), just after its end
+  const pinOnLine = (id) => page.evaluate((id) => {
+    const { S, pdf } = window.reviewDesk, t = S.threads.find((x) => x.id === id), el = document.querySelector(`.pin[data-thread="${id}"]`);
+    const r = t && S.sync.forward(t.anchor.file, t.at.line).find((q) => q.w > 0);
+    if (!el || !r) return null;
+    const p = pdf.pageEl(r.page).getBoundingClientRect(), b = el.getBoundingClientRect();
+    const top = p.top + r.y * pdf.scale, bottom = p.top + (r.y + r.h) * pdf.scale, end = p.left + (r.x + r.w) * pdf.scale;
+    const mid = (b.top + b.bottom) / 2;
+    return { ok: mid >= top && mid <= bottom && b.left >= end && b.left - end < 12 * pdf.scale,
+             mid: Math.round(mid), top: Math.round(top), bottom: Math.round(bottom), left: Math.round(b.left), end: Math.round(end) };
+  }, id);
+  const onLine = await pinOnLine(mine.id);
+  check('a source comment pin sits on its line: centred on the line\'s SyncTeX box, after its end', !!onLine && onLine.ok, JSON.stringify(onLine));
+  const unmarked = await page.evaluate((id) => { const t = window.reviewDesk.S.threads.find((x) => x.id === id), el = document.querySelector(`.pin[data-thread="${id}"]`);
+    return { mark: !!(t && t.mark), line: !!el && el.classList.contains('on-line') }; }, mine.id);
+  check('a source comment made after the last build has no build mark: its pin is on its line until the next compile',
+    !unmarked.mark && unmarked.line, JSON.stringify(unmarked));
   // the Comments toggle hides the comment marks and pins, and shows them again
   const counts = () => page.evaluate(([id, sel]) => ({ pin: !!document.querySelector(`.pin[data-thread="${id}"]`), mark: !!document.querySelector(sel) }), [mine.id, iconSel]);
   await page.click('#comments-toggle');
@@ -506,12 +523,14 @@ try {
   const pinEarly = await page.waitForTimeout(1000).then(cmtPopShown);
   await page.waitForTimeout(1300);
   const pinLate = await cmtPopShown();
+  const onLineAfter = await pinOnLine(mine.id);   // with the hover popover open
   const pinPop = await page.textContent('#cmt-pop').catch(() => '');
   const pinTitle = await page.$eval(pinSel, (el) => el.title).catch(() => null);
   await page.mouse.move(2, 2);
   await page.waitForFunction(() => document.getElementById('cmt-pop').hidden, null, { timeout: 2000 }).catch(() => {});
   check('a comment pin shows its comment after 2 s of hover, not at 1 s, without a native title',
     !pinEarly && pinLate && pinPop.includes('Is this sentence needed here?') && pinTitle === '', JSON.stringify({ pinEarly, pinLate, pinTitle, text: pinPop.slice(0, 120) }));
+  check('the source comment pin is still on its line after the hover popover', !!onLineAfter && onLineAfter.ok, JSON.stringify(onLineAfter));
   await page.$eval(pinSel, (el) => el.blur());
   await page.keyboard.press('Shift');   // after a key press a programmatic focus is keyboard focus (:focus-visible)
   await page.focus(pinSel);
@@ -685,6 +704,23 @@ try {
     check('delete message: Delete removes the message from the thread and its request from the queue',
       gone && stored && stored.messages.length === 1 && dq.filter((q) => q.thread === at.id).length === 1,
       stored && JSON.stringify(stored.messages.map((m) => m.text)));
+    // -- deleting a message Claude answered deletes the answer with it --
+    const answerText = 'Test answer to the question, deleted with it.';
+    execFileSync(cli, ['--data', args.data, 'queue', 'answer', args.project, at.id, answerText]);
+    await page.waitForFunction((x) => [...document.querySelectorAll('#detail .msg.claude .msg-text')].some((e) => e.textContent === x),
+      answerText, { timeout: 30000 }).catch(() => {});
+    await page.locator('#detail .thread .msg .msg-delete').first().click();
+    const askedBoth = await page.evaluate(() => (document.querySelector('#detail .msg-confirm') || {}).textContent || '');
+    await page.click('#detail .msg-confirm button.danger');
+    await page.waitForFunction(([q, a]) => ![...document.querySelectorAll('#detail .msg-text')].some((e) => e.textContent === q || e.textContent === a),
+      [askText, answerText], { timeout: 5000 }).catch(() => {});
+    const bothGone = await page.evaluate(([q, a]) => ![...document.querySelectorAll('#detail .msg-text')].some((e) => e.textContent === q || e.textContent === a),
+      [askText, answerText]);
+    const removed = JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString())
+      .find((t) => t.id === at.id);
+    check('delete message: on a message Claude answered it asks "Delete this message and Claude\'s answer?"; both go (the thread with them)',
+      askedBoth.includes("Delete this message and Claude's answer?") && bothGone && (!removed || removed.status === 'removed'),
+      JSON.stringify([askedBoth, bothGone, removed && removed.status]));
     // Ctrl+Alt+A: the same from the keyboard, for an editor selection
     await page.evaluate((line) => { const { cm } = window.reviewDesk; cm.focus();
       cm.setSelection({ line: line - 1, ch: 0 }, { line: line - 1, ch: 5 }); }, plan.clickLine);
@@ -1394,6 +1430,23 @@ try {
     await page.mouse.click(at3.x, at3.y);
     await page.waitForFunction((l) => (window.reviewDesk.pdf.rects || []).some((r) => r.line === l), plan.clickLine + 1);
     check('forward search works on the compiled edit (new line numbers in the index)', (await state()).hl[0] === plan.clickPage);
+    // the compile marked the start of the comment's text (commentmarks.py): its pin's tail is there, and that is
+    // where the text layer has the text's first word
+    await page.waitForFunction((id) => { const t = window.reviewDesk.S.threads.find((x) => x.id === id); return t && t.mark; },
+      mine.id, { timeout: 10000 }).catch(() => {});
+    const atMark = await page.evaluate(([id, words]) => {
+      const { S, pdf } = window.reviewDesk, t = S.threads.find((x) => x.id === id), el = document.querySelector(`.pin[data-thread="${id}"]`);
+      if (!t || !t.mark || !el) return { mark: !!(t && t.mark), el: !!el };
+      const box = pdf.pageBox(t.mark.page), p = pdf.pageEl(t.mark.page).getBoundingClientRect(), b = el.getBoundingClientRect();
+      const want = { x: p.left + (t.mark.x - box[0]) * pdf.scale, y: p.top + (box[3] - t.mark.y) * pdf.scale };
+      const tail = { x: b.left + 3, y: b.top + 18 };   // app.css .pin: margin -18px 0 0 -3px puts the tail at (left, top)
+      const span = [...pdf.pageEl(t.mark.page).querySelectorAll('.textLayer span')].find((x) => x.textContent.startsWith(words));
+      const s = span && span.getBoundingClientRect();
+      return { dx: Math.abs(tail.x - want.x), dy: Math.abs(tail.y - want.y), line: el.classList.contains('on-line'),
+               text: s ? { dx: Math.abs(s.left - want.x), inside: want.y >= s.top && want.y <= s.bottom } : null };
+    }, [mine.id, 'The third paragraph']);
+    check('after a compile, a source comment pin has its tail at the build\'s mark (within 2 px), the start of its text in the PDF',
+      atMark.dx <= 2 && atMark.dy <= 2 && !atMark.line && atMark.text && atMark.text.dx <= 2 && atMark.text.inside, JSON.stringify(atMark));
     await shot('9-compiled');
   }
 

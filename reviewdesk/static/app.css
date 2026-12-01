@@ -256,6 +256,7 @@ div.CodeMirror span.CodeMirror-nonmatchingbracket { color: var(--cm-nomatch); }
 /* PDF comment pins: the comment glyph (selcomment.js), its tail on the spot; blue, grey once resolved */
 .pin { position: absolute; z-index: 5; width: 20px; height: 20px; margin: -18px 0 0 -3px; padding: 0; border: 0; background: none;
        color: var(--dot); cursor: pointer; line-height: 0; filter: drop-shadow(0 0 1px #fff) drop-shadow(0 1px 2px rgba(0,0,0,.45)); }
+.pin.on-line { margin: -10px 0 0 0; }   /* a source comment: centred on its typeset line's middle (pdfview.js) */
 .pin svg { width: 100%; height: 100%; }
 .pin.resolved { color: var(--dot-resolved); }
 .pin.active { color: var(--accent); }

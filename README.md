@@ -16,7 +16,10 @@ human-in-the-loop items and citation checks drawn on both. It runs on
 - **Comments anchored to the source** (a selection, a PDF spot, a plan node or
   an item); they follow the text through later edits.
 - **Ask Claude**: the sparkles button on a selection opens a chat with Claude,
-  and `@claude` in any comment queues a request for it.
+  and `@claude` in any comment queues a request for it. The mention picks the
+  model: `@claude` the default model, `@opus` or `@fable` that model (more in
+  the project's `agent.models` config); Claude's answer says which model
+  answered, and a session that fails quotes Claude's own error.
 - **Change bars against git** in the editor gutter and the PDF margin, with
   the old text on click, and **Commit** from the page.
 - **Plan status marks**: each plan node's status (done, trial, draft, redo,

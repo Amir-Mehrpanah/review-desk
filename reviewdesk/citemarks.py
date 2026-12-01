@@ -148,18 +148,18 @@ def instrument(src_dir, main, names):
     return {"ids": ids, "originals": originals}
 
 
-ANNOT = re.compile(rb"/NM\s*\(rdcm-(\d+)\)")
 RECT = re.compile(rb"/Rect\s*\[\s*(-?[\d.]+)\s+(-?[\d.]+)")
 
 
-def annotations(pdf):
-    """The `rdcm-K` annotations of the PDF: {K: (x, y)} from their /Rect."""
+def annotations(pdf, prefix="rdcm"):
+    """The `<prefix>-K` annotations of the PDF: {K: (x, y)} from their /Rect."""
     out = {}
+    annot = re.compile(rb"/NM\s*\(" + prefix.encode() + rb"-(\d+)\)")
     if not pdf or not os.path.isfile(pdf):
         return out
     with open(pdf, "rb") as handle:
         data = handle.read()
-    for m in ANNOT.finditer(data):
+    for m in annot.finditer(data):
         start = data.rfind(b" obj", 0, m.start())
         end = data.find(b"endobj", m.end())
         r = RECT.search(data, max(start, 0), end if end > 0 else len(data))

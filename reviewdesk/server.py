@@ -19,6 +19,7 @@ from . import config as config_mod, source as source_mod   # commit
 from . import statusedit   # status edit
 from . import grounding as grounding_mod   # live grounding
 from . import citemarks as citemarks_mod   # exact citation positions
+from . import commentmarks   # exact comment positions
 from . import spot   # the source place of a PDF spot comment
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -61,6 +62,9 @@ class App:
             return source_mod.Source.at(self.config.project(project)["latex_root"])
         except config_mod.ConfigError:
             return None
+
+    def store(self, project):   # with the project's mention -> model table (store.models_of)
+        return store.Store(self.data_dir, project, store.models_of(self.config, project))
 
     def bundle(self, project):
         directory, manifest = bundle.current_bundle(self.data_dir, project)
@@ -545,12 +549,12 @@ class Handler(BaseHTTPRequestHandler):
         if not item:
             raise HttpError(404, "no such hitl item")
         text = body.get("text") if isinstance(body.get("text"), str) else ""
-        thread = store.Store(self.app.data_dir, project).verdict(
+        thread = self.app.store(project).verdict(
             user.name, item_id, body.get("verdict"), text, item["text"][:200])
         return self.send_json(thread)
 
     def comments(self, project, directory, manifest, rest, user):
-        st = store.Store(self.app.data_dir, project)
+        st = self.app.store(project)
         if self.command != "POST":
             threads = [t for t in st.threads() if t["status"] != "removed"]   # gone with their text
             texts = {}
@@ -576,6 +580,13 @@ class Handler(BaseHTTPRequestHandler):
                     if texts[name] is not None:   # (a file not among the sources: no place, nothing removed)
                         thread["at"] = st.place(thread, texts[name])
             threads = [t for t in threads if t["status"] != "removed"]
+            # a source comment's exact place in the PDF: the build's mark at its start, when
+            # its anchor is still the range of the text that build compiled (commentmarks.py)
+            pins = commentmarks.load(os.path.join(directory, "commentmarks.json"))
+            for thread in threads:
+                mark = commentmarks.mark_for(pins, thread)
+                if mark:
+                    thread["mark"] = mark
             requests = st.requests()
             for thread in threads:
                 if thread["id"] in requests:
@@ -631,7 +642,7 @@ class Handler(BaseHTTPRequestHandler):
             made = anchor.make(text, path, line, end_line, quote, ch)
         except anchor.AnchorError as error:
             raise HttpError(409, "{}: {}; reload it and select the text again".format(path, error))
-        store.Store(self.app.data_dir, project).put_blob(text)
+        self.app.store(project).put_blob(text)
         return made
 
     def redo_grounding(self, project, directory, manifest, user):
@@ -667,7 +678,7 @@ class Handler(BaseHTTPRequestHandler):
             request = ("Ground \\cite{{{}}} here: check it against the sentence as it reads now, "
                        "with the citation-grounding skill.").format(key)
         made = self.cite_anchor(text, path, found[0])
-        st = store.Store(self.app.data_dir, project)
+        st = self.app.store(project)
         st.put_blob(text)
         thread, created = st.redo_grounding(user.name, made, request, grounding_mod.ident(path, line, nth, key))
         return self.send_json({"thread": thread, "created": created})
@@ -698,7 +709,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(cites) != 1:
             raise HttpError(409, "no \\cite ends at {}:{} column {}".format(record["file"], place["line"], place["ch"]))
         made = self.cite_anchor(text, record["file"], cites[0])
-        st = store.Store(self.app.data_dir, project)
+        st = self.app.store(project)
         st.put_blob(text)
         request = ("Redo the grounding check of \\cite{{{}}} here (record {}): ground it again against the "
                    "sentence as it reads now, with the citation-grounding skill.").format(record["key"], record_id)
@@ -706,7 +717,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json({"thread": thread, "created": created})
 
     def angles(self, project, rest, user):
-        st = store.Store(self.app.data_dir, project)
+        st = self.app.store(project)
         if self.command != "POST":
             return self.send_json(st.angles())
         if len(rest) != 2:

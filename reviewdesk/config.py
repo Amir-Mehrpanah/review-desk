@@ -30,7 +30,12 @@ example paper.
             "path": ["/path/to/tex/bin"],          optional: prepended to PATH; default:
                                                    the TeX already on PATH
             "env": {"OSFONTDIR": "/path/to/fonts"}
-          }
+          },
+          "agent": {                                 optional: Claude answers @claude requests
+            "cwd": "/path/to/repo",                (agent.py has all its keys)
+            "models": {"opus": "opus",             optional: mention -> claude --model value;
+                       "fable": "fable"}           these two are built in, @claude asks
+          }                                        the default model (no --model)
         }
       }
     }

@@ -9,6 +9,8 @@ A bundle is a directory <data>/bundles/<project>/<bundle id>/ with
     hitl.json         the human-in-the-loop items (see hitl.py)
     goals.json        the writing workflows' goal trees (see goals.py)
     grounding.json    citation grounding verdicts (see grounding.py)
+    citemarks.json    exact citation positions (see citemarks.py)
+    commentmarks.json exact positions of the source comments' starts (see commentmarks.py)
     bib.json          the build's bibliography, key -> title, authors, ... (see bib.py)
     source/...        the text sources the PDF was built from
 
@@ -33,6 +35,8 @@ import time
 from . import goals, hitl, plantree, repo, synctex, util
 from . import grounding   # grounding
 from . import citemarks   # exact citation positions
+from . import commentmarks   # exact comment positions
+from . import store   # the comments, for their marks
 from . import bib   # the bibliography for the citation hover card
 from . import chapter as chapter_mod   # chapter builds
 
@@ -120,10 +124,12 @@ def copy_tree(src, dst, mirror=False, skip=()):
         shutil.copytree(src, dst, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", *skip))
 
 
-def run_build(project, source_dir, chapter=None):
+def run_build(project, source_dir, chapter=None, comments=None):
     """Copy the project into the build directory and run the build commands there.
     With `chapter` (a top-level unit of the main file, chapter.py): only that unit,
     in its own directory seeded with the full build's outputs, one engine pass.
+    `comments`: (threads, blob) for the exact comment positions (commentmarks.py),
+    or None.
 
     -> {"dir", "pdf", "synctex", "seconds", "peak_rss_mb", "commands", "chapter"}
     """
@@ -140,7 +146,7 @@ def run_build(project, source_dir, chapter=None):
         reason = full_build_reason(project, source_dir, chapter)
         if reason:
             say("chapter build: {}; running the full build instead".format(reason))
-            return run_build(project, source_dir, None)
+            return run_build(project, source_dir, None, comments)
         changed = chapter_mod.bib_changed(full, source_dir)
     if chapter:
         # references, citations and the contents come from the last full build
@@ -159,13 +165,16 @@ def run_build(project, source_dir, chapter=None):
         except PublishError as error:
             say("chapter build: {} changed since the last full build and {}; running the full build instead".format(
                 ", ".join(changed[:3]), error))
-            return run_build(project, source_dir, None)
+            return run_build(project, source_dir, None, comments)
         say("chapter build: {} changed since the last full build; {} instead of a full build".format(
             ", ".join(changed[:3]), "reran {} on the full build's citations ({:.1f} s)".format(tool, seconds)
             if tool else "no bibliography tool in the full build, nothing to rerun"))
     main_original = chapter_mod.restrict(src, project["main"], chapter) if chapter else None
+    # exact comment positions: mark each source comment's start in the build copy (commentmarks.py)
+    pins = commentmarks.instrument(src, source_dir, project["main"], *(comments or ([], None)))
     # exact citation positions: mark each \cite in the build copy (citemarks.py)
     marked = citemarks.instrument(src, project["main"], source_files(source_dir, tracked_only=bool(git_info(source_dir))))
+    marked["originals"].update(pins["originals"])   # the text before either kind of mark
     if main_original is not None:
         marked["originals"][project["main"]] = main_original
     commands = build.get("commands") or "auto"
@@ -217,9 +226,21 @@ def run_build(project, source_dir, chapter=None):
         for m in check["unusual"][:10]:
             say("warning: citation mark {}:{} (#{}) on p. {} ends the word {!r}, not a label".format(
                 m["file"], m["line"], m["nth"], m["page"], m["word"]))
+    pinned = commentmarks.read(os.path.join(src, os.path.splitext(os.path.basename(project["main"]))[0] + ".rdpin"),
+                               pins, pdf)
+    say("comment marks: {} of {} source comments placed exactly".format(
+        len(pinned["marks"]), len(pinned["marks"]) + len(pinned["skipped"])))
+    for s in pinned["skipped"]:
+        say("comment {} ({}:{}): no exact place: {}".format(s["id"], s["file"], s["line"], s["reason"]))
+    pin_check = commentmarks.verify(pdf, pinned)
+    pinned["check"] = {"checked": pin_check["checked"], "off": len(pin_check["off"])} if pin_check else None
+    if pin_check:
+        for m in pin_check["off"][:10]:
+            say("warning: comment mark {} ({}:{}) on p. {} is not at a word's start (nearest {!r})".format(
+                m["id"], m["file"], m["line"], m["page"], m["near"]))
     return {"dir": src, "pdf": pdf, "synctex": sync, "seconds": round(seconds, 1),
             "peak_rss_mb": round(peak), "commands": commands, "originals": marked["originals"], "marks": marks,
-            "chapter": chapter}
+            "pins": pinned, "chapter": chapter}
 
 
 def full_build_reason(project, source_dir, chapter):
@@ -342,8 +363,9 @@ def _write_meta(project, staging, files):
             "goals": goals.count(trees), "grounding": grounding.count(cites)}
 
 
-def build_bundle(project, out_base, do_build=True, chapter=None):
-    """Write a new bundle directory under out_base; -> (directory, manifest)."""
+def build_bundle(project, out_base, do_build=True, chapter=None, comments=None):
+    """Write a new bundle directory under out_base; -> (directory, manifest).
+    `comments`: (threads, blob) for the exact comment positions, or None."""
     latex_root = project["latex_root"]
     if not os.path.isdir(latex_root):
         raise PublishError("no LaTeX root at {}".format(latex_root))
@@ -351,7 +373,7 @@ def build_bundle(project, out_base, do_build=True, chapter=None):
     with _stage(out_base) as (bundle_id, staging):
         build_info = None
         if do_build and project.get("build"):
-            build_info = run_build(project, latex_root, chapter)
+            build_info = run_build(project, latex_root, chapter, comments)
             read_root, pdf, sync = build_info["dir"], build_info["pdf"], build_info["synctex"]
         else:
             read_root, pdf, sync = latex_root, project.get("pdf"), project.get("synctex")
@@ -414,6 +436,7 @@ def build_bundle(project, out_base, do_build=True, chapter=None):
                        "prefix": info.get("prefix", ""), "dirty": info.get("dirty", False), "files": files},
         }
         util.write_json(os.path.join(staging, "citemarks.json"), build_info["marks"] if build_info else citemarks.empty())
+        util.write_json(os.path.join(staging, "commentmarks.json"), build_info["pins"] if build_info else commentmarks.empty())
         built = os.path.join(build_info["dir"], os.path.splitext(project["main"])[0]) if build_info else None
         util.write_json(os.path.join(staging, "bib.json"), bib.read(built + ".bbl", os.path.join(build_info["dir"], project["main"])) if built else {})
         manifest.update(_write_meta(project, staging, [f["path"] for f in files]))
@@ -527,6 +550,12 @@ def publish(project, data_dir, do_build=True, plan_only=False, to=None, remote_c
         return _publish(project, data_dir, do_build, to, remote_command, chapter)
 
 
+def _comments(data_dir, project_id):
+    """The project's comments for the build's comment marks: (threads, blob). Read only."""
+    st = store.Store(data_dir, project_id)
+    return st.threads(), st.blob
+
+
 def _publish(project, data_dir, do_build, to, remote_command, chapter=None):
     project_id = project["id"]
 
@@ -535,7 +564,7 @@ def _publish(project, data_dir, do_build, to, remote_command, chapter=None):
     if to:
         host, _, remote_data = to.rpartition(":")
         stage = os.path.join(data_dir, "outgoing", util.safe_name(project_id))
-        directory, manifest = build_bundle(project, stage, do_build, chapter)
+        directory, manifest = build_bundle(project, stage, do_build, chapter, _comments(data_dir, project_id))
         target = "{}/bundles/{}/{}/".format(remote_data.rstrip("/"), util.safe_name(project_id), manifest["bundle_id"])
         dest = (host + ":" if host else "") + target
         shell = (["ssh", host] if host else ["sh", "-c"])
@@ -550,6 +579,7 @@ def _publish(project, data_dir, do_build, to, remote_command, chapter=None):
         prune(stage, manifest["bundle_id"])
         return directory, manifest
 
-    directory, manifest = build_bundle(project, bundles_dir(data_dir, project_id), do_build, chapter)
+    directory, manifest = build_bundle(project, bundles_dir(data_dir, project_id), do_build, chapter,
+                                       _comments(data_dir, project_id))
     activate(data_dir, project_id, manifest["bundle_id"], source_repo=source_repo)
     return directory, manifest

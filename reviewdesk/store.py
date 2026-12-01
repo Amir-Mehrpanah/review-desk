@@ -21,6 +21,14 @@ moves it to done/.
 A thread with `claude_chat: true` (opened with "Ask Claude") queues every
 reviewer message in it, with or without an @claude mention.
 
+Which model answers: @claude asks Claude's default model; @opus, @fable (the
+mention -> model table: MODELS, or the project's "agent": {"models": {...}},
+config.py) ask that model. Mentions are whole words, any case; the first one in
+a message counts. The queued request and the thread record the mention as
+`model` (absent for @claude); a message in a Claude chat without a mention
+asks the model of the thread's last request. Claude's answer carries the
+`model` of the request it answers.
+
 A verdict on a hitl item (approve, revise) is a message with a `verdict`
 field on the item's thread, queued for Claude like an @claude message;
 "withdraw" takes it back (and out of the queue).
@@ -36,7 +44,7 @@ from . import anchor as anchor_mod
 from . import util
 
 CLAUDE = "Claude"
-MENTION = re.compile(r"(?<![\w@])@claude\b", re.I)
+MODELS = {"opus": "opus", "fable": "fable"}   # mention -> the claude CLI's --model value
 ANCHOR_TYPES = ("source", "pdf", "plan", "hitl", "goal")
 VERDICTS = ("approve", "revise", "withdraw")
 
@@ -53,10 +61,30 @@ class Busy(StoreError):
     """Claude has already claimed the request (the server's 409)."""
 
 
+def models_of(cfg, project):
+    """The project's mention -> model table: MODELS, with the config's
+    projects.<project>.agent.models over it. `cfg` may be None."""
+    raw = ((cfg.raw.get("projects") or {}).get(project) or {}) if cfg else {}
+    return dict(MODELS, **((raw.get("agent") or {}).get("models") or {}))
+
+
+def mention(text, models=None):
+    """The first @claude / @<model> mention in `text`: (True, model name or
+    None for @claude), or (False, None) without one."""
+    names = ["claude"] + sorted((models if models is not None else MODELS), key=len, reverse=True)
+    found = re.search(r"(?<![\w@])@({})\b".format("|".join(re.escape(n) for n in names)), text or "", re.I)
+    if not found:
+        return False, None
+    name = found.group(1).lower()
+    return True, (None if name == "claude" else name)
+
+
 class Store:
-    def __init__(self, data_dir, project):
+    def __init__(self, data_dir, project, models=None):
+        """`models`: the mention -> model table (models_of); default MODELS."""
         self.root = os.path.join(data_dir, "review", util.safe_name(project))
         self.project = project
+        self.models = {k.lower(): v for k, v in (models if models is not None else MODELS).items()}
 
     def _locked(self):
         return util.file_lock(os.path.join(self.root, ".lock"))
@@ -76,13 +104,39 @@ class Store:
                     data = util.read_json(os.path.join(directory, name))
                     if data:
                         out.append(data)
+        done = self._done_names()
+        for data in out:
+            self._link_answers(data, done)
         return out
 
     def thread(self, thread_id):
         data = util.read_json(self._thread_path(thread_id))
         if data is None:
             raise StoreError("no such thread: " + thread_id)
-        return data
+        return self._link_answers(data, self._done_names())
+
+    def _done_names(self):
+        directory = self._queue_dir("done")
+        return sorted(os.listdir(directory)) if os.path.isdir(directory) else []
+
+    def _link_answers(self, thread, done_names):
+        """An answer posted before answers were linked (no `answers`) gets the
+        messages whose done queue entry names it as their `answer`; one no entry
+        names stays unlinked. -> the thread"""
+        legacy = {m["id"]: m for m in thread["messages"] if m["author"] == CLAUDE and "answers" not in m}
+        if not legacy:
+            return thread
+        for name in done_names:
+            if name.startswith(thread["id"] + "--") and name.endswith(".json"):
+                entry = util.read_json(os.path.join(self._queue_dir("done"), name)) or {}
+                answer = legacy.get(entry.get("answer"))
+                if answer is not None and entry.get("message"):
+                    answer.setdefault("_linked", []).append(entry["message"])
+        for answer in legacy.values():
+            linked = answer.pop("_linked", None)
+            if linked:
+                answer["answers"] = linked
+        return thread
 
     def add_thread(self, author, anchor, text, claude_chat=False):
         """A new thread. `claude_chat`: a chat with Claude, every reviewer
@@ -135,6 +189,20 @@ class Store:
         message = {"id": util.new_id("m"), "author": author, "time": util.now(), "text": text}
         if verdict:
             message["verdict"] = verdict
+        mentioned, model = mention(text, self.models) if author != CLAUDE else (False, None)
+        if author == CLAUDE:
+            asked = [e for e in self.queue() if e["thread"] == thread["id"]]
+            if asked and asked[-1].get("model"):
+                message["model"] = asked[-1]["model"]
+            if asked:
+                message["answers"] = [e["message"] for e in asked]   # the requests this answer closes
+        queued = verdict != "withdraw" and author != CLAUDE and bool(verdict or thread.get("claude_chat") or mentioned)
+        if queued:
+            if not mentioned and thread.get("claude_chat"):
+                model = thread.get("model")     # a chat: the model of its last request
+            thread.pop("model", None)
+            if model:
+                thread["model"] = model
         thread["messages"].append(message)
         thread["updated"] = message["time"]
         util.write_json(self._thread_path(thread["id"]), thread)
@@ -142,8 +210,8 @@ class Store:
             self._queue_done(thread["id"], message["id"])
         elif verdict == "withdraw":
             self._queue_withdraw(thread["id"])
-        elif verdict or thread.get("claude_chat") or MENTION.search(text):
-            self._queue_add(thread, message)
+        elif queued:
+            self._queue_add(thread, message, model)
         return message
 
     def verdict(self, author, item, verdict, text="", item_text=""):
@@ -260,10 +328,12 @@ class Store:
         return thread
 
     def delete_message(self, thread_id, author, message_id):
-        """`author` deletes their own message. Its pending request leaves the
-        queue (to done/, marked deleted); a request Claude has claimed is
-        refused (Busy). The thread's only message: the thread is removed
-        (status "removed", removed_reason "deleted by its author"). -> the thread"""
+        """`author` deletes their own message, and Claude's answers to it (the
+        messages whose `answers` names it and no other message still in the
+        thread). Its pending request leaves the queue (to done/, marked
+        deleted); a request Claude has claimed is refused (Busy). Nothing left:
+        the thread is removed (status "removed", removed_reason "deleted by its
+        author"). -> the thread"""
         with self._locked():
             thread = self.thread(thread_id)
             message = next((m for m in thread["messages"] if m["id"] == message_id), None)
@@ -280,11 +350,12 @@ class Store:
                 entry["deleted"] = util.now()
                 util.write_json(os.path.join(self._queue_dir("done"), name), entry)
                 os.unlink(pending)
-            if len(thread["messages"]) == 1:
+            gone = {message_id} | answers_to(thread, message_id)
+            if all(m["id"] in gone for m in thread["messages"]):
                 thread.update(status="removed", removed_at=util.now(), removed_reason="deleted by its author")
                 self._queue_drop(thread_id)
             else:
-                thread["messages"] = [m for m in thread["messages"] if m["id"] != message_id]
+                thread["messages"] = [m for m in thread["messages"] if m["id"] not in gone]
                 thread["updated"] = util.now()
             util.write_json(self._thread_path(thread_id), thread)
         return thread
@@ -305,7 +376,7 @@ class Store:
     def _queue_dir(self, state):
         return os.path.join(self.root, "queue", "claude", state)
 
-    def _queue_add(self, thread, message):
+    def _queue_add(self, thread, message, model=None):
         entry = {
             "project": self.project,
             "thread": thread["id"],
@@ -317,6 +388,8 @@ class Store:
         }
         if message.get("verdict"):
             entry["verdict"] = message["verdict"]
+        if model:
+            entry["model"] = model
         name = "{}--{}.json".format(thread["id"], message["id"])
         util.write_json(os.path.join(self._queue_dir("pending"), name), entry)
 
@@ -473,6 +546,14 @@ class Store:
                                       "author": author, "time": util.now()})
             util.write_json(self._angle_path(unit), record)
         return record
+
+
+def answers_to(thread, message_id):
+    """The ids of Claude's answers to `message_id`: the answers whose `answers`
+    names it and no other message still in the thread."""
+    there = {m["id"] for m in thread["messages"]} - {message_id}
+    return {m["id"] for m in thread["messages"] if m["author"] == CLAUDE
+            and message_id in (m.get("answers") or []) and not there & set(m["answers"])}
 
 
 def item_verdict(threads):

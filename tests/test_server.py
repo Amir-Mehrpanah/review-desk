@@ -108,6 +108,20 @@ class ServerTest(unittest.TestCase):
         listed = {t["id"]: t for t in bob.call("/api/p/demo/comments")[1]}
         self.assertEqual((listed[thread["id"]]["request"]["state"], listed[thread["id"]]["request"]["note"]), ("working", "looking"))
 
+    def test_a_model_mention_is_queued_with_its_model_and_the_config_adds_models(self):
+        client = self.ann()
+        status, t, _ = client.call("/api/p/demo/comments", {
+            "anchor": {"type": "plan", "node": "01-intro"}, "text": "@opus is this right?"})
+        self.assertEqual(status, 200, t)
+        st = store.Store(self.data, "demo")
+        self.assertEqual([e.get("model") for e in st.queue() if e["thread"] == t["id"]], ["opus"])
+        st.reply(t["id"], store.CLAUDE, "Yes.")   # the class shares one queue: leave it empty
+        with tempfile.TemporaryDirectory() as d:
+            cfg = helpers.make_config(d, {"x": {"latex_root": ".", "main": "m.tex",
+                                                "agent": {"models": {"sonnet": "claude-sonnet-x"}}}})
+            self.assertEqual(server.App(d, config=cfg).store("x").models,
+                             {"opus": "opus", "fable": "fable", "sonnet": "claude-sonnet-x"})
+
     def test_ask_claude_opens_a_claude_chat_queued_without_a_mention(self):
         client = self.ann()
         status, chat, _ = client.call("/api/p/demo/comments", {
@@ -138,11 +152,12 @@ class ServerTest(unittest.TestCase):
         status, out, _ = client.call("/api/p/demo/comments/{}/delete".format(t["id"]), {"message": two})
         self.assertEqual((status, out["error"]), (409, "Claude is already working on it"))
         st.reply(t["id"], store.CLAUDE, "done")   # the class shares one queue: leave it empty
+        st.reply(t["id"], store.CLAUDE, "unasked")   # answers no request
         status, out, _ = client.call("/api/p/demo/comments/{}/delete".format(t["id"]), {"message": two})
         self.assertEqual(status, 200)
-        self.assertEqual([m["text"] for m in out["messages"]], ["one", "done"])
-        one, done = out["messages"][0]["id"], out["messages"][1]["id"]
-        status, out, _ = client.call("/api/p/demo/comments/{}/delete".format(t["id"]), {"message": done})
+        self.assertEqual([m["text"] for m in out["messages"]], ["one", "unasked"])   # its answer went with it
+        one, unasked = out["messages"][0]["id"], out["messages"][1]["id"]
+        status, out, _ = client.call("/api/p/demo/comments/{}/delete".format(t["id"]), {"message": unasked})
         self.assertEqual(status, 403)   # Claude's message is not hers
         status, out, _ = client.call("/api/p/demo/comments/{}/delete".format(t["id"]), {"message": one})
         self.assertEqual(status, 200)
@@ -163,6 +178,25 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 404)
         listed = [t for t in client.call("/api/p/demo/comments")[1] if t["id"] == thread["id"]][0]
         self.assertEqual(listed["at"], {"line": 3, "ch": 0, "end_line": 3, "end_ch": 17, "status": "exact"})
+
+    def test_source_comment_gets_the_build_mark_made_for_its_range(self):
+        client = self.ann()
+        sha = client.call("/api/p/demo/file?path=main.tex")[1]["sha"]
+        _, thread, _ = client.call("/api/p/demo/comments", {
+            "anchor": {"type": "source", "file": "main.tex", "line": 3, "ch": 0, "quote": "\\input{sec/intro}",
+                       "sha": sha, "dirty": False}, "text": "a mark?"})
+        a = thread["anchor"]
+        bundle_dir = os.path.join(self.data, "bundles", "demo",
+                                  open(os.path.join(self.data, "bundles", "demo", "current")).read().strip())
+        path = os.path.join(bundle_dir, "commentmarks.json")
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        mark = {"file": "main.tex", "line": 3, "base": a["base"], "start": a["start"], "end": a["end"], "page": 1, "x": 72.0, "y": 700.5}
+        for made, want in ((mark, {"page": 1, "x": 72.0, "y": 700.5}), (dict(mark, start=a["start"] + 1), None),
+                           (dict(mark, base="0" * 40), None)):
+            with open(path, "w") as handle:
+                json.dump({"version": 1, "marks": {thread["id"]: made}, "skipped": []}, handle)
+            listed = [t for t in client.call("/api/p/demo/comments")[1] if t["id"] == thread["id"]][0]
+            self.assertEqual(listed.get("mark"), want)
 
     def test_source_comment_from_a_stale_editor_copy_is_refused(self):
         client = self.ann()

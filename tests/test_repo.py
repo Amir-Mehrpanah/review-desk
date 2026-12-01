@@ -177,7 +177,7 @@ class BundleTest(unittest.TestCase):
             directory, current = bundle.current_bundle(data, "demo")
             self.assertEqual(current["bundle_id"], manifest["bundle_id"])
             self.assertEqual(sorted(os.listdir(directory)),
-                             ["bib.json", "citemarks.json", "document.pdf", "goals.json", "grounding.json", "hitl.json", "manifest.json", "plan.json", "source"])
+                             ["bib.json", "citemarks.json", "commentmarks.json", "document.pdf", "goals.json", "grounding.json", "hitl.json", "manifest.json", "plan.json", "source"])
             self.assertEqual(sorted(f["path"] for f in manifest["source"]["files"]), ["main.tex", "sec/intro.tex"])
             self.assertFalse(manifest["synctex"]["available"])
             self.assertEqual((manifest["plan"]["nodes"], manifest["hitl"]["items"]), (2, 1))

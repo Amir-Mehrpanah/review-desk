@@ -88,6 +88,9 @@ export class PdfView {
     return Array.from({ length: this.count }, (_, i) => ({ n: i + 1, el: this.viewer.getPageView(i).div }));
   }
   pageEl(n) { const v = this.viewer.getPageView(n - 1); return v ? v.div : null; }
+  // page n's box in PDF points [x0, y0, x1, y1] (y up), or null: PDF coordinates -> the page's
+  // (x - box[0], box[3] - y)
+  pageBox(n) { const v = this.viewer.getPageView(n - 1); return v && v.viewport ? v.viewport.viewBox : null; }
 
   // a fixed zoom (1 = 100 %), or fit() the page width as the pane resizes
   setScale(value) {
@@ -181,8 +184,9 @@ export class PdfView {
     }
   }
 
-  // pins: [{id, page, x, y, resolved, label}] for comments on PDF spots: the comment glyph,
-  // its tail on the spot.
+  // pins: [{id, page, x, y, resolved, label, line}]: the comment glyph. A comment on a PDF
+  // spot has its tail on the spot (x, y); a source comment's pin (line) is centred
+  // vertically on (x, y), the middle of its typeset line, so it sits on that line.
   setPins(pins) { this.pins = pins || []; this.drawPins(); }
 
   drawPins() {
@@ -192,7 +196,7 @@ export class PdfView {
       if (!page) continue;
       const el = document.createElement('button');
       el.type = 'button';
-      el.className = 'pin' + (pin.resolved ? ' resolved' : '') + (pin.active ? ' active' : '');
+      el.className = 'pin' + (pin.resolved ? ' resolved' : '') + (pin.active ? ' active' : '') + (pin.line ? ' on-line' : '');
       el.style.left = (pin.x * this.scale) + 'px';
       el.style.top = (pin.y * this.scale) + 'px';
       el.dataset.label = pin.label || 'Comment';   // shown on a held hover or focus (commentmarks.js)

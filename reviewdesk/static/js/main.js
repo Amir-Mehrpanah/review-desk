@@ -668,13 +668,20 @@ async function goAnchor(t, go = {}) {   // go: status marks, passed on for plan 
 function updatePins() {
   if (!pdf) return;
   // every comment on a PDF spot or on source lines, the resolved ones too (a grey glyph),
-  // whatever the "open only" filter of the list; a source comment sits after the end of the
-  // first typeset line of its text (SyncTeX), several on one line side by side
+  // whatever the "open only" filter of the list; a source comment has its tail exactly where
+  // its text starts when the last build marked it there (t.mark, from the server: only while
+  // its anchor is the range that build compiled); else (made since, or no safe place for a
+  // mark) it sits after the end of the first typeset line of its text (SyncTeX), centred on
+  // that line, several on one line side by side
   const taken = new Map();
   const spot = (t) => {
     const src = t.anchor.type === 'pdf' ? t.anchor.src : t.anchor;
     if (t.anchor.type === 'pdf' && (!src || !t.at || !S.sync)) {
       return { page: t.anchor.page, x: t.anchor.x, y: t.anchor.y };   // no source place: the spot it was put on
+    }
+    if (t.anchor.type === 'source' && t.mark) {   // the build's mark at the text's start (commentmarks.py): the tail there
+      const box = pdf.pageBox(t.mark.page);
+      if (box) return { page: t.mark.page, x: t.mark.x - box[0], y: box[3] - t.mark.y };
     }
     if (t.anchor.type !== 'pdf' && (t.anchor.type !== 'source' || !t.at || !S.sync)) return null;
     const rects = S.sync.forward(src.file, pubLineOf(src.file, t.at.line));
@@ -687,7 +694,7 @@ function updatePins() {
     const key = [r.page, r.x + r.w, r.y].join();
     const k = taken.get(key) || 0;
     taken.set(key, k + 1);
-    return { page: r.page, x: r.x + r.w + 4 + 14 * k, y: r.y + 2 };
+    return { page: r.page, x: r.x + r.w + 4 + 14 * k, y: r.y + r.h / 2, line: true };   // on the line's middle (r.y is its top)
   };
   pdf.setPins(S.threads.filter(() => !S.commentsHidden).map((t) => [t, spot(t)]).filter(([, at]) => at).map(([t, at]) => ({
     id: t.id, ...at, resolved: t.status === 'resolved',
@@ -856,7 +863,7 @@ function claudeBadge() {
 // opts.ask: a chat with Claude (sparkles): the thread's messages go to Claude without @claude
 function composer(label, anchor, opts = {}) {
   const text = h('textarea', { rows: 3, 'aria-label': label,
-    placeholder: opts.ask ? 'Ask Claude about this…' : 'Write a comment. Mention @claude to ask Claude.' });
+    placeholder: opts.ask ? 'Ask Claude about this… (@opus or @fable picks the model)' : 'Write a comment. Mention @claude, @opus or @fable to ask Claude.' });
   const form = h('form', { class: 'composer' + (opts.ask ? ' ask-claude' : ''), onsubmit: async (ev) => {
     ev.preventDefault();
     if (!text.value.trim()) return;
@@ -870,6 +877,11 @@ function composer(label, anchor, opts = {}) {
     if (t) say(opts.ask ? 'Asked Claude' : 'Comment added');
   } }, opts.ask ? h('div', { class: 'ask-head' }, claudeBadge(), 'Ask Claude') : null, text, h('button', { type: 'submit' }, label));
   return form;
+}
+
+// Claude's answers name the model that answered (the request's mention: @opus -> "Claude · Opus").
+function authorName(m) {
+  return m.author === 'Claude' && m.model ? `Claude · ${m.model[0].toUpperCase()}${m.model.slice(1)}` : m.author;
 }
 
 const VERDICT_LABEL = { approve: 'Approved', revise: 'Revise requested', withdraw: 'Verdict withdrawn' };
@@ -887,7 +899,7 @@ function threadView(t, withAnchor) {
   }
   for (const m of t.messages) {
     const msg = h('div', { class: 'msg' + (m.author === 'Claude' ? ' claude' : ''), dataset: { msg: m.id } });
-    msg.append(h('div', { class: 'msg-head' }, h('b', {}, m.author), ' ', h('span', { class: 'muted' }, when(m.time)),
+    msg.append(h('div', { class: 'msg-head' }, h('b', {}, authorName(m)), ' ', h('span', { class: 'muted' }, when(m.time)),
         m.verdict ? h('span', { class: 'chip verdict ' + m.verdict }, VERDICT_LABEL[m.verdict] || m.verdict) : null,
         S.user && m.author === S.user.name && m.author !== 'Claude' ? trashButton(t, m, msg) : null),
       h('div', { class: 'msg-text' }, m.text));
@@ -895,7 +907,7 @@ function threadView(t, withAnchor) {
   }
   if (t.request) box.append(requestChip(t.request));
   if (t.claude_chat && !withAnchor) box.prepend(h('div', { class: 'ask-head' }, claudeBadge(), 'Chat with Claude'));
-  const reply = h('textarea', { rows: 2, placeholder: t.claude_chat ? 'Reply to Claude' : 'Reply (@claude asks Claude)', 'aria-label': 'Reply' });
+  const reply = h('textarea', { rows: 2, placeholder: t.claude_chat ? 'Reply to Claude' : 'Reply (@claude, @opus or @fable asks Claude)', 'aria-label': 'Reply' });
   box.append(h('form', { class: 'composer', onsubmit: async (ev) => {
     ev.preventDefault();
     if (reply.value.trim()) act(`comments/${t.id}/reply`, { text: reply.value }, () => { reply.value = ''; });
@@ -910,6 +922,11 @@ function threadView(t, withAnchor) {
 // Delete a message of one's own: the trash icon asks first, in the thread (Esc or Cancel keeps it).
 const TRASH = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false">' +
   '<path fill="currentColor" d="M9 3h6l1 2h4v2H4V5h4zM6 9h12l-1 12H7zm4 2v8h1.5v-8zm2.5 0v8H14v-8z"/></svg>';
+// Claude's answers that go with a message (store.answers_to): those answering it and no other message left.
+function answersTo(t, id) {
+  const there = new Set(t.messages.map((m) => m.id).filter((x) => x !== id));
+  return t.messages.filter((a) => a.author === 'Claude' && (a.answers || []).includes(id) && !a.answers.some((x) => there.has(x)));
+}
 function trashButton(t, m, msg) {
   const btn = h('button', { type: 'button', class: 'msg-delete', 'aria-label': 'Delete message', title: 'Delete message' });
   btn.innerHTML = TRASH;
@@ -917,10 +934,11 @@ function trashButton(t, m, msg) {
     if (msg.querySelector('.msg-confirm')) return;
     const cancel = () => { row.remove(); btn.focus(); };
     const yes = h('button', { type: 'button', class: 'danger', onclick: () => act(`comments/${t.id}/delete`, { message: m.id },
-      () => say('Message deleted')) }, 'Delete');
-    const row = h('div', { class: 'msg-confirm', role: 'group', 'aria-label': 'Delete this message?',
+      () => say(answersTo(t, m.id).length ? "Message and Claude's answer deleted" : 'Message deleted')) }, 'Delete');
+    const question = answersTo(t, m.id).length ? "Delete this message and Claude's answer?" : 'Delete this message?';
+    const row = h('div', { class: 'msg-confirm', role: 'group', 'aria-label': question,
       onkeydown: (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancel(); } } },
-      h('span', {}, 'Delete this message?'), yes, h('button', { type: 'button', class: 'quiet', onclick: cancel }, 'Cancel'));
+      h('span', {}, question), yes, h('button', { type: 'button', class: 'quiet', onclick: cancel }, 'Cancel'));
     msg.append(row);
     yes.focus();
   });

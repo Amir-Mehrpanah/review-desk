@@ -9,6 +9,8 @@ entry:
       "command": ["claude"],            optional
       "args": [...],                    optional: replaces DEFAULT_ARGS (permissions)
       "timeout_minutes": 60             optional
+      "models": {"opus": "opus", ...}   optional: mention -> --model value
+                                        (store.MODELS is built in)
     }
 
 Every few seconds the agent looks at the project's pending queue (store.py).
@@ -18,13 +20,16 @@ session at a time runs `claude -p PROMPT`: the prompt is the request as
 answers with `review-desk queue answer`, which moves the request to done;
 when it changed the commented text, it names the new text (--quote, --place)
 and the comment is put on it.
+A request records the model its mention asked for (store.py): @claude runs
+without --model (Claude's default model), @opus with --model opus, and so on.
 A later request on the same thread resumes that thread's session (--resume),
-so Claude keeps what it did there.
+so Claude keeps what it did there, with that request's model.
 
 State in <data>/review/<project>/agent/: sessions.json (thread -> session id,
 and the thread being run, so that a request interrupted by a restart runs
 again) and one log per run in logs/. A session that ends without answering
-gets an answer that says so and names its log.
+gets an answer that says so and names its log; when Claude's JSON result is an
+error (a usage limit, say), the answer quotes its message.
 """
 import json
 import os
@@ -82,7 +87,8 @@ class Agent:
     def __init__(self, cfg, project, entry):
         self.cfg, self.project, self.conf = cfg, project, entry["agent"] or {}
         self.cwd = self.conf.get("cwd") and cfg.resolve(self.conf["cwd"]) or entry["latex_root"]
-        self.store = store.Store(cfg.data_dir, project)
+        self.models = store.models_of(cfg, project)
+        self.store = store.Store(cfg.data_dir, project, self.models)
         self.dir = os.path.join(self.store.root, "agent")
         os.makedirs(os.path.join(self.dir, "logs"), exist_ok=True)
         self.state_path = os.path.join(self.dir, "sessions.json")
@@ -117,10 +123,12 @@ class Agent:
         state = self._state()
         state["running"] = thread
         self._save(state)
-        self.store.claim(thread, NOTE)
+        asked = self.store.claim(thread, NOTE)[-1]
         session = state["sessions"].get(thread)
         args = list(self.command) + ["-p", self.prompt(thread), "--output-format", "json"]
         args += self.conf.get("args") or DEFAULT_ARGS
+        if asked.get("model"):
+            args += ["--model", self.models.get(asked["model"], asked["model"])]
         if session:
             args += ["--resume", session]
         log_path = os.path.join(self.dir, "logs", "{}-{}.log".format(thread, time.strftime("%Y%m%dT%H%M%S")))
@@ -150,8 +158,7 @@ class Agent:
         state["running"] = None
         self._save(state)
         if any(e["thread"] == thread for e in self.store.queue()):
-            self.store.reply(thread, store.CLAUDE,
-                             "The Claude session ended without answering (exit {}). Its log: {}".format(code, log_path))
+            self.store.reply(thread, store.CLAUDE, failure(result, code, log_path))
 
     def run(self):
         while True:
@@ -163,6 +170,18 @@ class Agent:
             except Exception as error:      # keep serving; the next poll tries again
                 print("agent ({}): {}".format(self.project, error), file=sys.stderr, flush=True)
             time.sleep(POLL)
+
+
+def failure(result, code, log_path):
+    """The answer for a session that ended without answering: Claude's own
+    error message when its JSON result is an error, else the exit code."""
+    if result.get("is_error") or result.get("api_error"):
+        text = "Claude could not answer: {}".format(
+            " ".join(str(result.get("result") or result.get("api_error") or "an error").split()))
+        if result.get("api_error") == "usage_limit_reached" or result.get("api_error_status") == 429:
+            text += " Ask another model with @opus or @fable."
+        return "{} Its log: {}".format(text, log_path)
+    return "The Claude session ended without answering (exit {}). Its log: {}".format(code, log_path)
 
 
 def start(cfg):

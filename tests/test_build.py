@@ -83,6 +83,36 @@ class BuildTest(unittest.TestCase):
             with open(os.path.join(directory, "manifest.json")) as handle:
                 self.assertEqual(json.load(handle)["bundle_id"], manifest["bundle_id"])
 
+    def test_comment_marks_in_full_and_chapter_builds(self):
+        from reviewdesk import anchor, commentmarks
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(ROOT, "examples", "paper")
+            with open(os.path.join(root, "sections", "intro.tex")) as handle:
+                text = handle.read()
+            base = anchor.text_id(text)
+            start = text.index("The third paragraph")
+            threads = [{"id": "c-1", "status": "open", "anchor": {"type": "source", "file": "sections/intro.tex",
+                                                                  "line": 9, "base": base, "start": start, "end": start + 9}},
+                       {"id": "c-2", "status": "resolved", "anchor": {"type": "source", "file": "sections/intro.tex", "line": 6,
+                                                                      "base": base, "start": text.index("a^2"), "end": text.index("a^2") + 3}}]
+            project = {"id": "paper", "title": "Paper", "main": "main.tex", "latex_root": root,
+                       "build": {"work_dir": os.path.join(tmp, "build"), "commands": "auto", "engine": "pdflatex",
+                                 "path": [TEX_BIN], "env": {}}}
+            for chapter in (None, "sections/intro.tex"):
+                directory, manifest = bundle.build_bundle(project, os.path.join(tmp, "out"), comments=(threads, {base: text}.get),
+                                                          chapter=chapter)
+                self.assertEqual(manifest["build"]["chapter"], chapter)
+                data = commentmarks.load(os.path.join(directory, "commentmarks.json"))
+                self.assertEqual(list(data["marks"]), ["c-1"], chapter)
+                self.assertEqual([(s["id"], s["reason"]) for s in data["skipped"]], [("c-2", "in math")])
+                mark = data["marks"]["c-1"]
+                self.assertEqual((mark["page"], mark["base"], mark["start"]), (1, base, start))
+                self.assertEqual(data["check"], {"checked": 1, "off": 0})
+                with open(os.path.join(directory, "source", "sections", "intro.tex")) as handle:
+                    self.assertEqual(handle.read(), text)   # the bundle's sources carry no marks
+                with open(os.path.join(directory, "source", "main.tex")) as handle:
+                    self.assertNotIn("rdpins", handle.read())
+
 
 if __name__ == "__main__":
     unittest.main()

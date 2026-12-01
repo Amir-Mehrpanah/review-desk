@@ -131,6 +131,25 @@ class CommentsTest(unittest.TestCase):
         done = self.store.queue("done")
         self.assertEqual((done[0]["thread"], done[0]["answer"]), (t["id"], answered["messages"][-1]["id"]))
 
+    def test_a_model_mention_queues_a_request_for_that_model(self):
+        self.assertEqual(store.mention("hi @FABLE and @opus"), (True, "fable"))
+        self.assertEqual(store.mention("@claude, then @opus"), (True, None))
+        self.assertEqual(store.mention("me@opus.example @opusx"), (False, None))
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "@opus is this right?")
+        self.assertEqual(self.store.queue()[0]["model"], "opus")
+        answer = self.store.reply(t["id"], store.CLAUDE, "Yes.")["messages"][-1]
+        self.assertEqual(answer["model"], "opus")
+        self.store.reply(t["id"], "Ann", "@claude and this?")
+        self.assertNotIn("model", self.store.queue()[0])
+        self.assertNotIn("model", store.Store(self.tmp.name, "demo", {}).add_thread(
+            "Ann", {"type": "plan", "node": "n"}, "@claude ok")["messages"][-1])
+
+    def test_a_chat_without_a_mention_keeps_the_model_of_its_last_request(self):
+        chat = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "@fable what is this?", claude_chat=True)
+        self.store.reply(chat["id"], store.CLAUDE, "x")
+        self.store.reply(chat["id"], "Ann", "and why?")
+        self.assertEqual(self.store.queue()[0]["model"], "fable")
+
     def test_claude_chat_queues_every_reviewer_message_without_a_mention(self):
         chat = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "what does this mean?", claude_chat=True)
         normal = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "a plain comment")
@@ -158,6 +177,69 @@ class CommentsTest(unittest.TestCase):
         self.assertEqual(self.store.queue(), [])
         self.assertTrue(self.store.queue("done")[0]["deleted"])
         self.assertEqual((t["status"], [m["text"] for m in self.store.thread(t["id"])["messages"]]), ("open", ["first"]))
+
+    def test_an_answer_records_the_message_it_answers(self):
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "a note")
+        t = self.store.reply(t["id"], "Ann", "@claude what is this?")
+        asked = t["messages"][-1]["id"]
+        t = self.store.reply(t["id"], store.CLAUDE, "It is a test.")
+        self.assertEqual(t["messages"][-1]["answers"], [asked])
+        self.assertEqual(self.store.queue("done")[0]["answer"], t["messages"][-1]["id"])
+
+    def test_deleting_a_message_deletes_claude_answer_to_it_and_keeps_the_rest(self):
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "a note")
+        t = self.store.reply(t["id"], "Ann", "@claude first?")
+        first = t["messages"][-1]["id"]
+        t = self.store.reply(t["id"], store.CLAUDE, "answer one")
+        t = self.store.reply(t["id"], "Ann", "@claude second?")
+        t = self.store.reply(t["id"], store.CLAUDE, "answer two")
+        t = self.store.delete_message(t["id"], "Ann", first)
+        self.assertEqual([m["text"] for m in t["messages"]], ["a note", "@claude second?", "answer two"])
+        self.assertEqual([m["text"] for m in self.store.thread(t["id"])["messages"]], ["a note", "@claude second?", "answer two"])
+
+    def test_deleting_the_only_question_and_its_answer_removes_the_thread(self):
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "@claude look")
+        self.store.reply(t["id"], store.CLAUDE, "looked")
+        t = self.store.delete_message(t["id"], "Ann", t["messages"][0]["id"])
+        self.assertEqual((t["status"], t["removed_reason"]), ("removed", "deleted by its author"))
+
+    def test_an_answer_to_two_requests_stays_while_one_of_them_does(self):
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "ask", claude_chat=True)
+        t = self.store.reply(t["id"], "Ann", "and also")
+        t = self.store.reply(t["id"], store.CLAUDE, "both answered")
+        t = self.store.delete_message(t["id"], "Ann", t["messages"][1]["id"])
+        self.assertEqual([m["text"] for m in t["messages"]], ["ask", "both answered"])
+        t = self.store.delete_message(t["id"], "Ann", t["messages"][0]["id"])
+        self.assertEqual(t["status"], "removed")
+
+    def test_a_fallback_answer_is_linked_and_deleted_with_its_message(self):
+        from reviewdesk import agent
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "note")
+        t = self.store.reply(t["id"], "Ann", "@claude do it")
+        asked = t["messages"][-1]["id"]
+        self.store.claim(t["id"], "working")
+        t = self.store.reply(t["id"], store.CLAUDE, agent.failure({}, 1, "/tmp/x.log"))
+        self.assertEqual(t["messages"][-1]["answers"], [asked])
+        t = self.store.delete_message(t["id"], "Ann", asked)
+        self.assertEqual([m["text"] for m in t["messages"]], ["note"])
+
+    def test_legacy_answers_link_only_through_their_done_entry(self):
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "@claude one")
+        t = self.store.reply(t["id"], store.CLAUDE, "answer one")
+        t = self.store.reply(t["id"], "Ann", "@claude two")
+        t = self.store.reply(t["id"], store.CLAUDE, "answer two")
+        one, ans1, two, ans2 = [m["id"] for m in t["messages"]]
+        raw = util.read_json(self.store._thread_path(t["id"]))     # as written before answers were linked
+        for m in raw["messages"]:
+            m.pop("answers", None)
+        util.write_json(self.store._thread_path(t["id"]), raw)
+        done = os.path.join(self.store._queue_dir("done"), "{}--{}.json".format(t["id"], two))
+        util.write_json(done, dict(util.read_json(done), answer=None))   # its done entry names no answer
+        self.assertEqual([m.get("answers") for m in self.store.thread(t["id"])["messages"]], [None, [one], None, None])
+        t = self.store.delete_message(t["id"], "Ann", two)
+        self.assertEqual([m["text"] for m in t["messages"]], ["@claude one", "answer one", "answer two"])
+        t = self.store.delete_message(t["id"], "Ann", one)
+        self.assertEqual([m["text"] for m in t["messages"]], ["answer two"])
 
     def test_deleting_a_claimed_request_is_refused(self):
         t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "@claude look")
