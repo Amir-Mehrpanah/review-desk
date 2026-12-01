@@ -1,0 +1,32 @@
+/* Plan-status marks in the editor gutter and the PDF margin (js/statusmarks.js).
+   The icon colours are the plan pane's (.st-done, .st-trial, ... in app.css, on the
+   theme tokens); the PDF buttons carry the panel colour so they read on the white
+   page in both themes. */
+.rd-status { width: 16px; }
+.rd-status-mark { width: 16px; text-align: center; cursor: pointer; font-size: 12px; line-height: inherit; user-select: none; }
+.rd-status-mark.multi::after { content: "+"; position: absolute; font-size: 8px; line-height: 1; margin-left: -1px; color: var(--muted); }
+.rd-status-mark.active { background: var(--accent-bg); border-radius: 3px; }
+
+#pdf .status-mark { position: absolute; z-index: 5; display: flex; align-items: center; justify-content: center; padding: 0;
+                    border: 1px solid var(--line); border-radius: 50%; background: var(--panel); line-height: 1; cursor: pointer;
+                    box-shadow: 0 1px 2px var(--page-shadow); }
+#pdf .status-mark:hover { border-color: var(--accent); }
+#pdf .status-mark.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-bg); }
+#pdf .status-mark:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* status edit: the menu of statuses (statusMenu) and the buttons that open it */
+.status-menu { position: fixed; z-index: 50; min-width: 150px; max-height: 70vh; overflow: auto; padding: 4px; border: 1px solid var(--line);
+               border-radius: 6px; background: var(--panel); color: var(--text); box-shadow: 0 4px 14px var(--page-shadow); font-size: 13px; }
+.status-menu-head { padding: 2px 6px 4px; color: var(--muted); font-size: 11px; }
+.status-menu-item { display: flex; align-items: center; gap: 6px; width: 100%; padding: 3px 6px; border: 0; border-radius: 4px;
+                    background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.status-menu-item:hover, .status-menu-item:focus-visible { background: var(--hover); outline: none; }
+.status-menu-item:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+.status-menu-item[aria-checked="true"] { font-weight: 600; }
+.status-menu-item[aria-checked="true"]::after { content: "✓"; margin-left: auto; color: var(--muted); font-weight: normal; }
+button.status-edit { padding: 0; border: 0; background: none; font: inherit; cursor: pointer; border-radius: 3px; }
+button.status-edit:hover { background: var(--hover); }
+button.status-edit:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button.status-chip { padding: 0 6px; border: 1px solid var(--line); border-radius: 9px; color: var(--text); }
+button.status-chip::after { content: " ▾"; color: var(--muted); font-size: 10px; }
+.row > button.status-edit { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; min-width: 16px; color: inherit; }

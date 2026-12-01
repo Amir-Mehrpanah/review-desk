@@ -1,0 +1,414 @@
+import contextlib
+import io
+import json
+import multiprocessing
+import os
+import tempfile
+import threading
+import unittest
+import unittest.mock
+
+from reviewdesk import anchor, auth, cli, spot, store, util
+
+from tests import helpers
+
+
+class CommentsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = store.Store(self.tmp.name, "demo")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_place_maps_from_the_kept_base_and_stores_the_rebased_anchor(self):
+        old = "a\nkeep \\cite{x} here\nb \\cite{x}\n"
+        self.store.put_blob(old)
+        t = self.store.add_thread("Ann", anchor.make(old, "f.tex", 2, 2, "\\cite{x}", ch=5), "hi")
+        new = "top\n" + old
+        at = self.store.place(t, new)
+        self.assertEqual((at["line"], at["status"]), (3, "moved"))
+        stored = self.store.thread(t["id"])["anchor"]
+        self.assertEqual((stored["base"], stored["line"], stored["orig_line"]), (anchor.text_id(new), 3, 2))
+        self.assertEqual(self.store.blob(stored["base"]), new)
+        self.assertEqual(self.store.place(self.store.thread(t["id"]), new)["status"], "moved")
+
+    def test_place_keeps_a_comment_whose_text_was_edited(self):
+        old = "a\nkeep \\cite{x} here\nb \\cite{x}\n"
+        self.store.put_blob(old)
+        t = self.store.add_thread("Ann", anchor.make(old, "f.tex", 2, 2, "keep \\cite{x} here", ch=0), "@claude look")
+        new = old.replace("keep \\cite{x}", "keep \\cite{y}")
+        at = self.store.place(t, new)
+        self.assertEqual((at["line"], at["status"]), (2, "exact"))
+        stored = self.store.thread(t["id"])
+        self.assertEqual((stored["status"], stored["anchor"]["quote"]), ("open", "keep \\cite{y} here"))
+        self.assertEqual(len(self.store.queue()), 1)
+
+    def test_place_removes_a_comment_whose_text_was_deleted(self):
+        old = "a\nkeep \\cite{x} here\nb \\cite{x}\n"
+        self.store.put_blob(old)
+        t = self.store.add_thread("Ann", anchor.make(old, "f.tex", 2, 2, "\\cite{x}", ch=5), "@claude look")
+        self.assertEqual(len(self.store.queue()), 1)
+        at = self.store.place(t, old.replace("keep \\cite{x} here\n", ""))
+        self.assertEqual(at, {"status": "removed", "reason": "its text was deleted"})
+        stored = self.store.thread(t["id"])
+        self.assertEqual((stored["status"], stored["removed_reason"], t["status"]), ("removed", "its text was deleted", "removed"))
+        self.assertTrue(stored["removed_at"])
+        self.assertEqual(self.store.queue(), [])     # its request left the queue
+
+    def test_place_a_legacy_anchor_only_when_unique(self):
+        text = "one\ntwo\n"
+        legacy = {"type": "source", "file": "f.tex", "line": 2, "end_line": 2, "quote": "two", "before": "one\n", "after": "\n"}
+        t = self.store.add_thread("Ann", legacy, "hi")
+        self.assertEqual(self.store.place(dict(t), "x\n" + text)["status"], "moved")
+        self.assertEqual(self.store.thread(t["id"])["anchor"]["start"], 6)
+        u = self.store.add_thread("Ann", legacy, "hi")
+        self.assertEqual(self.store.place(u, text + text)["status"], "removed")
+        self.assertEqual(self.store.thread(u["id"])["removed_reason"], "its text is no longer in the file")
+
+    def test_an_older_spot_src_gets_its_bundle_text_as_base(self):
+        text = "a\nthe spot line\nb\n"
+        directory = os.path.join(self.tmp.name, "bundles", "demo", "B1", "source")
+        os.makedirs(directory)
+        with open(os.path.join(directory, "f.tex"), "w") as handle:
+            handle.write(text)
+        src = anchor.make(text, "f.tex", 2, 2)
+        for key in ("base", "start", "end"):
+            src.pop(key)
+        target = {"type": "pdf", "page": 1, "x": 1, "y": 1, "bundle": "B1", "src": dict(src, dx=1.0, dy=2.0, nth=0)}
+        got = spot.base_of(self.tmp.name, "demo", target)
+        self.assertEqual((got["base"], got["start"], got["dx"]), (anchor.text_id(text), 2, 1.0))
+        self.assertEqual(self.store.blob(got["base"]), text)
+        target["src"]["before"] = "not what it was made with"
+        self.assertIsNone(spot.base_of(self.tmp.name, "demo", target))
+
+    def test_thread_reply_resolve(self):
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "01-intro"}, " First. ")
+        self.assertEqual((t["status"], t["author"], t["messages"][0]["text"]), ("open", "Ann", "First."))
+        self.store.reply(t["id"], "Bob", "Second.")
+        self.store.set_status(t["id"], "Bob", "resolved")
+        got = self.store.thread(t["id"])
+        self.assertEqual([m["author"] for m in got["messages"]], ["Ann", "Bob"])
+        self.assertEqual((got["status"], got["status_by"]), ("resolved", "Bob"))
+        self.assertEqual(len(self.store.threads()), 1)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp.name, "review", "demo", "comments", t["id"] + ".json")))
+
+    def test_every_anchor_type(self):
+        for anchor in ({"type": "source", "file": "a.tex", "line": 3, "end_line": 4, "quote": "q"},
+                       {"type": "pdf", "page": 2, "x": 10.26, "y": 20},
+                       {"type": "plan", "node": "n"}, {"type": "hitl", "item": "3.1"}):
+            self.assertEqual(self.store.add_thread("Ann", anchor, "x")["anchor"]["type"], anchor["type"])
+        self.assertEqual(len(self.store.threads()), 4)
+
+    def test_bad_input_is_refused(self):
+        for anchor in (None, {"type": "nope"}, {"type": "source", "file": "a.tex"}, {"type": "pdf", "page": "x", "x": 1, "y": 1}):
+            with self.assertRaises(store.StoreError):
+                self.store.add_thread("Ann", anchor, "x")
+        with self.assertRaises(store.StoreError):
+            self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "   ")
+        with self.assertRaises(store.StoreError):
+            self.store.thread("../../etc/passwd")
+        with self.assertRaises(store.StoreError):
+            self.store.set_status("c-1-a", "Ann", "resolved")
+
+    def test_unknown_anchor_fields_are_dropped(self):
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "n", "author": "Mallory", "junk": 1}, "x")
+        self.assertEqual(t["anchor"], {"type": "plan", "node": "n"})
+
+    def test_claude_mention_is_queued_and_answer_clears_it(self):
+        plain = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "no mention, mail me at ann@claude.example")
+        self.assertEqual(self.store.queue(), [])
+        t = self.store.add_thread("Ann", {"type": "source", "file": "a.tex", "line": 3, "quote": "q"},
+                                  "@Claude is this claim right?")
+        self.store.reply(plain["id"], "Bob", "what do you think, @claude?")
+        queue = self.store.queue()
+        self.assertEqual(sorted(e["thread"] for e in queue), sorted([t["id"], plain["id"]]))
+        entry = next(e for e in queue if e["thread"] == t["id"])
+        self.assertEqual((entry["asked_by"], entry["anchor"]["file"], entry["project"]), ("Ann", "a.tex", "demo"))
+        answered = self.store.reply(t["id"], store.CLAUDE, "Yes, by Theorem 2.")
+        self.assertEqual(answered["messages"][-1]["author"], "Claude")
+        self.assertEqual([e["thread"] for e in self.store.queue()], [plain["id"]])
+        done = self.store.queue("done")
+        self.assertEqual((done[0]["thread"], done[0]["answer"]), (t["id"], answered["messages"][-1]["id"]))
+
+    def test_claude_chat_queues_every_reviewer_message_without_a_mention(self):
+        chat = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "what does this mean?", claude_chat=True)
+        normal = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "a plain comment")
+        self.assertTrue(chat["claude_chat"])
+        self.assertNotIn("claude_chat", normal)
+        self.assertEqual([(e["thread"], e["text"]) for e in self.store.queue()], [(chat["id"], "what does this mean?")])
+        self.store.reply(chat["id"], store.CLAUDE, "It means x.")
+        self.assertEqual(self.store.queue(), [])
+        self.store.reply(normal["id"], "Bob", "no mention here")
+        self.assertEqual(self.store.queue(), [])
+        self.store.reply(chat["id"], "Bob", "and why?")
+        self.assertEqual([(e["thread"], e["asked_by"]) for e in self.store.queue()], [(chat["id"], "Bob")])
+
+    def test_author_deletes_a_message_and_its_pending_request(self):
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "first")
+        t = self.store.reply(t["id"], "Ann", "forgot it: claude, what is this?")
+        t = self.store.reply(t["id"], "Ann", "@claude what is this?")
+        asked = t["messages"][-1]["id"]
+        with self.assertRaises(store.NotYours):
+            self.store.delete_message(t["id"], "Bob", asked)
+        self.assertEqual(len(self.store.queue()), 1)
+        t = self.store.delete_message(t["id"], "Ann", t["messages"][1]["id"])
+        self.assertEqual([m["text"] for m in t["messages"]], ["first", "@claude what is this?"])
+        t = self.store.delete_message(t["id"], "Ann", asked)
+        self.assertEqual(self.store.queue(), [])
+        self.assertTrue(self.store.queue("done")[0]["deleted"])
+        self.assertEqual((t["status"], [m["text"] for m in self.store.thread(t["id"])["messages"]]), ("open", ["first"]))
+
+    def test_deleting_a_claimed_request_is_refused(self):
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "@claude look")
+        self.store.claim(t["id"], "looking")
+        with self.assertRaises(store.Busy):
+            self.store.delete_message(t["id"], "Ann", t["messages"][0]["id"])
+        self.assertEqual(len(self.store.thread(t["id"])["messages"]), 1)
+
+    def test_deleting_the_only_message_removes_the_thread(self):
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "ask without mention", claude_chat=True)
+        t = self.store.delete_message(t["id"], "Ann", t["messages"][0]["id"])
+        stored = self.store.thread(t["id"])
+        self.assertEqual((stored["status"], stored["removed_reason"]), ("removed", "deleted by its author"))
+        self.assertEqual(self.store.queue(), [])
+
+    def test_claim_marks_a_request_working_until_answered(self):
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "@claude ground this")
+        self.assertEqual(self.store.requests()[t["id"]]["state"], "queued")
+        entries = self.store.claim(t["id"], "  running citation\n grounding ")
+        self.assertEqual(len(entries), 1)
+        entry = self.store.queue()[0]
+        self.assertEqual((entry["state"], entry["note"], entry["claimed_by"]), ("working", "running citation grounding", "Claude"))
+        self.assertTrue(entry["claimed"])
+        self.assertEqual(self.store.requests(), {t["id"]: {"state": "working", "time": entry["claimed"],
+                                                          "note": "running citation grounding"}})
+        self.store.reply(t["id"], store.CLAUDE, "Done.")
+        self.assertEqual((self.store.queue(), self.store.requests()), ([], {}))
+        self.assertEqual(self.store.queue("done")[0]["state"], "working")
+
+    def test_claim_needs_a_pending_request(self):
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "no mention")
+        with self.assertRaisesRegex(store.StoreError, "no pending request"):
+            self.store.claim(t["id"])
+
+    def test_queue_claim_command_and_list_marks_working(self):
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "@claude check")
+        other = self.store.add_thread("Ann", {"type": "plan", "node": "m"}, "@claude also")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["--data", self.tmp.name, "queue", "claim", "demo", t["id"], "reading the proof"]), 0)
+            self.assertEqual(cli.main(["--data", self.tmp.name, "queue", "list", "demo"]), 0)
+        text = out.getvalue()
+        self.assertIn("claimed 1 request(s) on {}: reading the proof".format(t["id"]), text)
+        line = next(l for l in text.splitlines() if l.startswith("demo  " + t["id"]))
+        self.assertIn("[working: reading the proof]", line)
+        line = next(l for l in text.splitlines() if l.startswith("demo  " + other["id"]))
+        self.assertNotIn("[working", line)
+        self.assertIn("2 pending request(s)", text)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["--data", self.tmp.name, "queue", "claim", "demo", "c-1-a"]), 1)
+
+
+class AnswerQuoteTest(unittest.TestCase):
+    """`queue answer --quote [--place]`: Claude names the text it wrote; the comment goes on it, or the answer fails."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        project, _, self.top = helpers.make_project(self.tmp.name)
+        self.path = os.path.join(project["latex_root"], "sec", "intro.tex")
+        cfg = helpers.make_config(self.tmp.name, {"demo": project})
+        self.base = ["--config", cfg.path, "queue", "answer", "demo"]
+        self.store = store.Store(cfg.data_dir, "demo")
+        text = helpers.INTRO
+        self.store.put_blob(text)
+        self.thread = self.store.add_thread("Ann", anchor.make(text, "sec/intro.tex", 3, 3, "First paragraph."),
+                                            "@claude clean up my grammar.")["id"]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def answer(self, *options):
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), \
+                unittest.mock.patch("sys.stdin", io.StringIO("Done at sec/intro.tex:3.")):
+            code = cli.main(self.base + [self.thread] + list(options) + ["-"])
+        return code, err.getvalue()
+
+    def test_the_comment_goes_on_the_quoted_new_text(self):
+        helpers.write(self.path, helpers.INTRO.replace("First paragraph.", "The first paragraph, rewritten."))
+        self.assertEqual(self.answer("--quote", "The first paragraph, rewritten."), (0, ""))
+        thread = self.store.thread(self.thread)
+        a = thread["anchor"]
+        with open(self.path) as handle:
+            text = handle.read()
+        self.assertEqual((a["line"], a["orig_line"], a["base"], text[a["start"]:a["end"]]),
+                         (3, 3, anchor.text_id(text), "The first paragraph, rewritten."))
+        self.assertEqual(self.store.blob(a["base"]), text)
+        self.assertEqual(self.store.place(thread, text)["status"], "exact")
+        self.assertEqual((thread["messages"][-1]["author"], self.store.queue()), (store.CLAUDE, []))
+
+    def test_place_names_new_lines_and_reopens_a_removed_thread(self):
+        helpers.write(self.path, helpers.INTRO.replace("First paragraph.\n", "") + "A new paragraph\nin two lines.\n")
+        with open(self.path) as handle:
+            text = handle.read()
+        self.assertEqual(self.store.place(self.store.thread(self.thread), text)["status"], "removed")
+        code, _ = self.answer("--quote", "A new paragraph\nin two lines.", "--place", "sec/intro.tex:5-6")
+        self.assertEqual(code, 0)
+        thread = self.store.thread(self.thread)
+        self.assertEqual((thread["status"], "removed_at" in thread, thread["anchor"]["line"], thread["anchor"]["end_line"]),
+                         ("open", False, 5, 6))
+
+    def test_a_quote_not_there_or_there_twice_fails_and_posts_nothing(self):
+        helpers.write(self.path, helpers.INTRO.replace("First paragraph.", "One paragraph, one paragraph."))
+        code, err = self.answer("--quote", "First paragraph.")
+        self.assertEqual(code, 1)
+        self.assertIn("does not occur verbatim on sec/intro.tex:3", err)
+        code, err = self.answer("--quote", "paragraph")
+        self.assertEqual(code, 1)
+        self.assertIn("occurs 2 times", err)
+        code, err = self.answer("--quote", "Second paragraph.", "--place", "sec/intro.tex:3")
+        self.assertEqual(code, 1)
+        thread = self.store.thread(self.thread)
+        self.assertEqual((len(thread["messages"]), thread["anchor"]["quote"]), (1, "First paragraph."))
+        self.assertEqual(len(self.store.queue()), 1)
+
+
+class AnglesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = store.Store(self.tmp.name, "demo")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_propose_edit_choose(self):
+        unit = "plan:02-kappa-c2"
+        self.store.propose_angle(unit, "Claude", "Open with the  failure case,\nthen the fix", "1. case\n2. fix")
+        record = self.store.propose_angle(unit, "Ann", "Start from the theorem")
+        first, second = record["proposals"]
+        self.assertEqual(first["statement"], "Open with the failure case, then the fix")
+        self.assertEqual((first["author"], second["author"], record["choice"]), ("Claude", "Ann", None))
+        record = self.store.choose_angle(unit, "Ann", second["id"])
+        self.assertEqual((record["choice"]["proposal"], record["choice"]["author"]), (second["id"], "Ann"))
+        self.assertTrue(record["choice"]["time"])
+        record = self.store.edit_angle(unit, "Bob", first["id"], "Open with the failure case", "")
+        self.assertEqual((record["proposals"][0]["statement"], record["proposals"][0]["edited_by"]),
+                         ("Open with the failure case", "Bob"))
+        self.assertEqual([e["event"] for e in record["history"]], ["propose", "propose", "choose", "edit"])
+        self.assertEqual(record["history"][-1]["before"]["outline"], "1. case\n2. fix")
+        self.assertIsNone(self.store.choose_angle(unit, "Ann", None)["choice"])
+        self.assertEqual(list(self.store.angles()), [unit])
+
+    def test_choices_json(self):
+        record = self.store.propose_angle("plan:a", "Claude", "first", "o", ref="A1")
+        self.store.propose_angle("plan:b", "Claude", "undecided")
+        self.store.choose_angle("plan:a", "Ann", record["proposals"][0]["id"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["--data", self.tmp.name, "angles", "choices", "demo", "--json"]), 0)
+        row, = json.loads(out.getvalue())
+        self.assertEqual(list(row), ["unit", "statement", "outline", "proposed_by", "chosen_by", "time",
+                                     "proposal", "edited", "ref"])
+        self.assertEqual((row["unit"], row["statement"], row["chosen_by"], row["edited"], row["ref"]),
+                         ("plan:a", "first", "Ann", False, "A1"))
+
+    def test_bad_input(self):
+        with self.assertRaises(store.StoreError):
+            self.store.propose_angle("no-kind", "Ann", "x")
+        with self.assertRaises(store.StoreError):
+            self.store.propose_angle("plan:n", "Ann", "  ")
+        with self.assertRaises(store.StoreError):
+            self.store.choose_angle("plan:n", "Ann", "a-missing")
+
+
+class AuthTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.auth = auth.Auth(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_login_and_identify(self):
+        user, token = self.auth.login("Ann  Lee")
+        self.assertEqual((user.id, user.name), ("ann-lee", "Ann Lee"))
+        who = self.auth.identify("other=1; rd_session=" + token)
+        self.assertEqual(who.name, "Ann Lee")
+        self.assertIsNone(self.auth.identify("rd_session=forged"))
+        self.assertIsNone(self.auth.identify(None))
+        self.auth.logout("rd_session=" + token)
+        self.assertIsNone(self.auth.identify("rd_session=" + token))
+
+    def test_first_login_creates_the_reviewer_once(self):
+        self.auth.login("Ann")
+        self.auth.login("ann")
+        self.assertEqual([u["name"] for u in self.auth.users()], ["Ann"])
+        self.assertEqual(os.stat(self.auth.users_path).st_mode & 0o777, 0o600)
+        _, token = self.auth.login("Ann")
+        with open(self.auth.sessions_path) as handle:
+            self.assertNotIn(token, handle.read())
+
+    def test_bad_and_reserved_names(self):
+        for name in ("", "  ", "a<b", "x" * 61, "Claude", " claude ", "System"):
+            with self.assertRaises(auth.AuthError, msg=name):
+                self.auth.login(name)
+            with self.assertRaises(auth.AuthError, msg=name):
+                self.auth.add_user(name)
+
+    def test_removing_a_reviewer_ends_their_sessions(self):
+        _, token = self.auth.login("Ann")
+        self.auth.remove_user("ann")
+        self.assertIsNone(self.auth.identify("rd_session=" + token))
+
+
+def _count(path, times):
+    for _ in range(times):
+        with util.file_lock(path + ".lock"):
+            util.write_json(path, util.read_json(path, 0) + 1)
+
+
+def _add_users(data, prefix, times):
+    accounts = auth.Auth(data)
+    for i in range(times):
+        accounts.add_user("{} {}".format(prefix, i))
+
+
+class LockTest(unittest.TestCase):
+    """file_lock keeps a read-modify-write whole across threads and processes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "n.json")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_both(self, start, target, args):
+        workers = [start(target=target, args=args) for _ in range(2)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+
+    def test_two_threads(self):
+        self.run_both(threading.Thread, _count, (self.path, 200))
+        self.assertEqual(util.read_json(self.path), 400)
+
+    def test_two_processes(self):
+        fork = multiprocessing.get_context("fork")
+        self.run_both(fork.Process, _count, (self.path, 200))
+        self.assertEqual(util.read_json(self.path), 400)
+
+    def test_accounts_from_two_processes(self):
+        fork = multiprocessing.get_context("fork")
+        workers = [fork.Process(target=_add_users, args=(self.tmp.name, p, 30)) for p in ("Ann", "Bob")]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+        self.assertEqual(len(auth.Auth(self.tmp.name).users()), 60)
+
+
+if __name__ == "__main__":
+    unittest.main()

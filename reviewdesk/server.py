@@ -1,0 +1,672 @@
+"""The web server: serves the page, the current bundle of each project, and
+stores what reviewers add. Standard library only.
+
+It binds to 127.0.0.1 and refuses requests whose Host header is not a loopback
+name, so it is reachable only from this machine or through an ssh tunnel.
+Every write is stamped with the user of the session cookie.
+"""
+import json
+import mimetypes
+import os
+import re
+import sys
+import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from . import anchor, auth as auth_mod, bundle, compile as compile_mod, diff as diff_mod, repo, store, util
+from . import config as config_mod, source as source_mod   # commit
+from . import statusedit   # status edit
+from . import grounding as grounding_mod   # live grounding
+from . import citemarks as citemarks_mod   # exact citation positions
+from . import spot   # the source place of a PDF spot comment
+
+STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+MAX_BODY = 4 * 1024 * 1024
+CHUNK = 256 * 1024
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+       "img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; "
+       "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+LOOPBACK = ("127.0.0.1", "localhost", "[::1]")
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("application/octet-stream", ".bcmap")
+mimetypes.add_type("application/octet-stream", ".pfb")
+
+
+class HttpError(Exception):
+    def __init__(self, status, message):
+        Exception.__init__(self, message)
+        self.status = status
+        self.message = message
+
+
+class App:
+    """State shared by all requests."""
+
+    def __init__(self, data_dir, secure_cookies=False, config=None):
+        self.data_dir = data_dir
+        self.auth = auth_mod.Auth(data_dir)
+        self.secure_cookies = secure_cookies
+        self.builds = compile_mod.Builds(data_dir, config)
+        self.config = config   # commit
+        self.grounding_lock = threading.Lock()   # live grounding: per project, its roots and the last placed file
+        self.grounding_roots = {}
+        self.grounding_cache = {}
+        self.grounding_live = {}   # per project: the records with their editor places in the files on disk
+
+    def source(self, project):   # commit: the project's own git repository, from the config only
+        if not self.config:
+            return None
+        try:
+            return source_mod.Source.at(self.config.project(project)["latex_root"])
+        except config_mod.ConfigError:
+            return None
+
+    def bundle(self, project):
+        directory, manifest = bundle.current_bundle(self.data_dir, project)
+        if not manifest:
+            raise HttpError(404, "no such project")
+        return directory, manifest
+
+    def file_text(self, project, manifest, directory, path):
+        """Current text of an editable file: the source working tree's file as it
+        is on disk now (source.py), else the published copy. -> (text, sha, published text)"""
+        if path not in {f["path"] for f in manifest["source"]["files"]}:
+            raise HttpError(404, "no such file")
+        with open(os.path.join(directory, "source", path), "rb") as handle:
+            published = handle.read()
+        source = self.source(project)
+        data, sha = source.read(path) if source else (None, None)
+        if data is None:
+            data, sha = published, repo.blob_sha(published)
+        return data.decode("utf-8", errors="replace"), sha, published.decode("utf-8", errors="replace")
+
+    def grounding(self, project, directory, manifest):
+        """Live grounding records: the project's cited_papers/grounding.json as it is
+        on disk now, placed in the current bundle's sources for the PDF (grounding.py,
+        as publish does) and in the files on disk for the editor (grounding_editor),
+        so a grounding run shows without a republish. Reread only when the bundle,
+        the file's mtime or size, or a cited file on disk changes. -> (stamp, data);
+        the stamp changes exactly when the data does. Without a config: the bundle's copy."""
+        try:
+            entry = self.config.project(project) if self.config else None
+        except config_mod.ConfigError:
+            entry = None
+        published = os.path.join(directory, "grounding.json")
+        if entry is None:
+            if not os.path.isfile(published):
+                return manifest["bundle_id"], grounding_mod.empty()
+            with open(published, encoding="utf-8") as handle:
+                return manifest["bundle_id"], json.load(handle)
+        with self.grounding_lock:
+            roots = self.grounding_roots.get(project)
+            if roots is None:
+                roots = self.grounding_roots[project] = grounding_mod.roots(entry)
+            cached = self.grounding_cache.get(project)
+        path = grounding_mod.find_file(roots)
+        try:
+            st = os.stat(path) if path else None
+        except OSError:
+            st = None
+        stamp = "{}:{}:{}:{}".format(manifest["bundle_id"], path or "", st.st_mtime_ns if st else 0, st.st_size if st else 0)
+        files = [f["path"] for f in manifest["source"]["files"]]
+        if cached and cached[0] == stamp:
+            data = cached[1]
+        else:
+            # the PDF's side: each record placed in the bundle's own sources (the PDF's text)
+            read_source = util.Sources(os.path.join(directory, "source"), files).text
+            try:
+                marks = citemarks_mod.load(os.path.join(directory, "citemarks.json"))
+                data = grounding_mod.place(path if st else None, entry, files, read_source, marks)
+            except grounding_mod.GroundingError:
+                # half written (the skill is saving it) or broken: keep what was shown, try again next time
+                if cached and cached[0].startswith(manifest["bundle_id"] + ":"):
+                    stamp, data = cached
+                else:
+                    stamp, data = stamp + ":broken", grounding_mod.empty()
+            else:
+                with self.grounding_lock:
+                    self.grounding_cache[project] = (stamp, data)
+        return self.grounding_editor(project, stamp, data, files)
+
+    def grounding_editor(self, project, stamp, data, files):
+        """The editor's side: each record placed by the same rules in its file as it
+        is on disk now (the text the editor shows), never mapped from the PDF's
+        sources. The stamp also changes when one of those files does."""
+        source = self.source(project)
+        if not source or not data["citations"]:
+            return stamp, data
+        names = sorted({c["file"] for c in data["citations"]} & set(files))
+        disk = {name: source.read(name) for name in names}
+        stamp = "{}:{}".format(stamp, repo.blob_sha("\n".join(
+            "{} {}".format(name, disk[name][1]) for name in names).encode()))
+        with self.grounding_lock:
+            cached = self.grounding_live.get(project)
+        if cached and cached[0] == stamp:
+            return cached
+        texts = {name: data_sha[0].decode("utf-8", errors="replace") for name, data_sha in disk.items()
+                 if data_sha[0] is not None}
+        cites = [dict(c, editor=grounding_mod.editor_place(c, texts.get(c["file"]), disk.get(c["file"], (None, None))[1]))
+                 for c in data["citations"]]
+        out = (stamp, dict(data, citations=cites))
+        with self.grounding_lock:
+            self.grounding_live[project] = out
+        return out
+
+    def disk_status(self, project, manifest):
+        """How the working tree differs from the sources of the PDF: `changed`
+        (files saved or edited since the build), `tree` (a stamp of the files'
+        blob ids, so the page knows when to refetch diffs), `can_save`."""
+        source = self.source(project)
+        changed, shas = [], []
+        for entry in manifest["source"]["files"]:
+            sha = source.read(entry["path"])[1] if source else None
+            if sha and sha != entry.get("sha"):
+                changed.append(entry["path"])
+            shas.append(sha or entry.get("sha") or "")
+        legacy = repo.Repo(self.data_dir, project).state().get("legacy_review", 0)
+        return {"ready": True, "changed": changed, "can_save": bool(source), "legacy_review": legacy,
+                "tree": repo.blob_sha("\n".join(shas).encode())}
+
+    def lock(self, project):
+        """One save or commit at a time per project."""
+        return util.file_lock(os.path.join(self.data_dir, "review", util.safe_name(project), ".commit.lock"))
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "review-desk"
+    sys_version = ""
+    app = None
+    quiet = False
+
+    # ---- plumbing --------------------------------------------------------
+    def log_message(self, fmt, *args):
+        if not self.quiet:
+            sys.stderr.write("%s %s\n" % (self.log_date_time_string(), fmt % args))
+
+    def _headers(self, status, ctype, length, extra=None):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(length))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", CSP)
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+
+    def send_json(self, data, status=200, extra=None):
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        headers = {"Cache-Control": "no-store"}
+        headers.update(extra or {})
+        self._headers(status, "application/json; charset=utf-8", len(body), headers)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def send_file(self, path, ctype=None, extra=None):
+        """Stream a file in chunks, honouring a single Range; never reads it whole."""
+        try:
+            size = os.path.getsize(path)
+            handle = open(path, "rb")
+        except OSError:
+            raise HttpError(404, "not found")
+        with handle:
+            ctype = ctype or mimetypes.guess_type(path)[0] or "application/octet-stream"
+            if ctype.startswith("text/") or ctype == "application/json":
+                ctype += "; charset=utf-8"
+            start, end, status = 0, size - 1, 200
+            headers = {"Accept-Ranges": "bytes"}
+            headers.update(extra or {})
+            match = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "").strip())
+            if match and (match.group(1) or match.group(2)) and "Content-Encoding" not in headers:
+                if match.group(1):
+                    start = int(match.group(1))
+                    end = min(int(match.group(2)), size - 1) if match.group(2) else size - 1
+                else:
+                    start = max(0, size - int(match.group(2)))
+                if start > end or start >= size:
+                    self._headers(416, ctype, 0, {"Content-Range": "bytes */{}".format(size)})
+                    return
+                status = 206
+                headers["Content-Range"] = "bytes {}-{}/{}".format(start, end, size)
+            self._headers(status, ctype, end - start + 1, headers)
+            if self.command == "HEAD":
+                return
+            handle.seek(start)
+            left = end - start + 1
+            while left > 0:
+                block = handle.read(min(CHUNK, left))
+                if not block:
+                    break
+                self.wfile.write(block)
+                left -= len(block)
+
+    def read_json(self):
+        if "application/json" not in self.headers.get("Content-Type", ""):
+            raise HttpError(415, "send application/json")
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise HttpError(400, "bad Content-Length")
+        if length > MAX_BODY:
+            raise HttpError(413, "request too large")
+        try:
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+        except ValueError:
+            raise HttpError(400, "bad JSON")
+        if not isinstance(data, dict):
+            raise HttpError(400, "expected a JSON object")
+        return data
+
+    def check_origin(self):
+        """Loopback Host only (stops DNS rebinding); same-origin writes only."""
+        host = self.headers.get("Host", "")
+        name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
+        if name not in LOOPBACK:
+            raise HttpError(403, "this server answers only on localhost")
+        if self.command == "POST":
+            origin = self.headers.get("Origin")
+            if origin and urllib.parse.urlsplit(origin).netloc != host:
+                raise HttpError(403, "cross-origin request refused")
+            if self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
+                raise HttpError(403, "cross-site request refused")
+
+    def user(self):
+        user = self.app.auth.identify(self.headers.get("Cookie"))
+        if not user:
+            raise HttpError(401, "log in first")
+        return user
+
+    def dispatch(self):
+        try:
+            self.check_origin()
+            url = urllib.parse.urlsplit(self.path)
+            query = urllib.parse.parse_qs(url.query)
+            parts = [urllib.parse.unquote(p) for p in url.path.split("/") if p]
+            self.route(parts, query)
+        except HttpError as error:
+            self.send_json({"error": error.message}, error.status)
+        except (store.StoreError, auth_mod.AuthError) as error:
+            self.send_json({"error": str(error)}, 400)
+        except repo.Conflict as error:
+            self.send_json({"error": str(error)}, 409)
+        except repo.RepoError as error:
+            self.send_json({"error": str(error)}, 500)
+        except compile_mod.BuildError as error:
+            self.send_json({"error": str(error)}, error.status)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception as error:  # a bug: report it, keep serving
+            sys.stderr.write("error: {!r} on {}\n".format(error, self.path))
+            try:
+                self.send_json({"error": "internal error"}, 500)
+            except Exception:
+                self.close_connection = True
+
+    do_GET = do_POST = do_HEAD = dispatch
+
+    # ---- routes ----------------------------------------------------------
+    def route(self, parts, query):
+        get = self.command in ("GET", "HEAD")
+        post = self.command == "POST"
+        if get and not parts:
+            return self.send_file(os.path.join(STATIC, "index.html"), extra={"Cache-Control": "no-cache"})
+        if get and parts[0] == "static":
+            return self.static(parts[1:])
+        if parts[:2] == ["api", "session"] and len(parts) == 2:
+            return self.session()
+        if parts[:1] != ["api"]:
+            raise HttpError(404, "not found")
+        user = self.user()
+        if get and parts == ["api", "projects"]:
+            return self.send_json([{"id": m["project"], "title": m["title"], "bundle": m["bundle_id"]}
+                                   for m in bundle.list_projects(self.app.data_dir)])
+        if len(parts) >= 4 and parts[1] == "p":
+            project, what, rest = parts[2], parts[3], parts[4:]
+            directory, manifest = self.app.bundle(project)
+            if get and what == "manifest" and not rest:
+                return self.send_json({"manifest": manifest, "repo": self.app.disk_status(project, manifest)})
+            if get and what == "status" and not rest:
+                return self.send_json({"bundle": manifest["bundle_id"],
+                                       "repo": self.app.disk_status(project, manifest),
+                                       "compile": self.app.builds.status(project)})
+            if what == "compile" and not rest:
+                if post:
+                    body = self.read_json() or {}
+                    # {"chapter": "chapters/x.tex"}: only the top-level part holding that file
+                    chapter = self.app.builds.unit(project, str(body["chapter"])) if body.get("chapter") else None
+                    build, started = self.app.builds.start(project, user, chapter)
+                    return self.send_json(dict(self.app.builds.status(project), build=build, started=started))
+                if get:
+                    return self.send_json(self.app.builds.status(project))
+            if get and what == "grounding" and not rest:   # live grounding (App.grounding)
+                stamp, data = self.app.grounding(project, directory, manifest)
+                return self.send_json(dict(data, stamp=stamp))
+            if get and what == "live" and not rest:   # the page's cheap poll: a new bundle, new grounding records, a new HEAD
+                source = self.app.source(project)   # head: a commit outside the desk moves the diff base
+                # files: each source file's blob id in the working tree now, so the editor
+                # shows a change made on disk (an agent, another editor) without a reload
+                files = {f["path"]: source.read(f["path"])[1] for f in manifest["source"]["files"]} if source else {}
+                return self.send_json({"bundle": manifest["bundle_id"],
+                                       "grounding": self.app.grounding(project, directory, manifest)[0],
+                                       "head": source.resolve("HEAD") if source else None,
+                                       "files": files})
+            if get and what == "bib" and not rest:   # the build's bibliography (bib.py); {} for an older bundle
+                path = os.path.join(directory, "bib.json")
+                if not os.path.isfile(path):
+                    return self.send_json({})
+                return self.send_file(path, "application/json", {"Cache-Control": "no-cache"})
+            if get and what in ("plan", "hitl", "goals") and not rest:
+                return self.send_file(os.path.join(directory, what + ".json"), "application/json",
+                                      {"Cache-Control": "no-cache"})
+            if get and what == "synctex" and not rest:
+                path = os.path.join(directory, "synctex.json.gz")
+                if not os.path.isfile(path):
+                    return self.send_json({"version": 1, "unit": 10, "files": [], "pages": []})
+                # one URL for every bundle: revalidated by the bundle id, never a stale index after a republish
+                etag = '"{}"'.format(manifest["bundle_id"])
+                if self.headers.get("If-None-Match") == etag:
+                    return self._headers(304, "application/json", 0, {"ETag": etag, "Cache-Control": "private, no-cache"})
+                return self.send_file(path, "application/json",
+                                      {"Content-Encoding": "gzip", "Cache-Control": "private, no-cache", "ETag": etag})
+            if get and what == "pdf" and not rest:
+                return self.send_file(os.path.join(directory, "document.pdf"), "application/pdf",
+                                      {"Cache-Control": "private, max-age=86400",
+                                       "ETag": '"{}"'.format(manifest["pdf"]["sha256"][:32])})
+            if what == "file" and not rest:
+                return self.file(project, directory, manifest, query, user)
+            if get and what == "diff" and not rest:
+                return self.diff(project, directory, manifest, query)
+            if post and what == "commit" and not rest:   # commit
+                return self.commit(project, directory, manifest, user)
+            if post and what == "verdict" and not rest:
+                return self.verdict(project, directory, user)
+            if post and what == "status" and not rest:   # status edit
+                return self.set_status(project, user)
+            if what == "comments":
+                return self.comments(project, directory, manifest, rest, user)
+            if what == "angles":
+                return self.angles(project, rest, user)
+        raise HttpError(404 if get or post else 405, "not found")
+
+    def static(self, rest):
+        if not rest or any(p.startswith(".") or "/" in p or "\\" in p for p in rest):
+            raise HttpError(404, "not found")
+        path = os.path.join(STATIC, *rest)
+        if not os.path.isfile(path):
+            raise HttpError(404, "not found")
+        cache = "public, max-age=604800" if rest[0] == "vendor" else "no-cache"
+        return self.send_file(path, extra={"Cache-Control": cache})
+
+    def session(self):
+        auth = self.app.auth
+        if self.command == "POST":
+            body = self.read_json()
+            if body.get("logout"):
+                auth.logout(self.headers.get("Cookie"))
+                return self.send_json({"user": None},
+                                      extra={"Set-Cookie": auth.cookie_header("", self.app.secure_cookies)})
+            try:
+                user, token = auth.login(str(body.get("name", "")))
+            except auth_mod.AuthError as error:
+                raise HttpError(403, str(error))
+            return self.send_json({"user": {"id": user.id, "name": user.name}},
+                                  extra={"Set-Cookie": auth.cookie_header(token, self.app.secure_cookies)})
+        user = auth.identify(self.headers.get("Cookie"))
+        return self.send_json({"user": {"id": user.id, "name": user.name} if user else None})
+
+    def file(self, project, directory, manifest, query, user):
+        if self.command == "POST":
+            body = self.read_json()
+            path, text = body.get("path"), body.get("text")
+            if not isinstance(path, str) or not isinstance(text, str):
+                raise HttpError(400, "path and text are required")
+            self.app.file_text(project, manifest, directory, path)  # 404 unless editable
+            if len(text.encode("utf-8")) > bundle.MAX_SOURCE_BYTES:
+                raise HttpError(413, "file too large")
+            source = self.app.source(project)
+            if not source:
+                raise HttpError(400, "the project's sources are not in a git repository the server knows "
+                                     "(config), so the desk cannot save")
+            with self.app.lock(project):
+                saved = source.save(path, text, str(body.get("base_sha", "")))
+            saved["repo"] = self.app.disk_status(project, manifest)
+            return self.send_json(saved)
+        path = (query.get("path") or [""])[0]
+        text, sha, published = self.app.file_text(project, manifest, directory, path)
+        out = {"path": path, "text": text, "sha": sha, "same_as_published": text == published}
+        if text != published:
+            out["line_map"] = anchor.line_map(published, text)
+        return self.send_json(out)
+
+    def diff(self, project, directory, manifest, query):
+        """The hunks of a source file (the working tree's now) against a revision: `base`
+        names it as git does; HEAD is the source repository's HEAD now (commit:
+        source.py), or without one the project's commit of the build (repo.resolve)."""
+        path = (query.get("path") or [""])[0]
+        base = (query.get("base") or ["HEAD"])[0] or "HEAD"
+        text, _sha, published = self.app.file_text(project, manifest, directory, path)
+        source, rev = self.app.source(project), None   # commit
+        if source:
+            try:
+                rev = source.resolve(base)
+            except repo.RepoError as error:
+                raise HttpError(400, str(error))
+            old = source.show(rev, path) if rev else None
+        if not rev:
+            work = repo.Repo(self.app.data_dir, project)
+            if not work.state():
+                return self.send_json({"path": path, "base": base, "rev": None, "hunks": [],
+                                       "error": "no review repository"})
+            src = manifest["source"]
+            head = work.state().get("head")
+            if not head and work.has(src.get("commit")):
+                head = src["commit"]
+            try:
+                rev = work.resolve(base, head)
+            except repo.RepoError as error:
+                raise HttpError(400, str(error))
+            old = work.show(rev, path)
+        out = {"path": path, "base": base, "rev": rev, "new_file": old is None, "hunks": diff_mod.hunks(old, text),
+               "can_commit": bool(source) and base == "HEAD"}   # commit
+        if text != published:     # saved edits since the build: lines of the PDF's file, for the PDF bars
+            out["line_map"] = anchor.line_map(published, text)
+        return self.send_json(out)
+
+    def commit(self, project, directory, manifest, user):   # commit
+        """Commit one hunk ({"hunk": ...}) or all hunks ({"all": true}) of a file, as
+        the desk shows it against HEAD, in the source repository (source.py)."""
+        body = self.read_json()
+        path = body.get("path")
+        if not isinstance(path, str) or not isinstance(body.get("message"), str):
+            raise HttpError(400, "path and message are required")
+        text = self.app.file_text(project, manifest, directory, path)[0]   # 404 unless a source file
+        source = self.app.source(project)
+        if not source:
+            raise HttpError(400, "the project's sources are not in a git repository the server knows (config)")
+        try:
+            if body.get("all") is True:
+                hunks = diff_mod.hunks(source.show("HEAD", path), text)
+            else:
+                hunks = [source_mod.parse_hunk(body.get("hunk"))]
+            with self.app.lock(project):
+                sha = source.commit(path, hunks, body["message"])
+        except ValueError as error:
+            raise HttpError(400, str(error))
+        return self.send_json({"commit": sha, "short": sha[:7], "path": path, "hunks": len(hunks), "by": user.name})
+
+    def set_status(self, project, user):   # status edit
+        """Set a plan node's status through the plans tool (it writes the roll-up of the
+        ancestors) or a goal-tree node's through the store tool, then reread the plan and
+        goal trees into a new bundle (publish --plan-only). -> {"changed": [...], "bundle"}"""
+        body = self.read_json()
+        kind, node, status = body.get("kind"), body.get("node"), body.get("status")
+        if kind not in ("plan", "goal") or not isinstance(node, str) or not isinstance(status, str) or not node:
+            raise HttpError(400, "kind (plan or goal), node and status are required")
+        try:
+            entry = self.app.config.project(project) if self.app.config else None
+        except config_mod.ConfigError:
+            entry = None
+        if not entry:
+            raise HttpError(400, "the project is not in the server's config")
+        try:
+            if kind == "plan":
+                changed = statusedit.set_plan_status(entry.get("plan_dir"), node, status)
+            else:
+                changed = statusedit.set_goal_status(entry.get("writing_root") or entry["latex_root"],
+                                                     str(body.get("doc") or ""), node, status)
+        except statusedit.StatusError as error:
+            raise HttpError(error.status, error.message)
+        self.log_message("status edit: %s set %s %s%s to %s (changed: %s)", user.name, kind,
+                         (str(body.get("doc")) + ":") if kind == "goal" else "", node, status,
+                         ", ".join("{} {}->{}".format(c["id"], c["was"], c["status"]) for c in changed) or "none")
+        bundle_id = None
+        if util.lock_is_free(bundle.build_lock_path(self.app.data_dir)):   # a running build rereads the plan itself
+            try:
+                bundle_id = bundle.publish(entry, self.app.data_dir, plan_only=True)[1]["bundle_id"]
+            except bundle.PublishError as error:
+                self.log_message("status edit: plan reread failed: %s", error)
+        return self.send_json({"changed": changed, "bundle": bundle_id, "by": user.name})
+
+    def verdict(self, project, directory, user):
+        """Approve or revise a hitl item, or withdraw the verdict (store.verdict)."""
+        body = self.read_json()
+        item_id = str(body.get("item") or "")
+        items = util.read_json(os.path.join(directory, "hitl.json"), default={"items": []})
+        item = next((i for i in items["items"] if i["id"] == item_id), None)
+        if not item:
+            raise HttpError(404, "no such hitl item")
+        text = body.get("text") if isinstance(body.get("text"), str) else ""
+        thread = store.Store(self.app.data_dir, project).verdict(
+            user.name, item_id, body.get("verdict"), text, item["text"][:200])
+        return self.send_json(thread)
+
+    def comments(self, project, directory, manifest, rest, user):
+        st = store.Store(self.app.data_dir, project)
+        if self.command != "POST":
+            threads = [t for t in st.threads() if t["status"] != "removed"]   # gone with their text
+            texts = {}
+            for thread in threads:
+                target = thread["anchor"]
+                if target["type"] == "pdf" and "src" not in target:   # an older spot comment: place it once
+                    src = spot.source_of(self.app.data_dir, project, target)
+                    if src:
+                        thread["anchor"] = target = st.set_anchor_src(thread["id"], src)["anchor"]
+                if target["type"] == "pdf" and target.get("src") and not target["src"].get("base"):
+                    src = spot.base_of(self.app.data_dir, project, target)   # an older src: its bundle's text
+                    if src:
+                        thread["anchor"] = target = st.set_anchor_src(thread["id"], src)["anchor"]
+                if target["type"] == "pdf" and target.get("src"):
+                    target = target["src"]
+                if target["type"] == "source":
+                    name = target["file"]
+                    if name not in texts:
+                        try:
+                            texts[name] = self.app.file_text(project, manifest, directory, name)[0]
+                        except HttpError:
+                            texts[name] = None
+                    if texts[name] is not None:   # (a file not among the sources: no place, nothing removed)
+                        thread["at"] = st.place(thread, texts[name])
+            threads = [t for t in threads if t["status"] != "removed"]
+            requests = st.requests()
+            for thread in threads:
+                if thread["id"] in requests:
+                    thread["request"] = requests[thread["id"]]
+            return self.send_json(threads)
+        body = self.read_json()
+        if not rest:
+            target = body.get("anchor")
+            if isinstance(target, dict) and target.get("type") == "source":
+                target = self.source_anchor(project, directory, manifest, target)
+            elif isinstance(target, dict) and target.get("type") == "pdf":   # the source under the spot
+                target = dict(target, bundle=target.get("bundle") or manifest["bundle_id"])
+                target.pop("src", None)
+                try:
+                    src = spot.source_of(self.app.data_dir, project, target)
+                except (KeyError, TypeError, ValueError):
+                    src = None
+                if src:
+                    target["src"] = src
+            return self.send_json(st.add_thread(user.name, target, body.get("text"),
+                                                claude_chat=body.get("ask_claude") is True))
+        if len(rest) == 2 and rest[1] == "reply":
+            return self.send_json(st.reply(rest[0], user.name, body.get("text")))
+        if len(rest) == 2 and rest[1] == "status":
+            return self.send_json(st.set_status(rest[0], user.name, body.get("status")))
+        if len(rest) == 2 and rest[1] == "delete":   # a message, by its author
+            try:
+                return self.send_json(st.delete_message(rest[0], user.name, str(body.get("message") or "")))
+            except store.NotYours as error:
+                raise HttpError(403, str(error))
+            except store.Busy as error:
+                raise HttpError(409, str(error))
+        raise HttpError(404, "not found")
+
+    def source_anchor(self, project, directory, manifest, target):
+        """Build the stored anchor from the saved file, not from what the client
+        claims. The client's line, column and quote are of its editor's copy of
+        the file: `sha` names that copy and `dirty` says it has unsaved edits.
+        Unless the copy is the file on disk, 409: no guessing where it is."""
+        try:
+            path = str(target["file"])
+            line = int(target["line"])
+            end_line = int(target.get("end_line") or line)
+            ch = None if target.get("ch") is None else int(target["ch"])
+        except (KeyError, TypeError, ValueError):
+            raise HttpError(400, "a source anchor needs file and line")
+        quote = str(target.get("quote") or "")
+        text, sha, _ = self.app.file_text(project, manifest, directory, path)
+        if target.get("dirty") or str(target.get("sha") or "") != sha:
+            raise HttpError(409, "{} in the editor is not the saved file (unsaved edits, or it changed on disk): "
+                                 "save it, or reload it, and select the text again".format(path))
+        try:
+            made = anchor.make(text, path, line, end_line, quote, ch)
+        except anchor.AnchorError as error:
+            raise HttpError(409, "{}: {}; reload it and select the text again".format(path, error))
+        store.Store(self.app.data_dir, project).put_blob(text)
+        return made
+
+    def angles(self, project, rest, user):
+        st = store.Store(self.app.data_dir, project)
+        if self.command != "POST":
+            return self.send_json(st.angles())
+        if len(rest) != 2:
+            raise HttpError(404, "not found")
+        unit, action = rest
+        body = self.read_json()
+        if action == "propose":
+            return self.send_json(st.propose_angle(unit, user.name, body.get("statement"), body.get("outline") or ""))
+        if action == "edit":
+            return self.send_json(st.edit_angle(unit, user.name, body.get("id"), body.get("statement"),
+                                                body.get("outline") or ""))
+        if action == "choose":
+            return self.send_json(st.choose_angle(unit, user.name, body.get("id")))
+        raise HttpError(404, "not found")
+
+
+def make_server(data_dir, port, quiet=False, secure_cookies=False, config=None):
+    """An HTTP server bound to 127.0.0.1 (always), not yet serving. `config`
+    (a config.Config) is needed only for the Compile button."""
+    handler = type("BoundHandler", (Handler,), {"app": App(data_dir, secure_cookies, config), "quiet": quiet})
+    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    server.daemon_threads = True
+    return server
+
+
+def serve(data_dir, port, quiet=False, secure_cookies=False, config=None):
+    server = make_server(data_dir, port, quiet=quiet, secure_cookies=secure_cookies, config=config)
+    print("review desk on http://127.0.0.1:{}/  (data: {})".format(server.server_address[1], data_dir), flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+def start_in_thread(data_dir, port=0, config=None):
+    """For tests: -> (server, base url)."""
+    server = make_server(data_dir, port, quiet=True, config=config)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, "http://127.0.0.1:{}".format(server.server_address[1])

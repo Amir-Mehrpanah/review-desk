@@ -1,0 +1,71 @@
+/* The diff gutter and the PDF change bars (js/diff.js). Colours are tokens, with
+   the same three theme blocks as app.css. */
+:root {
+  --diff-mod: #1f6fd1; --diff-add: #2b8a3e; --diff-del: #c92a2a;
+  --diff-old-bg: #fde8e8; --diff-new-bg: #e3f5e6; --diff-old-text: #6e1a1a; --diff-new-text: #14421f;
+  --diff-old-word: #f7b9b9; --diff-new-word: #a9e2b4;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --diff-mod: #4d9bf0; --diff-add: #57c46e; --diff-del: #f2706b;
+    --diff-old-bg: #43201f; --diff-new-bg: #1b3a24; --diff-old-text: #ffd2cf; --diff-new-text: #c8f2d2;
+    --diff-old-word: #7a2f2c; --diff-new-word: #2c6b3d;
+  }
+}
+:root[data-theme="dark"] {
+  --diff-mod: #4d9bf0; --diff-add: #57c46e; --diff-del: #f2706b;
+  --diff-old-bg: #43201f; --diff-new-bg: #1b3a24; --diff-old-text: #ffd2cf; --diff-new-text: #c8f2d2;
+  --diff-old-word: #7a2f2c; --diff-new-word: #2c6b3d;
+}
+
+/* the editor gutter: a narrow strip left of the line numbers */
+.rd-diff { width: 6px; }
+/* a mark spans its whole line, also a wrapped one (CodeMirror wraps each line in a relative div) */
+.CodeMirror-gutter-wrapper:has(.rd-diff-mark), .CodeMirror-gutter-elt:has(> .rd-diff-mark) { top: 0; bottom: 0; }
+.rd-diff-mark { position: relative; width: 4px; height: 100%; min-height: 1em; margin-left: 1px; cursor: pointer; }
+.rd-diff-mark.modified { background: var(--diff-mod); }
+.rd-diff-mark.added { background: var(--diff-add); }
+.rd-diff-mark.deleted { background: none; }
+.rd-diff-mark.deleted::after { content: ""; position: absolute; left: 0; bottom: -4px; border: 4px solid transparent;
+                               border-left: 5px solid var(--diff-del); }
+.rd-diff-mark.deleted.top::after { bottom: auto; top: -4px; }
+
+/* the old and new lines of a hunk: an editor line widget or the PDF popover */
+.rd-diff-view { margin: 2px 0 4px; border: 1px solid var(--line); border-left: 3px solid var(--diff-mod); border-radius: 4px;
+                background: var(--panel); color: var(--text); font: 12px/1.45 system-ui, sans-serif; overflow: hidden; }
+.rd-diff-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 4px 2px 8px;
+                background: var(--soft-bg); border-bottom: 1px solid var(--line); color: var(--muted); }
+.rd-diff-head code { color: var(--text); }
+.rd-diff-close { border: 1px solid transparent; background: none; color: var(--muted); font-size: 15px; line-height: 1; padding: 1px 6px; }
+.rd-diff-close:hover { color: var(--text); }
+.rd-diff-line { display: flex; gap: 6px; padding: 0 8px; white-space: pre-wrap; overflow-wrap: anywhere;
+                font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+.rd-diff-line .sign { flex: 0 0 auto; user-select: none; opacity: .7; }
+.rd-diff-line.del { background: var(--diff-old-bg); color: var(--diff-old-text); }
+.rd-diff-line.ins { background: var(--diff-new-bg); color: var(--diff-new-text); }
+/* the changed words of a modified hunk (diff.py spans), on the lighter line colour */
+.rd-diff-line .text { min-width: 0; }
+.rd-diff-line.del .rd-diff-word { background: var(--diff-old-word); border-radius: 2px; }
+.rd-diff-line.ins .rd-diff-word { background: var(--diff-new-word); border-radius: 2px; }
+
+/* PDF: a thin bar in the page margin, and its popover */
+.change-bar { position: absolute; z-index: 4; padding: 0; border: 0; border-radius: 1px; cursor: pointer; min-width: 3px; }
+.change-bar.modified { background: var(--diff-mod); }
+.change-bar.added { background: var(--diff-add); }
+.change-bar.deleted { background: var(--diff-del); }
+.change-bar:hover, .change-bar[aria-expanded=true] { box-shadow: 0 0 0 2px var(--accent-bg); }
+.change-bar:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.change-pop { position: fixed; inset: auto; margin: 0; padding: 0; border: 0; background: none; max-height: 60vh; overflow: auto;
+              box-shadow: 0 4px 18px var(--page-shadow); border-radius: 4px; }
+.change-pop .rd-diff-view { margin: 0; }
+
+/* Commit: the buttons under a hunk and the inline message form */
+.rd-commit-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 4px 8px;
+                 border-top: 1px solid var(--line); background: var(--soft-bg); }
+.rd-commit-bar button { font: inherit; padding: 1px 8px; }
+.rd-commit-form { display: flex; flex: 1 1 100%; gap: 6px; align-items: center; }
+.rd-commit-form input { flex: 1 1 auto; min-width: 8em; font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace;
+                        padding: 2px 4px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 3px; }
+.rd-commit-status { color: var(--muted); }
+.rd-commit-status.error { color: var(--diff-del); }
+.rd-commit-status.done { color: var(--diff-add); }

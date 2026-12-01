@@ -1,0 +1,199 @@
+"""The page's Compile button: rebuild the PDF and SyncTeX index from the
+project's working tree (where the desk's saves go) in the background.
+
+A build is `review-desk publish PROJECT` run as a child
+process, so the server keeps answering while TeX runs and the build's memory
+goes away with the child. One build at a time: the server keeps a single
+slot, and bundle.publish holds a lock file in the data directory, so a CLI
+publish or a second server waits for the running one too. The build copies
+the LaTeX root into its build directory; it never writes into the project.
+
+Each build leaves <data>/builds/<project>/<id>.log (the publish output) and
+<data>/builds/<project>/last.json (its status, for the page and after a
+restart).
+"""
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+from . import bundle, util
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LAUNCHER = os.path.join(ROOT, "review-desk")
+TAIL_LINES = 40
+KEEP_LOGS = 10
+ERROR_LINE = re.compile(r"^(! .*|.*:\d+: .*|.*(?:Error|error):.*)$")
+# bundle.run_build's line when a chapter build turns into a full one
+FULL_INSTEAD = re.compile(r"^publish: chapter build: (.*); running the full build instead$", re.M)
+
+
+def full_build_reason(path):
+    """Why a chapter build became a full build, from its publish log; None if it did not."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            m = FULL_INSTEAD.search(handle.read(256 * 1024))
+    except OSError:
+        return None
+    return m.group(1) if m else None
+
+
+class BuildError(Exception):
+    def __init__(self, status, message):
+        Exception.__init__(self, message)
+        self.status = status
+
+
+def tail(path, lines=TAIL_LINES):
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - 64 * 1024))
+            text = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    return text.splitlines()[-lines:]
+
+
+def latex_errors(path, limit=20):
+    """Error lines of a TeX log (`! ...` and file:line: lines), first ones first."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            found = [line.rstrip() for line in handle if ERROR_LINE.match(line.rstrip())]
+    except OSError:
+        return []
+    out = []
+    for line in found:
+        if line not in out:
+            out.append(line)
+    return out[:limit]
+
+
+class Builds:
+    def __init__(self, data_dir, config=None):
+        self.data_dir = data_dir
+        self.config = config
+        self.lock = threading.Lock()
+        self.running = None          # the status dict of the build in progress
+        self.last = {}               # project -> status of its latest build
+
+    def _dir(self, project):
+        return os.path.join(self.data_dir, "builds", util.safe_name(project))
+
+    def _project(self, project):
+        if not self.config or not self.config.path:
+            raise BuildError(400, "the server was started without a project config, so it cannot build")
+        try:
+            entry = self.config.project(project)
+        except Exception:
+            raise BuildError(404, "project '{}' is not in the config".format(project))
+        if not entry.get("build"):
+            raise BuildError(400, "no build is configured for '{}' (it uses a prebuilt PDF)".format(project))
+        return entry
+
+    def can_build(self, project):
+        try:
+            self._project(project)
+            return True
+        except BuildError:
+            return False
+
+    @staticmethod
+    def view(status):
+        if not status:
+            return None
+        out = dict(status)
+        out.pop("_proc", None)
+        if out.get("state") == "running":
+            out["elapsed"] = round(time.time() - out["started_at"], 1)
+        return out
+
+    def status(self, project):
+        """-> {"build": this project's latest build, "other": a build of another project in progress}"""
+        with self.lock:
+            running = self.running
+            build = running if running and running["project"] == project else self.last.get(project)
+        if build is None:
+            build = util.read_json(os.path.join(self._dir(project), "last.json"))
+            if build and build.get("state") == "running":     # the server stopped during that build
+                build = dict(build, state="interrupted", message="the server stopped during this build")
+        other = running if running and running["project"] != project else None
+        if build and build.get("state") == "running" and build.get("chapter") and not build.get("full_build"):
+            # the fallback is the publish log's first lines: shown while the long build runs
+            reason = full_build_reason(os.path.join(self._dir(project), build["log"]))
+            if reason:
+                build["full_build"] = reason
+        return {"build": self.view(build), "other": self.view(other), "can_build": self.can_build(project)}
+
+    def unit(self, project, name):
+        """The top-level part of the main file holding source file `name` (chapter.py)."""
+        from . import chapter
+        entry = self._project(project)
+        try:
+            unit = chapter.unit_of(entry["latex_root"], entry["main"], name)
+        except OSError as error:
+            raise BuildError(500, str(error))
+        if not unit:
+            raise BuildError(400, "{} is not inside a top-level \\input of {}; compile the whole document".format(
+                name, entry["main"]))
+        return unit
+
+    def start(self, project, user, chapter=None):
+        """Start a build (with `chapter`: only that top-level part, chapter.py), or
+        return the one in progress. -> (status, started)"""
+        entry = self._project(project)
+        with self.lock:
+            if self.running:
+                return self.view(self.running), False
+            if not util.lock_is_free(bundle.build_lock_path(self.data_dir)):
+                raise BuildError(409, "another build (from the command line or another server) is running; try again later")
+            directory = self._dir(project)
+            os.makedirs(directory, exist_ok=True)
+            build_id = util.new_id("b")
+            log_path = os.path.join(directory, build_id + ".log")
+            command = [sys.executable, LAUNCHER, "--config", os.path.abspath(self.config.path), "--data", self.data_dir,
+                       "publish", project] + (["--chapter", chapter] if chapter else [])
+            with open(log_path, "wb") as log:
+                proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                        cwd=ROOT, start_new_session=True)
+            status = {"id": build_id, "project": project, "chapter": chapter, "state": "running", "user": user.name, "user_id": user.id,
+                      "started": util.now(), "started_at": time.time(), "log": os.path.basename(log_path),
+                      "build_log": os.path.join(entry["build"]["work_dir"], "build.log"), "_proc": proc}
+            self.running = status
+            util.write_json(os.path.join(directory, "last.json"), self.view(status))
+        threading.Thread(target=self._wait, args=(status, log_path), daemon=True).start()
+        return self.view(status), True
+
+    def _wait(self, status, log_path):
+        code = status["_proc"].wait()
+        done = dict(status)
+        done.pop("_proc", None)
+        done.update({"state": "ok" if code == 0 else "failed", "exit_code": code, "finished": util.now(),
+                     "seconds": round(time.time() - status["started_at"], 1), "log_tail": tail(log_path)})
+        current = bundle.current_bundle(self.data_dir, status["project"])[1]
+        done["bundle"] = current["bundle_id"] if current else None
+        done["latex_errors"] = latex_errors(status["build_log"])
+        if status.get("chapter"):
+            done["full_build"] = full_build_reason(log_path)
+        if code != 0:
+            lines = [l for l in done["log_tail"] if l.strip()]
+            done["message"] = (lines[-1] if lines else "the build failed (exit {})".format(code))[:300]
+            done["latex_tail"] = tail(status["build_log"], TAIL_LINES)
+        util.write_json(os.path.join(self._dir(status["project"]), "last.json"), done)
+        self._prune(status["project"])
+        with self.lock:
+            self.last[status["project"]] = done
+            if self.running is status:
+                self.running = None
+
+    def _prune(self, project):
+        directory = self._dir(project)
+        logs = sorted(n for n in os.listdir(directory) if n.startswith("b-") and n.endswith(".log"))
+        for name in logs[:-KEEP_LOGS]:
+            try:
+                os.unlink(os.path.join(directory, name))
+            except OSError:
+                pass

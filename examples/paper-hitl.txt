@@ -1,0 +1,8 @@
+Where to comment
+  PDF pages are physical pages. Paths are relative to the LaTeX root.
+
+Decide
+- Decide p1, the formula at the end of the second paragraph (sections/intro.tex:6-7): keep it?
+  - Recommended: keep it.
+- Decide p2, the details subsection (sections/method.tex:8-11): move it to an appendix?
+- Review section 1, pp1-2 (sections/intro.tex).

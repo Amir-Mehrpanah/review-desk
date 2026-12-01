@@ -1,0 +1,598 @@
+"""What reviewers add: comment threads, angles, and the @claude queue.
+
+Everything is a plain JSON file under <data>/review/<project>/:
+
+    comments/<thread id>.json      one thread per file
+                                   (a thread all of whose text was deleted is
+                                   kept with status "removed", removed_at and
+                                   removed_reason, and shown nowhere)
+    blobs/<sha>                    a version of a source file a comment anchor
+                                   was made against or last placed in (its
+                                   `base`, anchor.py), by its git blob id
+    angles/<unit>.json             proposals and the choice for one unit; a unit is
+                                   plan:<plan node id> or goal:<doc>:<goal-tree node id>
+    queue/claude/pending/<thread id>--<message id>.json
+    queue/claude/done/...          the same file, moved once answered
+
+A pending request is "queued" until Claude claims it (`claim`): the entry then
+carries state "working", the claim time and a short note, until the answer
+moves it to done/.
+
+A thread with `claude_chat: true` (opened with "Ask Claude") queues every
+reviewer message in it, with or without an @claude mention.
+
+A verdict on a hitl item (approve, revise) is a message with a `verdict`
+field on the item's thread, queued for Claude like an @claude message;
+"withdraw" takes it back (and out of the queue).
+
+One file per thread keeps writes independent, so rsync or git can carry the
+directory between machines without merge work. Callers pass the author; the
+web server takes it from the session, the CLI from its own arguments.
+"""
+import os
+import re
+
+from . import anchor as anchor_mod
+from . import util
+
+CLAUDE = "Claude"
+MENTION = re.compile(r"(?<![\w@])@claude\b", re.I)
+ANCHOR_TYPES = ("source", "pdf", "plan", "hitl", "goal")
+VERDICTS = ("approve", "revise", "withdraw")
+
+
+class StoreError(Exception):
+    pass
+
+
+class NotYours(StoreError):
+    """Only its author may do this (the server's 403)."""
+
+
+class Busy(StoreError):
+    """Claude has already claimed the request (the server's 409)."""
+
+
+class Store:
+    def __init__(self, data_dir, project):
+        self.root = os.path.join(data_dir, "review", util.safe_name(project))
+        self.project = project
+
+    def _locked(self):
+        return util.file_lock(os.path.join(self.root, ".lock"))
+
+    # ---- comments ----------------------------------------------------
+    def _thread_path(self, thread_id):
+        if not re.fullmatch(r"c-[0-9T]+-[0-9a-f]+", thread_id or ""):
+            raise StoreError("bad thread id")
+        return os.path.join(self.root, "comments", thread_id + ".json")
+
+    def threads(self):
+        directory = os.path.join(self.root, "comments")
+        out = []
+        if os.path.isdir(directory):
+            for name in sorted(os.listdir(directory)):
+                if name.endswith(".json") and not name.startswith("."):
+                    data = util.read_json(os.path.join(directory, name))
+                    if data:
+                        out.append(data)
+        return out
+
+    def thread(self, thread_id):
+        data = util.read_json(self._thread_path(thread_id))
+        if data is None:
+            raise StoreError("no such thread: " + thread_id)
+        return data
+
+    def add_thread(self, author, anchor, text, claude_chat=False):
+        """A new thread. `claude_chat`: a chat with Claude, every reviewer
+        message in it goes to Claude's queue without an @claude mention."""
+        anchor = clean_anchor(anchor)
+        text = _clean_text(text)
+        with self._locked():
+            thread = {
+                "id": util.new_id("c"),
+                "project": self.project,
+                "status": "open",
+                "author": author,
+                "created": util.now(),
+                "anchor": anchor,
+                "messages": [],
+            }
+            if claude_chat:
+                thread["claude_chat"] = True
+            self._append(thread, author, text)
+        return thread
+
+    def reply(self, thread_id, author, text):
+        text = _clean_text(text)
+        with self._locked():
+            thread = self.thread(thread_id)
+            self._append(thread, author, text)
+        return thread
+
+    def _append(self, thread, author, text, verdict=None):
+        message = {"id": util.new_id("m"), "author": author, "time": util.now(), "text": text}
+        if verdict:
+            message["verdict"] = verdict
+        thread["messages"].append(message)
+        thread["updated"] = message["time"]
+        util.write_json(self._thread_path(thread["id"]), thread)
+        if author == CLAUDE:
+            self._queue_done(thread["id"], message["id"])
+        elif verdict == "withdraw":
+            self._queue_withdraw(thread["id"])
+        elif verdict or thread.get("claude_chat") or MENTION.search(text):
+            self._queue_add(thread, message)
+        return message
+
+    def verdict(self, author, item, verdict, text="", item_text=""):
+        """Approve or revise hitl item `item` (revise needs feedback), or
+        withdraw the last verdict. Goes on the item's latest thread (reopened),
+        or a new one. -> the thread"""
+        if verdict not in VERDICTS:
+            raise StoreError("verdict must be one of " + ", ".join(VERDICTS))
+        text = _clean_text(text or "", allow_empty=True)
+        if verdict == "revise" and not text:
+            raise StoreError("a revise verdict needs feedback")
+        text = text or {"approve": "Approved.", "withdraw": "Verdict withdrawn."}.get(verdict, "")
+        anchor = clean_anchor({"type": "hitl", "item": item, "text": item_text})
+        with self._locked():
+            mine = [t for t in self.threads() if t["anchor"].get("type") == "hitl" and t["anchor"].get("item") == anchor["item"]]
+            if verdict == "withdraw" and not item_verdict(mine):
+                raise StoreError("this item has no verdict to withdraw")
+            if mine:
+                thread = max(mine, key=lambda t: t.get("updated") or t["created"])
+                thread["status"] = "open"
+            else:
+                thread = {"id": util.new_id("c"), "project": self.project, "status": "open", "author": author,
+                          "created": util.now(), "anchor": anchor, "messages": []}
+            self._append(thread, author, text, verdict)
+        return thread
+
+    # ---- versions of source files (anchor bases) -----------------------
+    def put_blob(self, text):
+        """Keep `text` under its id (anchor.text_id). -> the id."""
+        sha = anchor_mod.text_id(text)
+        path = os.path.join(self.root, "blobs", sha)
+        if not os.path.exists(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp-{}".format(os.getpid())
+            with open(tmp, "w", encoding="utf-8", newline="") as handle:
+                handle.write(text)
+            os.replace(tmp, path)
+        return sha
+
+    def blob(self, sha):
+        """The text kept under `sha`, or None."""
+        if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+            return None
+        try:
+            with open(os.path.join(self.root, "blobs", sha), encoding="utf-8", newline="") as handle:
+                return handle.read()
+        except FileNotFoundError:
+            return None
+
+    def place(self, thread, text):
+        """Place a source comment, or the source place of a PDF spot comment, in
+        `text`, the current text of its file (anchor.relocate). When the text is
+        not the anchor's base, the anchor is rebased on it and stored (and the
+        thread in hand updated), so the next diff starts from this version. A
+        comment stays on its text while the text is edited; one all of whose
+        text was deleted is removed with it, once: status
+        "removed", removed_at, removed_reason; the file is kept, its @claude
+        requests leave the queue. -> thread["at"]."""
+        target = thread["anchor"]
+        src = target.get("src") if target.get("type") == "pdf" else target
+        base_text = self.blob(src.get("base")) if src.get("base") else None
+        at, rebased = anchor_mod.relocate(text, src, base_text)
+        if at["status"] == "removed":
+            with self._locked():
+                stored = self.thread(thread["id"])
+                if stored["anchor"] == target and stored["status"] != "removed":   # nobody changed it meanwhile
+                    stored.update(status="removed", removed_at=util.now(), removed_reason=at["reason"])
+                    util.write_json(self._thread_path(thread["id"]), stored)
+                    self._queue_drop(thread["id"])
+                thread.update(stored)
+        elif rebased is not None:
+            self.put_blob(text)
+            with self._locked():
+                stored = self.thread(thread["id"])
+                now = stored["anchor"].get("src") if stored["anchor"].get("type") == "pdf" else stored["anchor"]
+                if (now or {}).get("base") == src.get("base"):   # nobody rebased it meanwhile
+                    if target.get("type") == "pdf":
+                        stored["anchor"] = clean_anchor(dict(stored["anchor"], src=rebased))
+                    else:
+                        stored["anchor"] = clean_anchor(rebased)
+                    util.write_json(self._thread_path(thread["id"]), stored)
+                thread["anchor"] = stored["anchor"]
+        return at
+
+    def reanchor(self, thread_id, text, new):
+        """Put a source comment, or the source place of a PDF spot comment, on
+        `new` (an anchor in `text`, anchor.place_quote): the text Claude just
+        wrote in answer to the thread. `text` is kept as the new base. A thread
+        removed meanwhile is open again. -> the thread"""
+        self.put_blob(text)
+        with self._locked():
+            thread = self.thread(thread_id)
+            target = thread["anchor"]
+            if target.get("type") == "pdf" and isinstance(target.get("src"), dict):
+                keep = {k: target["src"][k] for k in ("dx", "dy", "nth") if k in target["src"]}
+                thread["anchor"] = clean_anchor(dict(target, src=dict(new, **keep)))
+            elif target.get("type") == "source":
+                thread["anchor"] = clean_anchor(new)
+            else:
+                raise StoreError("thread {} is not on source text".format(thread_id))
+            if thread["status"] == "removed":
+                thread["status"] = "open"
+                thread.pop("removed_at", None)
+                thread.pop("removed_reason", None)
+            util.write_json(self._thread_path(thread_id), thread)
+        return thread
+
+    def set_anchor_src(self, thread_id, src):
+        """Record the source place of a comment on a PDF spot (spot.py)."""
+        with self._locked():
+            thread = self.thread(thread_id)
+            thread["anchor"] = clean_anchor(dict(thread["anchor"], src=src))
+            util.write_json(self._thread_path(thread_id), thread)
+        return thread
+
+    def delete_message(self, thread_id, author, message_id):
+        """`author` deletes their own message. Its pending request leaves the
+        queue (to done/, marked deleted); a request Claude has claimed is
+        refused (Busy). The thread's only message: the thread is removed
+        (status "removed", removed_reason "deleted by its author"). -> the thread"""
+        with self._locked():
+            thread = self.thread(thread_id)
+            message = next((m for m in thread["messages"] if m["id"] == message_id), None)
+            if message is None:
+                raise StoreError("no such message: {}".format(message_id))
+            if message["author"] != author or author == CLAUDE:
+                raise NotYours("only its author can delete a message")
+            name = "{}--{}.json".format(thread_id, message_id)
+            pending = os.path.join(self._queue_dir("pending"), name)
+            entry = util.read_json(pending) if os.path.exists(pending) else None
+            if entry and entry.get("state") == "working":
+                raise Busy("Claude is already working on it")
+            if entry:
+                entry["deleted"] = util.now()
+                util.write_json(os.path.join(self._queue_dir("done"), name), entry)
+                os.unlink(pending)
+            if len(thread["messages"]) == 1:
+                thread.update(status="removed", removed_at=util.now(), removed_reason="deleted by its author")
+                self._queue_drop(thread_id)
+            else:
+                thread["messages"] = [m for m in thread["messages"] if m["id"] != message_id]
+                thread["updated"] = util.now()
+            util.write_json(self._thread_path(thread_id), thread)
+        return thread
+
+    def set_status(self, thread_id, author, status):
+        if status not in ("open", "resolved"):
+            raise StoreError("status must be open or resolved")
+        with self._locked():
+            thread = self.thread(thread_id)
+            thread["status"] = status
+            thread["status_by"] = author
+            thread["status_time"] = util.now()
+            thread["updated"] = thread["status_time"]
+            util.write_json(self._thread_path(thread_id), thread)
+        return thread
+
+    # ---- the @claude queue -------------------------------------------
+    def _queue_dir(self, state):
+        return os.path.join(self.root, "queue", "claude", state)
+
+    def _queue_add(self, thread, message):
+        entry = {
+            "project": self.project,
+            "thread": thread["id"],
+            "message": message["id"],
+            "asked_by": message["author"],
+            "time": message["time"],
+            "text": message["text"],
+            "anchor": thread["anchor"],
+        }
+        if message.get("verdict"):
+            entry["verdict"] = message["verdict"]
+        name = "{}--{}.json".format(thread["id"], message["id"])
+        util.write_json(os.path.join(self._queue_dir("pending"), name), entry)
+
+    def _queue_withdraw(self, thread_id):
+        """A withdrawn verdict: its pending request leaves the queue (to done/, marked)."""
+        pending = self._queue_dir("pending")
+        if not os.path.isdir(pending):
+            return
+        for name in sorted(os.listdir(pending)):
+            if name.startswith(thread_id + "--") and name.endswith(".json"):
+                entry = util.read_json(os.path.join(pending, name)) or {}
+                if not entry.get("verdict"):
+                    continue
+                entry["withdrawn"] = util.now()
+                util.write_json(os.path.join(self._queue_dir("done"), name), entry)
+                os.unlink(os.path.join(pending, name))
+
+    def _queue_drop(self, thread_id):
+        """A removed thread (its text is gone): its pending requests leave the queue (to done/, marked)."""
+        pending = self._queue_dir("pending")
+        if not os.path.isdir(pending):
+            return
+        for name in sorted(os.listdir(pending)):
+            if name.startswith(thread_id + "--") and name.endswith(".json"):
+                entry = util.read_json(os.path.join(pending, name)) or {}
+                entry["removed"] = util.now()
+                util.write_json(os.path.join(self._queue_dir("done"), name), entry)
+                os.unlink(os.path.join(pending, name))
+
+    def _queue_done(self, thread_id, answer_id):
+        pending = self._queue_dir("pending")
+        if not os.path.isdir(pending):
+            return
+        for name in sorted(os.listdir(pending)):
+            if name.startswith(thread_id + "--") and name.endswith(".json"):
+                entry = util.read_json(os.path.join(pending, name)) or {}
+                entry["answered"] = util.now()
+                entry["answer"] = answer_id
+                util.write_json(os.path.join(self._queue_dir("done"), name), entry)
+                os.unlink(os.path.join(pending, name))
+
+    def claim(self, thread_id, note="", by=CLAUDE):
+        """Mark the thread's pending requests as being worked on. -> the entries"""
+        note = " ".join((note or "").split())[:200]
+        pending = self._queue_dir("pending")
+        claimed = []
+        with self._locked():
+            if os.path.isdir(pending):
+                for name in sorted(os.listdir(pending)):
+                    if name.startswith(thread_id + "--") and name.endswith(".json"):
+                        path = os.path.join(pending, name)
+                        entry = util.read_json(path) or {}
+                        entry.update(state="working", claimed=util.now(), claimed_by=by, note=note)
+                        util.write_json(path, entry)
+                        claimed.append(entry)
+        if not claimed:
+            raise StoreError("no pending request on thread " + thread_id)
+        return claimed
+
+    def requests(self):
+        """Thread id -> the state of its pending request: {state, time, note}."""
+        out = {}
+        for entry in self.queue():
+            if entry.get("state") == "working":
+                out[entry["thread"]] = {"state": "working", "time": entry.get("claimed"), "note": entry.get("note", "")}
+            else:
+                out.setdefault(entry["thread"], {"state": "queued", "time": entry["time"], "note": ""})
+        return out
+
+    def queue(self, state="pending"):
+        directory = self._queue_dir(state)
+        out = []
+        if os.path.isdir(directory):
+            for name in sorted(os.listdir(directory)):
+                if name.endswith(".json") and not name.startswith("."):
+                    entry = util.read_json(os.path.join(directory, name))
+                    if entry:
+                        out.append(entry)
+        return out
+
+    # ---- angles ------------------------------------------------------
+    def _angle_path(self, unit):
+        if not re.fullmatch(r"[a-z]+:[\w.:-]+", unit or ""):
+            raise StoreError("bad unit: expected kind:id, e.g. plan:02-kappa-c2-background")
+        return os.path.join(self.root, "angles", util.safe_name(unit.replace(":", "__")) + ".json")
+
+    def angles(self, unit=None):
+        """One unit's record, or {unit: record} for all units."""
+        if unit is not None:
+            return util.read_json(self._angle_path(unit)) or {
+                "unit": unit, "proposals": [], "choice": None, "history": []}
+        directory = os.path.join(self.root, "angles")
+        out = {}
+        if os.path.isdir(directory):
+            for name in sorted(os.listdir(directory)):
+                if name.endswith(".json") and not name.startswith("."):
+                    record = util.read_json(os.path.join(directory, name))
+                    if record:
+                        out[record["unit"]] = record
+        return out
+
+    def propose_angle(self, unit, author, statement, outline="", round=None, rank=None, ref=None):
+        """`round`, `rank` and `ref` come from a writing workflow: the angle
+        round it belongs to, its rank in that round, and its id in the goal tree."""
+        statement = _one_line(statement)
+        meta = {}
+        for key, value in (("round", round), ("rank", rank)):
+            if value is not None:
+                try:
+                    meta[key] = int(value)
+                except (TypeError, ValueError):
+                    raise StoreError("{} must be a whole number".format(key))
+                if meta[key] < 1:
+                    raise StoreError("{} must be 1 or more".format(key))
+        if ref is not None and str(ref).strip():
+            meta["ref"] = str(ref).strip()[:60]
+        with self._locked():
+            record = self.angles(unit)
+            proposal = {"id": util.new_id("a"), "statement": statement,
+                        "outline": _clean_text(outline, allow_empty=True),
+                        "author": author, "created": util.now()}
+            proposal.update(meta)
+            record["proposals"].append(proposal)
+            record["history"].append({"event": "propose", "proposal": proposal["id"],
+                                      "author": author, "time": proposal["created"]})
+            util.write_json(self._angle_path(unit), record)
+        return record
+
+    def edit_angle(self, unit, author, proposal_id, statement, outline=""):
+        statement = _one_line(statement)
+        with self._locked():
+            record = self.angles(unit)
+            proposal = _find(record, proposal_id)
+            before = {"statement": proposal["statement"], "outline": proposal.get("outline", "")}
+            proposal["statement"] = statement
+            proposal["outline"] = _clean_text(outline, allow_empty=True)
+            proposal["edited_by"] = author
+            proposal["edited"] = util.now()
+            record["history"].append({"event": "edit", "proposal": proposal_id, "author": author,
+                                      "time": proposal["edited"], "before": before})
+            util.write_json(self._angle_path(unit), record)
+        return record
+
+    def choose_angle(self, unit, author, proposal_id):
+        """Record the choice; proposal_id None clears it."""
+        with self._locked():
+            record = self.angles(unit)
+            if proposal_id is not None:
+                _find(record, proposal_id)
+                record["choice"] = {"proposal": proposal_id, "author": author, "time": util.now()}
+            else:
+                record["choice"] = None
+            record["history"].append({"event": "choose", "proposal": proposal_id,
+                                      "author": author, "time": util.now()})
+            util.write_json(self._angle_path(unit), record)
+        return record
+
+
+def item_verdict(threads):
+    """The standing verdict of a hitl item from its threads: the last verdict
+    message, {verdict, author, time, text, answered}, or None (none given, or
+    withdrawn). `answered`: Claude has replied since (a revise was acted on)."""
+    messages = sorted((m for t in threads for m in t["messages"]), key=lambda m: m["time"])
+    last = None
+    for m in messages:
+        if m.get("verdict"):
+            last = dict(m, answered=False)
+        elif last and m["author"] == CLAUDE:
+            last["answered"] = True
+    if not last or last["verdict"] == "withdraw":
+        return None
+    return {k: last[k] for k in ("verdict", "author", "time", "text", "answered")}
+
+
+def anchor_unit(anchor):
+    """The angle unit a plan or goal anchor belongs to, else None."""
+    if anchor.get("type") == "plan":
+        return "plan:" + anchor["node"]
+    if anchor.get("type") == "goal":
+        return "goal:{}:{}".format(anchor["doc"], anchor["node"])
+    return None
+
+
+def unit_status(st, units):
+    """What a writing workflow reads back for each unit: whether an angle is
+    chosen (and which, as it now reads), and the open comment threads on the
+    unit with the messages of authors other than Claude.
+
+    -> [{unit, chosen, proposal, statement, outline, proposed_by, chosen_by,
+         time, edited, ref, round, comments: [{id, author, text}]}]"""
+    threads = [t for t in st.threads() if t["status"] == "open"]
+    out = []
+    for unit in units:
+        record = st.angles(unit)
+        row = {"unit": unit, "chosen": False}
+        choice = record.get("choice")
+        proposal = next((p for p in record["proposals"] if choice and p["id"] == choice["proposal"]), None)
+        if proposal:
+            row.update({"chosen": True, "proposal": proposal["id"], "statement": proposal["statement"],
+                        "outline": proposal.get("outline", ""), "proposed_by": proposal["author"],
+                        "chosen_by": choice["author"], "time": choice["time"],
+                        "edited": bool(proposal.get("edited_by"))})
+            for key in ("ref", "round"):
+                if key in proposal:
+                    row[key] = proposal[key]
+        row["comments"] = []
+        for thread in threads:
+            if anchor_unit(thread["anchor"]) != unit:
+                continue
+            said = [m for m in thread["messages"] if m["author"] != CLAUDE]
+            if said:
+                row["comments"].append({"id": thread["id"], "author": said[0]["author"],
+                                        "text": "\n\n".join(m["text"] for m in said)})
+        out.append(row)
+    return out
+
+
+def _find(record, proposal_id):
+    for proposal in record["proposals"]:
+        if proposal["id"] == proposal_id:
+            return proposal
+    raise StoreError("no such angle: {}".format(proposal_id))
+
+
+def _clean_text(text, allow_empty=False, limit=20000):
+    if not isinstance(text, str):
+        raise StoreError("text must be a string")
+    text = text.replace("\r\n", "\n").strip()
+    if not text and not allow_empty:
+        raise StoreError("text is empty")
+    if len(text) > limit:
+        raise StoreError("text is too long")
+    return text
+
+
+def _one_line(text):
+    text = " ".join(_clean_text(text, limit=1000).split())
+    return text
+
+
+def clean_anchor(anchor):
+    """Keep only the known fields of an anchor, with the right types."""
+    if not isinstance(anchor, dict) or anchor.get("type") not in ANCHOR_TYPES:
+        raise StoreError("anchor.type must be one of " + ", ".join(ANCHOR_TYPES))
+    kind = anchor["type"]
+    try:
+        if kind == "source":
+            out = {"type": "source", "file": str(anchor["file"])[:400],
+                   "line": int(anchor["line"]), "end_line": int(anchor.get("end_line") or anchor["line"]),
+                   "quote": str(anchor.get("quote", ""))[:1000],
+                   "before": str(anchor.get("before", ""))[:200],
+                   "after": str(anchor.get("after", ""))[:200]}
+            if anchor.get("base"):   # the version it was made against (anchor.py), set by the server
+                if not re.fullmatch(r"[0-9a-f]{40}", str(anchor["base"])):
+                    raise StoreError("anchor.base must be a blob id")
+                out.update(base=str(anchor["base"]), start=int(anchor["start"]), end=int(anchor["end"]))
+                if anchor.get("orig_line"):
+                    out["orig_line"] = int(anchor["orig_line"])
+            return out
+        if kind == "pdf":
+            out = {"type": "pdf", "page": int(anchor["page"]),
+                   "x": round(float(anchor["x"]), 1), "y": round(float(anchor["y"]), 1),
+                   "bundle": str(anchor.get("bundle", ""))[:80],
+                   "quote": str(anchor.get("quote") or "")[:1000]}   # selection comment: the selected PDF text
+            if isinstance(anchor.get("src"), dict):   # its source place (spot.py), set by the server
+                src = dict(clean_anchor(dict(anchor["src"], type="source")))
+                src.update(dx=round(float(anchor["src"].get("dx", 0)), 1), dy=round(float(anchor["src"].get("dy", 0)), 1),
+                           nth=int(anchor["src"].get("nth", 0)))
+                out["src"] = src
+            return out
+        if kind == "plan":
+            return {"type": "plan", "node": str(anchor["node"])[:300]}
+        if kind == "goal":
+            doc, node = str(anchor["doc"])[:100], str(anchor["node"])[:200]
+            if not re.fullmatch(r"[\w.-]+", doc) or not re.fullmatch(r"[\w.-]+", node):
+                raise StoreError("a goal anchor needs a doc slug and a node id")
+            return {"type": "goal", "doc": doc, "node": node}
+        return {"type": "hitl", "item": str(anchor["item"])[:40],
+                "text": str(anchor.get("text", ""))[:300]}
+    except (KeyError, TypeError, ValueError):
+        raise StoreError("anchor of type {} is missing a field".format(kind))
+
+
+def describe_anchor(anchor):
+    kind = anchor.get("type")
+    if kind == "source":
+        lines = str(anchor["line"])
+        if anchor.get("end_line", anchor["line"]) != anchor["line"]:
+            lines += "-{}".format(anchor["end_line"])
+        return "{}:{}".format(anchor["file"], lines)
+    if kind == "pdf":
+        return "PDF p{}".format(anchor["page"])
+    if kind == "plan":
+        return "plan {}".format(anchor["node"])
+    if kind == "hitl":
+        return "hitl {}".format(anchor["item"])
+    if kind == "goal":
+        return "goal {}:{}".format(anchor["doc"], anchor["node"])
+    return "?"

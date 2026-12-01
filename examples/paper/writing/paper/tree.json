@@ -1,0 +1,82 @@
+{
+ "version": 1,
+ "doc": "paper",
+ "context": {
+  "genre": "paper",
+  "motivation": "A small example for the review desk tests: a method section planned by a writing workflow.",
+  "reader": "a reviewer who knows calculus"
+ },
+ "root": {
+  "id": "s",
+  "unit": "section",
+  "heading": "Method",
+  "file": "sections/method.tex",
+  "position": "body",
+  "goal": "The method is one integral, and its details fit on one page.",
+  "goal_source": "user",
+  "takeaway": {"text": "The method is a single integral of g.", "motivation": "Show that the method is simple before the details."},
+  "status": "scaffolded",
+  "angles": [
+   {"id": "A1", "round": "first", "round_no": 1, "rank": 1, "label": "Formula first", "axis": "order", "summary": "State the integral, then explain each part.", "foregrounds": "the formula", "gives_up": "motivation up front"},
+   {"id": "A2", "round": "first", "round_no": 1, "rank": 2, "label": "Example first", "axis": "order", "summary": "Work one example, then give the integral.", "foregrounds": "intuition", "gives_up": "brevity"}
+  ],
+  "angle": {"chosen": "A1", "chosen_by": "user"},
+  "children": [
+   {
+    "id": "s.g1",
+    "unit": "paragraph",
+    "position": "opening",
+    "role": "definition",
+    "shape": "point-first",
+    "function": "preliminary",
+    "prepares": "the details paragraph needs f",
+    "goal": "The reader knows f is the integral of g from 0 to x.",
+    "takeaway": {"text": "f is the running integral of g.", "motivation": "Show that the method is simple before the details."},
+    "status": "done",
+    "angle_rounds": [
+     {"round": 1, "kind": "explore", "angles": [
+      {"id": "r1a", "round": 1, "rank": 1, "label": "Equation with one line", "axis": "density", "summary": "One sentence, then the equation.", "foregrounds": "the equation", "gives_up": "context", "serves_takeaway": "puts the integral first"},
+      {"id": "r1b", "round": 1, "rank": 2, "label": "Words before symbols", "axis": "density", "summary": "Say it in words, then the equation.", "foregrounds": "meaning", "gives_up": "length", "serves_takeaway": "states the integral in words"}
+     ]}
+    ],
+    "angle": {"chosen": "r1a", "chosen_by": "user"},
+    "children": []
+   },
+   {
+    "id": "s.g2",
+    "unit": "paragraph",
+    "position": "body",
+    "role": "elaboration",
+    "shape": "point-first",
+    "function": "elaboration",
+    "builds_on": "f from the opening paragraph",
+    "goal": "The reader sees where the details are and why they matter.",
+    "takeaway": {"text": "The details of f are on their own page.", "motivation": "Show that the method is simple before the details."},
+    "status": "angles-proposed",
+    "angle_rounds": [
+     {"round": 1, "kind": "explore", "angles": [
+      {"id": "r1a", "round": 1, "rank": 1, "label": "Point to the page", "axis": "focus", "summary": "Say the details follow on the next page.", "foregrounds": "navigation", "gives_up": "content", "serves_takeaway": "says where the details are"},
+      {"id": "r1b", "round": 1, "rank": 2, "label": "List the details", "axis": "focus", "summary": "List the three details in one sentence.", "foregrounds": "content", "gives_up": "brevity", "serves_takeaway": "shows the details exist"}
+     ]},
+     {"round": 2, "kind": "variants", "base": "r1a", "feedback": "like r1a but say why the page break helps", "angles": [
+      {"id": "r2b", "round": 2, "rank": 2, "label": "Page break as a pause", "axis": "tone", "summary": "Call the page break a pause before the details.", "foregrounds": "pacing", "gives_up": "directness", "serves_takeaway": "frames the page as a separate step", "variant_of": "r1a", "change_applied": "say why the page break helps"},
+      {"id": "r2a", "round": 2, "rank": 1, "label": "Page for the test", "axis": "tone", "summary": "Say the details sit on page two so a link can be checked.", "foregrounds": "the reason", "gives_up": "generality", "serves_takeaway": "says where the details are and why", "variant_of": "r1a", "change_applied": "say why the page break helps"}
+     ]}
+    ],
+    "children": []
+   },
+   {
+    "id": "s.g3",
+    "unit": "paragraph",
+    "position": "closing",
+    "role": "summary",
+    "shape": "point-last",
+    "goal": "The reader can restate the method in one sentence.",
+    "status": "goal-set",
+    "children": []
+   }
+  ]
+ },
+ "revisions": {},
+ "ledger": {"s.g1": {"entries": [], "rounds": 1, "deliveries": []}}
+}

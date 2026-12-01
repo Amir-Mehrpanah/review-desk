@@ -1,0 +1,54 @@
+{
+  "notes": ["PDF pages are physical pages. Paths are relative to the LaTeX root."],
+  "sections": [
+    {
+      "title": "Decide",
+      "items": [
+        {
+          "id": "intro-formula",
+          "kind": "decide",
+          "text": "The formula at the end of the second paragraph: keep it?",
+          "notes": ["The paragraph got its run-in heading in a later commit; the diff gutter shows that change."],
+          "where": [
+            {"file": "sections/intro.tex", "lines": [5, 6],
+             "anchor": "The second paragraph gives the contribution", "page": 1}
+          ],
+          "base": "9818a93",
+          "options": ["keep it", "cut it"],
+          "recommended": "keep it"
+        },
+        {
+          "id": "method-details",
+          "kind": "decide",
+          "text": "The details subsection: move it to an appendix?",
+          "where": [
+            {"file": "sections/method.tex", "lines": [8, 11], "page": 2}
+          ],
+          "options": ["move it", "keep it here"]
+        }
+      ]
+    },
+    {
+      "title": "Read paragraph by paragraph",
+      "notes": ["Section 1, pages 1-2."],
+      "items": [
+        {
+          "id": "intro-review",
+          "kind": "review",
+          "text": "Review the introduction.",
+          "where": [
+            {"file": "sections/intro.tex", "lines": [1, 12], "anchor": "\\section{Introduction}", "page": 1}
+          ]
+        },
+        {
+          "id": "method-approve",
+          "kind": "approve",
+          "text": "Approve the method paragraph.",
+          "where": [
+            {"file": "sections/method.tex", "anchor": "The method has one step.", "page": 1}
+          ]
+        }
+      ]
+    }
+  ]
+}

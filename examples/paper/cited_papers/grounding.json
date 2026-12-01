@@ -1,0 +1,152 @@
+{
+  "version": 1,
+  "papers": {
+    "knuth84": {
+      "pdf": "cited_papers/knuth84.pdf",
+      "source": "https://doi.org/10.1093/comjnl/27.2.97",
+      "status": "manual"
+    },
+    "dijkstra68": {
+      "source": "https://doi.org/10.1145/362929.362947",
+      "status": "manual"
+    },
+    "hoare69": {
+      "source": "https://doi.org/10.1145/363235.363259",
+      "status": "manual"
+    }
+  },
+  "citations": [
+    {
+      "id": "006cf4e594a2",
+      "file": "sections/intro.tex",
+      "line": 12,
+      "anchor": "in the spirit of~\\cite{knuth84}",
+      "key": "knuth84",
+      "claim": "Section~\\ref{sec:details} has the details, in the spirit of~\\cite{knuth84}.",
+      "claim_sha256": "59456034f7a80ba6c928f5b9e1797d29a66549a9565bcba24389f7b552a0148f",
+      "verdict": "grounded",
+      "quote": "Let us change our traditional attitude to the construction of programs.",
+      "page": 1,
+      "explanation": "The example quote stands for a passage that supports the claim.",
+      "checked": "2026-11-29"
+    },
+    {
+      "id": "9ad317783c2f",
+      "file": "sections/method.tex",
+      "line": 14,
+      "anchor": "another page~\\cite{knuth84}",
+      "key": "knuth84",
+      "claim": "The details are on the second page, which lets a test check that a link can lead to a different page.",
+      "claim_sha256": "577c81e7fa6130ecb9b703e0d09c3c1dd9a0f37ceb163c07378c70d2ecceeff9",
+      "verdict": "partial",
+      "quote": "a program is best thought of as a web",
+      "page": 2,
+      "explanation": "The example's stale record: the sentence was edited after the check.",
+      "checked": "2026-11-20"
+    },
+    {
+      "id": "e2e-r1",
+      "file": "sections/related.tex",
+      "line": 1,
+      "anchor": "Structured programming~\\cite{dijkstra68}",
+      "key": "dijkstra68",
+      "claim": "Structured programming~\\cite{dijkstra68} and \\cite{hoare69} came before literate programming~\\cite{knuth84}, and the two are usually read together~\\cite{dijkstra68,hoare69}.",
+      "verdict": "grounded",
+      "quote": "An example quote.",
+      "page": 1,
+      "explanation": "Placement fixture: a citation that ends a rendered line.",
+      "checked": "2026-11-29"
+    },
+    {
+      "id": "e2e-r2",
+      "file": "sections/related.tex",
+      "line": 2,
+      "anchor": "\\cite{hoare69} came before",
+      "key": "hoare69",
+      "claim": "Structured programming~\\cite{dijkstra68} and \\cite{hoare69} came before literate programming~\\cite{knuth84}, and the two are usually read together~\\cite{dijkstra68,hoare69}.",
+      "verdict": "partial",
+      "quote": "An example quote.",
+      "page": 1,
+      "explanation": "Placement fixture: a citation at the start of a source line, outside that line's SyncTeX boxes.",
+      "checked": "2026-11-29"
+    },
+    {
+      "id": "e2e-r3",
+      "file": "sections/related.tex",
+      "line": 2,
+      "anchor": "literate programming~\\cite{knuth84}",
+      "key": "knuth84",
+      "claim": "Structured programming~\\cite{dijkstra68} and \\cite{hoare69} came before literate programming~\\cite{knuth84}, and the two are usually read together~\\cite{dijkstra68,hoare69}.",
+      "verdict": "grounded",
+      "quote": "An example quote.",
+      "page": 1,
+      "explanation": "Placement fixture: the same key cited a second time on its page.",
+      "checked": "2026-11-29"
+    },
+    {
+      "id": "e2e-r4",
+      "file": "sections/related.tex",
+      "line": 3,
+      "anchor": "read together~\\cite{dijkstra68,hoare69}",
+      "key": "dijkstra68",
+      "claim": "Structured programming~\\cite{dijkstra68} and \\cite{hoare69} came before literate programming~\\cite{knuth84}, and the two are usually read together~\\cite{dijkstra68,hoare69}.",
+      "verdict": "grounded",
+      "quote": "An example quote.",
+      "page": 1,
+      "explanation": "Placement fixture: the first key of a key list.",
+      "checked": "2026-11-29"
+    },
+    {
+      "id": "e2e-r5",
+      "file": "sections/related.tex",
+      "line": 3,
+      "anchor": "read together~\\cite{dijkstra68,hoare69}",
+      "key": "hoare69",
+      "claim": "Structured programming~\\cite{dijkstra68} and \\cite{hoare69} came before literate programming~\\cite{knuth84}, and the two are usually read together~\\cite{dijkstra68,hoare69}.",
+      "verdict": "ungrounded",
+      "quote": "An example quote.",
+      "page": 1,
+      "explanation": "Placement fixture: the second key of a key list.",
+      "checked": "2026-11-29"
+    },
+    {
+      "id": "e2e-r6",
+      "file": "sections/related.tex",
+      "line": 3,
+      "anchor": "is short~\\cite{dijkstra68}",
+      "key": "dijkstra68",
+      "claim": "The first is short~\\cite{dijkstra68}, and it is still cited~\\cite{dijkstra68}.",
+      "verdict": "grounded",
+      "quote": "An example quote.",
+      "page": 1,
+      "explanation": "Placement fixture: a key cited twice on one source line: the first.",
+      "checked": "2026-11-29"
+    },
+    {
+      "id": "e2e-r7",
+      "file": "sections/related.tex",
+      "line": 3,
+      "anchor": "still cited~\\cite{dijkstra68}",
+      "key": "dijkstra68",
+      "claim": "The first is short~\\cite{dijkstra68}, and it is still cited~\\cite{dijkstra68}.",
+      "verdict": "partial",
+      "quote": "An example quote.",
+      "page": 1,
+      "explanation": "Placement fixture: a key cited twice on one source line: the second.",
+      "checked": "2026-11-29"
+    },
+    {
+      "id": "e2e-r8",
+      "file": "sections/related.tex",
+      "line": 4,
+      "anchor": "as here~\\cite{hoare69}",
+      "key": "hoare69",
+      "claim": "Some sentences end a rendered line with their citation, as here~\\cite{hoare69}.",
+      "verdict": "grounded",
+      "quote": "An example quote.",
+      "page": 1,
+      "explanation": "Placement fixture: a citation at the end of a paragraph.",
+      "checked": "2026-11-29"
+    }
+  ]
+}

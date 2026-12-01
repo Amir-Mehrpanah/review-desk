@@ -1,0 +1,266 @@
+"""Read a human-in-the-loop file: the reviewer's action points, by section.
+
+A `.json` file follows docs/hitl-format.md: it is validated (`HitlError`
+names the item) and each `where` place with an `anchor` is located in the
+sources at publish (`resolve`). Any other file is the plain text format,
+as written by hand:
+
+    3. Decide
+    1. Decide p47, the sentence ... (chapters/background/optimization.tex:8-23).
+       - an indented note under the item
+    2. Decide p48, ...
+
+A numbered line that starts the file or follows a blank line is a section
+heading; the numbered lines after it are its items; an indented line belongs to
+the item above it; an unindented `- ` line directly under a heading is a note of
+the section. Each item gets the id "<section>.<item>", the PDF pages named as
+`p43`, `pp42-44` or `p45-46`, and its source references `path.tex:10-11, 20`.
+
+The numbers are optional. Without them:
+
+    Section 2.2
+      an indented note of the section
+    - Decide p47, the sentence ... (chapters/background/optimization.tex:8-23).
+      - an indented note under the item
+
+A line without a number that starts the file or follows a blank line is a
+section heading, and each unindented `- ` line under it is an item. Such an
+item's id is a hash of its text, so reordering the file changes no id.
+"""
+import hashlib
+import json
+import os
+import re
+
+from . import anchor as anchor_mod
+
+KINDS = ("review", "decide", "approve", "check", "mark")
+
+
+class HitlError(Exception):
+    pass
+
+_NUM = re.compile(r"^(\d+)\.\s+(.*)$")
+_PAGES = re.compile(r"\bpp?\.?\s?(\d{1,4})(?:\s?-\s?(\d{1,4}))?\b")
+_REF = re.compile(
+    r"([A-Za-z0-9_][\w./+-]*\.(?:tex|bib|sty|cls|txt|md))"
+    r"(?::(\d+(?:-\d+)?(?:,\s*\d+(?:-\d+)?)*))?")
+
+
+def parse_refs(text):
+    refs = []
+    for match in _REF.finditer(text):
+        lines = []
+        for piece in (match.group(2) or "").split(","):
+            piece = piece.strip()
+            if not piece:
+                continue
+            a, _, b = piece.partition("-")
+            lines.append([int(a), int(b or a)])
+        refs.append({"file": match.group(1), "lines": lines})
+    return refs
+
+
+def parse_pages(text):
+    match = _PAGES.search(text)
+    if not match:
+        return None
+    first = int(match.group(1))
+    last = int(match.group(2) or first)
+    return [first, max(first, last)]
+
+
+def parse(text):
+    """-> {"sections": [{number, title, notes, items: [id...]}], "items": [item...]}"""
+    sections, items = [], []
+    section, item = None, None
+    blank_before = True
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.rstrip()
+        if not line.strip():
+            blank_before = True
+            item = None
+            continue
+        match = _NUM.match(line)
+        plain = not match and line[:1] not in " \t"
+        bullet = plain and line.startswith("- ")
+        if blank_before and (match or (plain and not bullet)):
+            section = {"number": int(match.group(1)) if match else len(sections) + 1,
+                       "title": (match.group(2) if match else line).strip(),
+                       "plain": not match, "notes": [], "items": [], "line": number}
+            sections.append(section)
+            item = None
+        elif section is not None and (match or (bullet and section["plain"])):
+            body = (match.group(2) if match else line[2:]).strip()
+            item = {
+                "id": ("{}.{}".format(section["number"], match.group(1)) if match
+                       else hashlib.sha1(body.encode("utf-8")).hexdigest()[:8]),
+                "plain": not match,
+                "section": section["number"],
+                "section_title": section["title"],
+                "number": int(match.group(1)) if match else len(section["items"]) + 1,
+                "text": body,
+                "notes": [],
+                "line": number,
+            }
+            items.append(item)
+            section["items"].append(item["id"])
+        elif line[:1] in " \t" and item is not None:
+            item["notes"].append(re.sub(r"^\s*(-\s*)?", "", line))
+        elif section is not None:
+            section["notes"].append(re.sub(r"^\s*(-\s*)?", "", line))
+            item = None
+        blank_before = False
+    for entry in items:
+        everything = " ".join([entry["text"]] + entry["notes"])
+        entry["pages"] = parse_pages(entry["text"]) or parse_pages(everything)
+        entry["refs"] = parse_refs(entry["text"]) or parse_refs(everything)
+        entry["kind"] = entry["text"].split(None, 1)[0].rstrip(":,").lower() if entry["text"] else ""
+    return {"sections": sections, "items": items}
+
+
+def load(path):
+    """The file at `path`: JSON by docs/hitl-format.md when it ends in .json,
+    else the text format. Raises HitlError for an invalid JSON file."""
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        text = handle.read()
+    if os.path.splitext(path)[1].lower() == ".json":
+        try:
+            data = json.loads(text)
+        except ValueError as error:
+            raise HitlError("{} is not valid JSON: {}".format(os.path.basename(path), error))
+        return parse_json(data)
+    return parse(text)
+
+
+# ---- the JSON format -------------------------------------------------------------
+def _strings(value, what, where):
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise HitlError("{}: {} must be a list of strings".format(where, what))
+    return list(value)
+
+
+def _lines(value, where):
+    if value is None:
+        return None
+    if (not isinstance(value, list) or len(value) != 2 or not all(isinstance(v, int) and v > 0 for v in value)
+            or value[0] > value[1]):
+        raise HitlError("{}: lines must be [first, last], whole numbers from 1".format(where))
+    return list(value)
+
+
+def parse_json(data):
+    """Validate a hitl JSON document and bring it to the bundle's shape:
+    -> {"notes", "sections": [{number, title, notes, items: [id...]}],
+        "items": [{id, kind, text, notes, where, base, options, recommended,
+                   section, section_title, number, pages, refs}]}"""
+    if not isinstance(data, dict) or not isinstance(data.get("sections"), list):
+        raise HitlError('the hitl file needs an object with a "sections" list')
+    sections, items, seen = [], [], {}
+    for s_index, raw_section in enumerate(data["sections"], 1):
+        label = "section {}".format(s_index)
+        if not isinstance(raw_section, dict):
+            raise HitlError("{} is not an object".format(label))
+        title = raw_section.get("title")
+        if not isinstance(title, str) or not title.strip():
+            raise HitlError('{}: missing required field "title"'.format(label))
+        if not isinstance(raw_section.get("items", []), list):
+            raise HitlError("{} ({}): items must be a list".format(label, title))
+        section = {"number": s_index, "title": title.strip(), "plain": True,
+                   "notes": _strings(raw_section.get("notes"), "notes", label), "items": []}
+        sections.append(section)
+        for i_index, raw in enumerate(raw_section.get("items", []), 1):
+            where = "{} item {}".format(label, i_index)
+            if not isinstance(raw, dict):
+                raise HitlError("{} is not an object".format(where))
+            if isinstance(raw.get("id"), str) and raw["id"].strip():
+                where = 'item "{}" ({})'.format(raw["id"], where)
+            for field in ("id", "kind", "text"):
+                if not isinstance(raw.get(field), str) or not raw[field].strip():
+                    raise HitlError('{}: missing required field "{}"'.format(where, field))
+            item_id = raw["id"].strip()
+            if not re.fullmatch(r"[\w.:-]{1,40}", item_id):
+                raise HitlError("{}: the id must be a slug (letters, digits, . _ : -), at most 40 characters".format(where))
+            if item_id in seen:
+                raise HitlError('{}: duplicate id, also used by {}'.format(where, seen[item_id]))
+            seen[item_id] = "section {} item {}".format(s_index, i_index)
+            if raw["kind"] not in KINDS:
+                raise HitlError("{}: kind must be one of {}".format(where, ", ".join(KINDS)))
+            places = []
+            if not isinstance(raw.get("where", []), list):
+                raise HitlError("{}: where must be a list".format(where))
+            for p_index, place in enumerate(raw.get("where", []), 1):
+                at = "{}, where {}".format(where, p_index)
+                if not isinstance(place, dict) or not isinstance(place.get("file"), str) or not place["file"].strip():
+                    raise HitlError('{}: missing required field "file"'.format(at))
+                name = place["file"].strip()
+                entry = {"file": name[2:] if name.startswith("./") else name, "lines": _lines(place.get("lines"), at)}
+                if place.get("anchor") is not None:
+                    if not isinstance(place["anchor"], str) or not place["anchor"].strip():
+                        raise HitlError("{}: anchor must be a non-empty string".format(at))
+                    entry["anchor"] = place["anchor"]
+                if place.get("page") is not None:
+                    if not isinstance(place["page"], int) or place["page"] < 1:
+                        raise HitlError("{}: page must be a whole number from 1".format(at))
+                    entry["page"] = place["page"]
+                entry["how"] = "lines" if entry["lines"] else "file"
+                places.append(entry)
+            for field in ("base", "recommended"):
+                if raw.get(field) is not None and not isinstance(raw[field], str):
+                    raise HitlError("{}: {} must be a string".format(where, field))
+            item = {"id": item_id, "kind": raw["kind"], "text": raw["text"].strip(),
+                    "notes": _strings(raw.get("notes"), "notes", where), "where": places,
+                    "base": raw.get("base") or None,
+                    "options": _strings(raw.get("options"), "options", where),
+                    "recommended": raw.get("recommended") or None,
+                    "plain": True, "section": s_index, "section_title": section["title"],
+                    "number": i_index}
+            _derive(item)
+            items.append(item)
+            section["items"].append(item_id)
+    return {"notes": _strings(data.get("notes"), "notes", "the file"), "sections": sections, "items": items}
+
+
+def _derive(item):
+    """`refs` and `pages` (the shape the text format gives) from `where`."""
+    item["refs"] = [{"file": w["file"], "lines": [w["lines"]] if w["lines"] else []} for w in item["where"]]
+    pages = [w["page"] for w in item["where"] if w.get("page")]
+    item["pages"] = [min(pages), max(pages)] if pages else None
+
+
+def resolve(data, read_source):
+    """Locate each `where` place that has an anchor in the sources:
+    `read_source(file)` -> text or None. An anchor found verbatim exactly once sets
+    lines to [its line, its line + (last - first)] and `how` to "anchor";
+    otherwise the place keeps its `lines`. -> warnings, one string each."""
+    warnings = []
+    for item in data["items"]:
+        for place in item.get("where", []):
+            if "anchor" not in place:
+                continue
+            short = " ".join(place["anchor"].split())[:60]
+            text = read_source(place["file"])
+            fallback = ("; using lines {}-{}".format(*place["lines"]) if place["lines"] else "; no lines given")
+            if text is None:
+                place["anchor_status"] = "no file"
+                warnings.append('item "{}": {} is not among the sources{}'.format(item["id"], place["file"], fallback))
+                continue
+            hits = anchor_mod.occurrences(text, place["anchor"])
+            if len(hits) != 1:
+                place["anchor_status"] = "not found" if not hits else "ambiguous"
+                warnings.append('item "{}": anchor "{}" {} in {}{}'.format(
+                    item["id"], short, "not found" if not hits else "found {} times".format(len(hits)),
+                    place["file"], fallback))
+                continue
+            first = hits[0][0]
+            span = place["lines"][1] - place["lines"][0] if place["lines"] else hits[0][1] - hits[0][0]
+            place["anchor_status"] = "found"
+            if place["lines"] and place["lines"][0] != first:
+                place["moved_from"] = place["lines"]
+            place["lines"] = [first, first + span]
+            place["how"] = "anchor"
+        if "where" in item:
+            _derive(item)
+    return warnings

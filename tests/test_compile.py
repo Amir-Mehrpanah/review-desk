@@ -1,0 +1,169 @@
+"""The Compile button: a publish of the working tree (where desk saves go),
+directly and through the server, with a stand-in build command (no TeX needed)."""
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+
+from reviewdesk import bundle, server, source
+from tests import helpers
+from tests.helpers import Client, snapshot
+
+# Writes main.pdf in the build copy, after a pause, so the build is still running
+# while the test looks; prints the edited line so the test can see what was built.
+GOOD = ("import shutil, time; time.sleep({pause}); shutil.copyfile({pdf!r}, 'main.pdf'); "
+        "print(open('sec/intro.tex').read())")
+BAD = ("import sys; print('! Undefined control sequence.'); "
+       "print('sec/intro.tex:3: Undefined control sequence.'); sys.exit(1)")
+
+
+def make(tmp, script, pause=0.0):
+    """A git project published once, plus a config whose build runs `script`. -> (cfg, project, data, top)"""
+    project, data, top = helpers.make_project(tmp)
+    helpers.publish(project, data)
+    entry = dict(project)
+    entry.pop("id")
+    entry["build"] = {"work_dir": os.path.join(tmp, "build"),
+                      "commands": [[sys.executable, "-c", script.format(pause=pause, pdf=project["pdf"])]]}
+    return helpers.make_config(tmp, {"demo": entry}, data), project, data, top
+
+
+def edit(top, text="\\section{Intro}\n\\label{sec:intro}\nEdited in the page.\n\nSecond paragraph.\n"):
+    """A desk save: into the project's working tree."""
+    src = source.Source.at(os.path.join(top, "tex"))
+    return src.save("sec/intro.tex", text, src.read("sec/intro.tex")[1])
+
+
+class PublishSavedEditTest(unittest.TestCase):
+    def test_publish_builds_the_saved_edit_and_clears_the_stale_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, project, data, top = make(tmp, GOOD)
+            app = server.App(data, config=cfg)
+            edit(top)
+            self.assertEqual(app.disk_status("demo", bundle.current_bundle(data, "demo")[1])["changed"], ["sec/intro.tex"])
+            before = snapshot(top)
+            directory, manifest = bundle.publish(cfg.project("demo"), cfg.data_dir)
+            with open(os.path.join(directory, "source", "sec", "intro.tex")) as handle:
+                self.assertIn("Edited in the page.", handle.read())
+            self.assertTrue(manifest["source"]["dirty"])
+            self.assertEqual(app.disk_status("demo", manifest)["changed"], [])
+            self.assertEqual(snapshot(top), before, "the build wrote into the project")
+
+
+class CompileServerTest(unittest.TestCase):
+    def start(self, script, pause=0.0):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg, self.project, self.data, self.top = make(self.tmp.name, script, pause)
+        self.server, self.base = server.start_in_thread(self.data, config=self.cfg)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        client = Client(self.base)
+        client.login("Ann Lee")
+        return client
+
+    def wait(self, client, timeout=30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            build = client.call("/api/p/demo/compile")[1]["build"]
+            if build and build["state"] != "running":
+                return build
+            time.sleep(0.1)
+        self.fail("the build did not finish")
+
+    def test_compile_runs_in_the_background_once_and_clears_the_stale_notice(self):
+        client = self.start(GOOD, pause=1.5)
+        edit(self.top)
+        before = snapshot(self.top)
+        old = client.call("/api/p/demo/status")[1]
+        self.assertEqual(old["repo"]["changed"], ["sec/intro.tex"])
+        self.assertTrue(old["compile"]["can_build"])
+        t0 = time.time()
+        status, out, _ = client.call("/api/p/demo/compile", {})
+        self.assertEqual(status, 200)
+        self.assertLess(time.time() - t0, 1.0, "starting a build must not wait for it")
+        self.assertTrue(out["started"])
+        self.assertEqual((out["build"]["state"], out["build"]["user"]), ("running", "Ann Lee"))
+        # a second click (another reviewer) shows the running build instead of starting one
+        bob = Client(self.base)
+        bob.login("Bob Ray")
+        status, again, _ = bob.call("/api/p/demo/compile", {})
+        self.assertEqual(status, 200)
+        self.assertFalse(again["started"])
+        self.assertEqual((again["build"]["id"], again["build"]["user"]), (out["build"]["id"], "Ann Lee"))
+        # the server answers while the build runs
+        t0 = time.time()
+        self.assertEqual(bob.call("/api/p/demo/comments")[0], 200)
+        self.assertLess(time.time() - t0, 1.0)
+        running = client.call("/api/p/demo/compile")[1]["build"]
+        self.assertEqual(running["state"], "running")
+        self.assertGreaterEqual(running["elapsed"], 0)
+        done = self.wait(client)
+        self.assertEqual(done["state"], "ok", done)
+        self.assertNotEqual(done["bundle"], old["bundle"])
+        self.assertGreaterEqual(done["seconds"], 1.0)
+        self.assertTrue(any(line.startswith("bundle ") for line in done["log_tail"]), done["log_tail"])
+        with open(done["build_log"]) as handle:
+            self.assertIn("Edited in the page.", handle.read())     # the build saw the saved edit
+        new = client.call("/api/p/demo/status")[1]
+        self.assertEqual((new["bundle"], new["repo"]["changed"]), (done["bundle"], []))
+        self.assertEqual(new["compile"]["build"]["id"], done["id"])
+        self.assertEqual(snapshot(self.top), before, "the project itself was written")
+        log = os.path.join(self.data, "builds", "demo", done["log"])
+        self.assertTrue(os.path.isfile(log))
+
+    def test_a_failed_build_reports_the_latex_errors_and_keeps_the_old_bundle(self):
+        client = self.start(BAD)
+        edit(self.top)
+        old = client.call("/api/p/demo/status")[1]["bundle"]
+        self.assertTrue(client.call("/api/p/demo/compile", {})[1]["started"])
+        done = self.wait(client)
+        self.assertEqual(done["state"], "failed")
+        self.assertNotEqual(done["exit_code"], 0)
+        self.assertIn("no new PDF", done["message"])
+        self.assertIn("! Undefined control sequence.", done["latex_errors"])
+        self.assertIn("sec/intro.tex:3: Undefined control sequence.", done["latex_tail"])
+        status = client.call("/api/p/demo/status")[1]
+        self.assertEqual((status["bundle"], status["repo"]["changed"]), (old, ["sec/intro.tex"]))
+
+    def test_compile_needs_a_session_a_config_and_a_build(self):
+        client = self.start(GOOD)
+        self.assertEqual(Client(self.base).call("/api/p/demo/compile", {})[0], 401)
+        # a server started without a config cannot build
+        bare, base = server.start_in_thread(self.data)
+        try:
+            other = Client(base)
+            other.login("Ann Lee")
+            status, out, _ = other.call("/api/p/demo/compile", {})
+            self.assertEqual(status, 400)
+            self.assertFalse(other.call("/api/p/demo/status")[1]["compile"]["can_build"])
+        finally:
+            bare.shutdown()
+            bare.server_close()
+        # a project with a prebuilt PDF and no build
+        with open(self.cfg.path) as handle:
+            raw = json.load(handle)
+        del raw["projects"]["demo"]["build"]
+        with open(self.cfg.path, "w") as handle:
+            json.dump(raw, handle)
+        self.cfg.raw = raw
+        self.assertEqual(client.call("/api/p/demo/compile", {})[0], 400)
+
+    def test_last_build_survives_a_restart(self):
+        client = self.start(GOOD)
+        client.call("/api/p/demo/compile", {})
+        done = self.wait(client)
+        again, base = server.start_in_thread(self.data, config=self.cfg)
+        try:
+            other = Client(base)
+            other.login("Ann Lee")
+            self.assertEqual(other.call("/api/p/demo/compile")[1]["build"]["id"], done["id"])
+        finally:
+            again.shutdown()
+            again.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

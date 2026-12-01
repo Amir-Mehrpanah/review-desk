@@ -1,0 +1,116 @@
+"""Project configuration: one JSON file (JSON, so that Python 3.10 reads it
+with the standard library).
+
+Which file: --config, else $REVIEW_DESK_CONFIG, else review-desk.local.json
+in the current directory, then review-desk.json there, then the same two
+beside the code. review-desk.local.json is git-ignored: it holds your own
+projects and machine paths; the tracked review-desk.json holds only the
+example paper.
+
+    {
+      "data_dir": "var/data",
+      "projects": {
+        "mybook": {
+          "title": "My book",
+          "latex_root": "/path/to/latex/project",
+          "main": "main.tex",
+          "pdf": "/path/to/prebuilt.pdf",            optional when a build is configured
+          "synctex": "/path/to/main.synctex.gz",     optional, for a prebuilt PDF
+          "plan_dir": "/path/to/plans/mybook",       optional
+          "hitl": "/path/to/human_in_the_loop.txt",  optional
+          "writing_root": "/path/to/project",        optional: where the writing workflows keep
+                                                   writing/<doc>/tree.json (their `root`);
+                                                   default: latex_root
+          "build": {                                 optional: SyncTeX-enabled build in a copy
+            "work_dir": "var/build/mybook",
+            "engine": "lualatex",                  pdflatex (default), xelatex or lualatex
+            "commands": "auto",                    or a list of commands; "auto" runs
+                                                   latexmk when it is installed and
+                                                   reviewdesk/texbuild.py when not
+            "path": ["/path/to/tex/bin"],          optional: prepended to PATH; default:
+                                                   the TeX already on PATH
+            "env": {"OSFONTDIR": "/path/to/fonts"}
+          }
+        }
+      }
+    }
+
+Relative paths are relative to the config file. Only `publish` needs the
+project entries (and `serve`, for saving into the project's working tree,
+Commit, and the Compile button, which runs `publish`); the other commands
+need only the data directory.
+"""
+import json
+import os
+
+ENV_CONFIG = "REVIEW_DESK_CONFIG"
+ENV_DATA = "REVIEW_DESK_DATA"
+DEFAULT_NAME = "review-desk.json"
+LOCAL_NAME = "review-desk.local.json"
+
+
+class ConfigError(Exception):
+    pass
+
+
+def find(explicit=None):
+    if explicit:
+        return explicit
+    if os.environ.get(ENV_CONFIG):
+        return os.environ[ENV_CONFIG]
+    code = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for directory in (os.getcwd(), code):
+        for name in (LOCAL_NAME, DEFAULT_NAME):
+            path = os.path.join(directory, name)
+            if os.path.isfile(path):
+                return path
+    return None
+
+
+class Config:
+    def __init__(self, path=None, data_dir=None):
+        self.path = find(path)
+        self.raw = {}
+        self.base = os.getcwd()
+        if self.path:
+            if not os.path.isfile(self.path):
+                raise ConfigError("no config file at {}".format(self.path))
+            with open(self.path, encoding="utf-8") as handle:
+                try:
+                    self.raw = json.load(handle)
+                except ValueError as error:
+                    raise ConfigError("{}: {}".format(self.path, error))
+            self.base = os.path.dirname(os.path.abspath(self.path))
+        chosen = data_dir or os.environ.get(ENV_DATA)
+        if chosen:
+            self.data_dir = os.path.abspath(os.path.expanduser(chosen))
+        elif self.raw.get("data_dir"):
+            self.data_dir = self.resolve(self.raw["data_dir"])
+        else:
+            raise ConfigError("no data directory: pass --data, set {} or put data_dir in {}".format(
+                ENV_DATA, DEFAULT_NAME))
+
+    def resolve(self, path):
+        return os.path.normpath(os.path.join(self.base, os.path.expanduser(path)))
+
+    def project(self, name):
+        projects = self.raw.get("projects", {})
+        if name not in projects:
+            raise ConfigError("project '{}' is not in {} (known: {})".format(
+                name, self.path or "the config", ", ".join(sorted(projects)) or "none"))
+        entry = dict(projects[name])
+        for key in ("latex_root", "pdf", "synctex", "plan_dir", "hitl", "writing_root"):
+            if entry.get(key):
+                entry[key] = self.resolve(entry[key])
+        if entry.get("build"):
+            build = dict(entry["build"])
+            build["work_dir"] = self.resolve(build.get("work_dir") or os.path.join("var", "build", name))
+            build["path"] = [self.resolve(p) for p in build.get("path", [])]
+            build["env"] = {k: (self.resolve(v) if str(v).startswith((".", "~", "/")) else str(v))
+                            for k, v in build.get("env", {}).items()}
+            entry["build"] = build
+        for key in ("latex_root", "main"):
+            if not entry.get(key):
+                raise ConfigError("project '{}' needs '{}'".format(name, key))
+        entry["id"] = name
+        return entry

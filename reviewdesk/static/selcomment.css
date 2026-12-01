@@ -1,0 +1,17 @@
+/* The comment icon above a text selection in the editor or the PDF (js/selcomment.js). */
+.sel-comment { position: fixed; z-index: 40; width: 26px; height: 26px; padding: 0; display: flex; align-items: center;
+               justify-content: center; border: 0; border-radius: 50%; background: transparent; box-shadow: none;
+               color: var(--accent); cursor: pointer;   /* the icon on a clear, softly blurred circle: its click area */
+               -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); animation: sel-in 250ms ease-out; }
+@keyframes sel-in { from { opacity: 0; -webkit-backdrop-filter: blur(0); backdrop-filter: blur(0); }
+                    to { opacity: 1; -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); } }
+@media (prefers-reduced-motion: reduce) { .sel-comment { animation: none; } }
+.sel-comment svg { width: 18px; height: 18px; filter: drop-shadow(0 0 1.5px var(--panel)); }
+.sel-comment:hover:not(:disabled) { border: 0; background: transparent; color: var(--text); }
+.sel-comment:hover svg { transform: scale(1.12); }
+.sel-comment:focus { outline: none; }
+.sel-comment:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
+/* Ask Claude: the sparkles icon beside it, and the badge of a chat with Claude (js/main.js) */
+.claude-badge { display: inline-flex; vertical-align: -2px; margin-right: 4px; color: var(--accent); }
+.claude-badge svg { width: 14px; height: 14px; }
+.ask-head { display: flex; align-items: center; gap: 2px; font-size: 12px; font-weight: 600; color: var(--accent); margin-bottom: 4px; }

@@ -1,0 +1,87 @@
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from reviewdesk import bundle, synctex
+from tests import helpers
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TEX_BIN = helpers.tex_bin()
+
+
+def tex_path():
+    """A PATH with pdflatex first on it, or None."""
+    return TEX_BIN + os.pathsep + os.environ.get("PATH", "") if TEX_BIN else None
+
+
+@unittest.skipUnless(shutil.which("rsync"), "no rsync")
+class CopyTest(unittest.TestCase):
+    def test_mirror_deletes_what_left_the_project_but_keeps_build_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = os.path.join(tmp, "src"), os.path.join(tmp, "dst")
+            for name in ("src/main.tex", "src/sec/a.tex", "dst/gone.tex", "dst/sec/old.tex", "dst/main.aux",
+                         "dst/sec/a.aux", "dst/main.pdf", "dst/main.synctex.gz"):
+                os.makedirs(os.path.dirname(os.path.join(tmp, name)), exist_ok=True)
+                open(os.path.join(tmp, name), "w").close()
+            listing = lambda: sorted(os.path.relpath(os.path.join(b, f), dst) for b, _, fs in os.walk(dst) for f in fs)
+            bundle.copy_tree(src, dst)
+            self.assertIn("gone.tex", listing())
+            bundle.copy_tree(src, dst, mirror=True)
+            self.assertEqual(listing(), ["main.aux", "main.pdf", "main.synctex.gz", "main.tex", "sec/a.aux", "sec/a.tex"])
+
+
+@unittest.skipUnless(TEX_BIN, helpers.NO_TEX)
+class BuildTest(unittest.TestCase):
+    """The example paper, built without latexmk (texbuild.py) and indexed."""
+
+    def test_texbuild_and_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            shutil.copytree(os.path.join(ROOT, "examples", "paper"), src)
+            env = dict(os.environ, PATH=tex_path())
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "reviewdesk", "texbuild.py"),
+                                   "--engine", "pdflatex", "main.tex"], cwd=src, env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(proc.returncode, 0, proc.stdout.decode()[-2000:])
+            self.assertIn(b"texbuild: pdflatex", proc.stdout)
+            index = synctex.Index(synctex.parse(os.path.join(src, "main.synctex.gz")))
+            self.assertEqual(len(index.pages), 2)
+            self.assertEqual(sorted(index.files), ["main.tex", "sections/intro.tex", "sections/method.tex", "sections/related.tex"])
+            details = index.forward("sections/method.tex", 10)
+            self.assertEqual((details[0]["page"], details[0]["line"]), (2, 10))
+            third = index.forward("sections/intro.tex", 9)[0]
+            self.assertEqual(index.inverse(third["page"], third["x"] + 20, third["y"] + 4),
+                             {"file": "sections/intro.tex", "line": 9})
+
+    def test_publish_auto_falls_back_to_texbuild_without_latexmk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdflatex = shutil.which("pdflatex", path=tex_path())
+            bindir = os.path.join(tmp, "bin")        # pdflatex but no latexmk on this PATH
+            os.makedirs(bindir)
+            for tool in ("pdflatex", "bibtex", "makeindex", "kpsewhich"):
+                found = shutil.which(tool, path=os.path.dirname(pdflatex))
+                if found:
+                    os.symlink(found, os.path.join(bindir, tool))
+            project = {"id": "paper", "title": "Paper", "main": "main.tex",
+                       "latex_root": os.path.join(ROOT, "examples", "paper"),
+                       "build": {"work_dir": os.path.join(tmp, "build"), "commands": "auto", "engine": "pdflatex",
+                                 "path": [bindir], "env": {}}}
+            saved = os.environ["PATH"]
+            os.environ["PATH"] = "/usr/bin:/bin"
+            try:
+                directory, manifest = bundle.build_bundle(project, os.path.join(tmp, "out"))
+            finally:
+                os.environ["PATH"] = saved
+            self.assertIn("texbuild.py", " ".join(manifest["build"]["commands"][0]))
+            self.assertTrue(manifest["synctex"]["available"])
+            self.assertEqual(manifest["pdf"]["pages"] or 2, 2)
+            with open(os.path.join(directory, "manifest.json")) as handle:
+                self.assertEqual(json.load(handle)["bundle_id"], manifest["bundle_id"])
+
+
+if __name__ == "__main__":
+    unittest.main()

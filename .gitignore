@@ -1,0 +1,7 @@
+var/
+node_modules/
+__pycache__/
+*.pyc
+docs/screenshots/private/
+review-desk.local.json
+tests/e2e/local/

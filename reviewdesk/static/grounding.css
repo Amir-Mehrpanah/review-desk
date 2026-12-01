@@ -1,0 +1,40 @@
+/* Citation grounding icons in the PDF and the editor, and their popover (js/grounding.js).
+   Colours are tokens, with the same three theme blocks as app.css. */
+:root {
+  --gr-ok: #1d8a4a; --gr-partial: #d99a00; --gr-bad: #c62828; --gr-stale: #9a9a94;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --gr-ok: #4cc27c; --gr-partial: #f2c037; --gr-bad: #ff6b62; --gr-stale: #77776f;
+  }
+}
+:root[data-theme="dark"] {
+  --gr-ok: #4cc27c; --gr-partial: #f2c037; --gr-bad: #ff6b62; --gr-stale: #77776f;
+}
+
+.gr-mark { display: inline-block; width: 13px; height: 13px; padding: 0; border: 0; background: none; cursor: help;
+           vertical-align: -2px; margin: 0 1px; line-height: 0; }
+.gr-mark svg { display: block; }
+.gr-grounded { color: var(--gr-ok); }
+.gr-partial { color: var(--gr-partial); }
+.gr-ungrounded, .gr-unavailable { color: var(--gr-bad); }
+.gr-mark.gr-stale { color: var(--gr-stale); opacity: .75; }
+.gr-mark:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: 2px; }
+#pdf .gr-pdf { position: absolute; z-index: 6; margin: 0; filter: drop-shadow(0 0 1px #fff); }
+
+.gr-pop { position: fixed; z-index: 60; max-width: 380px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px;
+          background: var(--panel); color: var(--text); box-shadow: 0 4px 14px var(--page-shadow); font-size: 12.5px; }
+.gr-pop p { margin: 4px 0; }
+.gr-pop .gr-quote { margin: 4px 0; padding: 2px 8px; border-left: 3px solid var(--line); color: var(--text-2); font-style: italic; }
+.gr-head { display: flex; align-items: center; gap: 6px; }
+.gr-badge { padding: 0 6px; border-radius: 9px; font-weight: 600; }
+.gr-badge.gr-grounded { background: var(--gr-ok); color: var(--panel); }
+.gr-badge.gr-partial { background: var(--gr-partial); color: #1d1d1b; }
+.gr-badge.gr-ungrounded, .gr-badge.gr-unavailable { background: var(--gr-bad); color: var(--panel); }
+.gr-badge.gr-stale { background: var(--gr-stale); color: var(--panel); }
+.gr-stale-note { color: var(--warn); font-weight: 600; }
+.gr-accepted { font-weight: 600; }
+
+/* the citation hover card (js/citehover.js) */
+.cite-card .cite-title { font-weight: 600; }
+.cite-card a { color: var(--accent); }

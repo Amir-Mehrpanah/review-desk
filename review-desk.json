@@ -1,0 +1,18 @@
+{
+  "data_dir": "var/data",
+  "projects": {
+    "paper": {
+      "title": "Example paper",
+      "latex_root": "examples/paper",
+      "main": "main.tex",
+      "plan_dir": "examples/paper-plans",
+      "hitl": "examples/paper-hitl.json",
+      "writing_root": "examples/paper",
+      "build": {
+        "work_dir": "var/build/paper",
+        "engine": "pdflatex",
+        "commands": "auto"
+      }
+    }
+  }
+}

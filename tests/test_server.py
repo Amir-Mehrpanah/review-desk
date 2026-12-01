@@ -1,0 +1,424 @@
+import json
+import os
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+
+from reviewdesk import repo, server, store
+from tests import helpers
+from tests.helpers import Client, git
+
+
+class ServerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.project, cls.data, cls.top = helpers.make_project(cls.tmp.name)
+        cls.cfg = helpers.make_config(cls.tmp.name, {"demo": {k: v for k, v in cls.project.items() if k != "id"}},
+                                      cls.data)
+        helpers.publish(cls.project, cls.data)
+        cls.server, cls.base = server.start_in_thread(cls.data, config=cls.cfg)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.tmp.cleanup()
+
+    def ann(self):
+        client = Client(self.base)
+        self.assertEqual(client.login("Ann Lee")[0], 200)
+        return client
+
+    def test_verdict_needs_a_published_hitl_item_and_takes_the_session_author(self):
+        client = self.ann()
+        status, body, _ = client.call("/api/p/demo/verdict", {"item": "no-such-item", "verdict": "approve"})
+        self.assertEqual(status, 404)
+        items = json.load(open(os.path.join(self.data, "bundles", "demo",
+                                            open(os.path.join(self.data, "bundles", "demo", "current")).read().strip(), "hitl.json")))["items"]
+        if not items:
+            self.skipTest("the test project has no hitl items")
+        item = items[0]["id"]
+        status, thread, _ = client.call("/api/p/demo/verdict", {"item": item, "verdict": "revise", "text": "Shorter.", "author": "Mallory"})
+        self.assertEqual(status, 200)
+        self.assertEqual((thread["messages"][-1]["author"], thread["messages"][-1]["verdict"]), ("Ann Lee", "revise"))
+        self.assertEqual(client.call("/api/p/demo/verdict", {"item": item, "verdict": "revise", "text": ""})[0], 400)
+        self.assertEqual(client.call("/api/p/demo/verdict", {"item": item, "verdict": "withdraw"})[0], 200)
+
+    def test_bound_to_loopback_only(self):
+        self.assertEqual(self.server.server_address[0], "127.0.0.1")
+
+    def test_page_and_static_files_need_no_login(self):
+        client = Client(self.base)
+        status, body, headers = client.call("/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Review desk", body)
+        self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+        self.assertEqual(client.call("/static/js/main.js")[0], 200)
+        self.assertEqual(client.call("/static/vendor/pdfjs/pdf.min.js")[0], 200)
+        for bad in ("/static/../server.py", "/static/%2e%2e/server.py", "/static/js/..%2f..%2fserver.py", "/static/.hidden"):
+            self.assertEqual(client.call(bad)[0], 404, bad)
+
+    def test_everything_else_needs_a_session(self):
+        client = Client(self.base)
+        self.assertEqual(client.call("/api/session")[1], {"user": None})
+        for path in ("/api/projects", "/api/p/demo/manifest", "/api/p/demo/pdf", "/api/p/demo/comments",
+                     "/api/p/demo/file?path=main.tex", "/api/p/demo/angles"):
+            self.assertEqual(client.call(path)[0], 401, path)
+        self.assertEqual(client.call("/api/p/demo/comments", {"anchor": {"type": "plan", "node": "n"}, "text": "x"})[0], 401)
+        self.assertEqual(client.call("/api/p/demo/file", {"path": "main.tex", "text": "x", "base_sha": ""})[0], 401)
+        self.assertEqual(client.login("Claude")[0], 403)
+        self.assertEqual(client.login("")[0], 403)
+        client.cookie = "rd_session=forged"
+        self.assertEqual(client.call("/api/projects")[0], 401)
+
+    def test_login_cookie_and_logout(self):
+        client = Client(self.base)
+        status, body, headers = client.login("Ann Lee")
+        self.assertEqual(body, {"user": {"id": "ann-lee", "name": "Ann Lee"}})
+        self.assertIn("HttpOnly", headers["Set-Cookie"])
+        self.assertIn("SameSite=Strict", headers["Set-Cookie"])
+        self.assertEqual(client.call("/api/projects")[1][0]["id"], "demo")
+        old = client.cookie
+        client.call("/api/session", {"logout": True})
+        client.cookie = old
+        self.assertEqual(client.call("/api/projects")[0], 401)
+        # an old page that still sends a password logs in all the same
+        self.assertEqual(Client(self.base).call("/api/session", {"name": "Ann Lee", "password": "x"})[0], 200)
+
+    def test_comment_author_comes_from_the_session(self):
+        client = self.ann()
+        status, thread, _ = client.call("/api/p/demo/comments", {
+            "anchor": {"type": "plan", "node": "01-intro"}, "text": "hello", "author": "Mallory"})
+        self.assertEqual(status, 200)
+        self.assertEqual((thread["author"], thread["messages"][0]["author"]), ("Ann Lee", "Ann Lee"))
+        bob = Client(self.base)
+        bob.login("Bob")
+        status, thread, _ = bob.call("/api/p/demo/comments/{}/reply".format(thread["id"]),
+                                     {"text": "@claude please check", "author": "Claude"})
+        self.assertEqual([m["author"] for m in thread["messages"]], ["Ann Lee", "Bob"])
+        status, thread, _ = bob.call("/api/p/demo/comments/{}/status".format(thread["id"]), {"status": "resolved", "status_by": "Ann"})
+        self.assertEqual(thread["status_by"], "Bob")
+        queue = store.Store(self.data, "demo").queue()
+        self.assertEqual([(e["thread"], e["asked_by"]) for e in queue], [(thread["id"], "Bob")])
+        listed = {t["id"]: t for t in bob.call("/api/p/demo/comments")[1]}
+        self.assertEqual(listed[thread["id"]]["request"]["state"], "queued")
+        store.Store(self.data, "demo").claim(thread["id"], "looking")
+        listed = {t["id"]: t for t in bob.call("/api/p/demo/comments")[1]}
+        self.assertEqual((listed[thread["id"]]["request"]["state"], listed[thread["id"]]["request"]["note"]), ("working", "looking"))
+
+    def test_ask_claude_opens_a_claude_chat_queued_without_a_mention(self):
+        client = self.ann()
+        status, chat, _ = client.call("/api/p/demo/comments", {
+            "anchor": {"type": "plan", "node": "01-intro"}, "text": "is this right?", "ask_claude": True})
+        self.assertEqual(status, 200, chat)
+        self.assertTrue(chat["claude_chat"])
+        self.assertEqual(chat["messages"][0]["text"], "is this right?")   # the text is not rewritten
+        status, normal, _ = client.call("/api/p/demo/comments", {
+            "anchor": {"type": "plan", "node": "01-intro"}, "text": "a plain comment", "ask_claude": "yes"})
+        self.assertNotIn("claude_chat", normal)
+        st = store.Store(self.data, "demo")
+        self.assertEqual([(e["thread"], e["text"]) for e in st.queue()], [(chat["id"], "is this right?")])
+        st.reply(chat["id"], store.CLAUDE, "Yes.")
+        client.call("/api/p/demo/comments/{}/reply".format(normal["id"]), {"text": "still no mention"})
+        self.assertEqual(st.queue(), [])
+        client.call("/api/p/demo/comments/{}/reply".format(chat["id"]), {"text": "why?"})
+        self.assertEqual([e["thread"] for e in st.queue()], [chat["id"]])
+        listed = {t["id"]: t for t in client.call("/api/p/demo/comments")[1]}
+        self.assertTrue(listed[chat["id"]]["claude_chat"])
+        self.assertEqual(listed[chat["id"]]["request"]["state"], "queued")
+        st.reply(chat["id"], store.CLAUDE, "Because.")   # the class shares one queue: leave it empty
+
+    def test_delete_message_only_by_its_author(self):
+        client = self.ann()
+        _, t, _ = client.call("/api/p/demo/comments", {"anchor": {"type": "plan", "node": "01-intro"}, "text": "one"})
+        _, t, _ = client.call("/api/p/demo/comments/{}/reply".format(t["id"]), {"text": "@claude two"})
+        two = t["messages"][1]["id"]
+        bob = Client(self.base)
+        bob.login("Bob")
+        status, _, _ = bob.call("/api/p/demo/comments/{}/delete".format(t["id"]), {"message": two})
+        self.assertEqual(status, 403)
+        st = store.Store(self.data, "demo")
+        st.claim(t["id"], "on it")
+        status, out, _ = client.call("/api/p/demo/comments/{}/delete".format(t["id"]), {"message": two})
+        self.assertEqual((status, out["error"]), (409, "Claude is already working on it"))
+        st.reply(t["id"], store.CLAUDE, "done")   # the class shares one queue: leave it empty
+        status, out, _ = client.call("/api/p/demo/comments/{}/delete".format(t["id"]), {"message": two})
+        self.assertEqual(status, 200)
+        self.assertEqual([m["text"] for m in out["messages"]], ["one", "done"])
+        one, done = out["messages"][0]["id"], out["messages"][1]["id"]
+        status, out, _ = client.call("/api/p/demo/comments/{}/delete".format(t["id"]), {"message": done})
+        self.assertEqual(status, 403)   # Claude's message is not hers
+        status, out, _ = client.call("/api/p/demo/comments/{}/delete".format(t["id"]), {"message": one})
+        self.assertEqual(status, 200)
+        self.assertEqual(out["status"], "open")   # not the only message: just it goes
+
+    def test_source_comment_is_anchored_from_the_saved_file(self):
+        client = self.ann()
+        sha = client.call("/api/p/demo/file?path=main.tex")[1]["sha"]
+        status, thread, _ = client.call("/api/p/demo/comments", {
+            "anchor": {"type": "source", "file": "main.tex", "line": 3, "ch": 0, "quote": "\\input{sec/intro}",
+                       "before": "forged", "sha": sha, "dirty": False},
+            "text": "why input?"})
+        self.assertEqual(status, 200, thread)
+        a = thread["anchor"]
+        self.assertEqual((a["line"], a["quote"], a["base"], a["end"] - a["start"]), (3, "\\input{sec/intro}", sha, 17))
+        self.assertTrue(a["before"].endswith("\\begin{document}\n"))
+        status, _, _ = client.call("/api/p/demo/comments", {"anchor": {"type": "source", "file": "../../x", "line": 1}, "text": "x"})
+        self.assertEqual(status, 404)
+        listed = [t for t in client.call("/api/p/demo/comments")[1] if t["id"] == thread["id"]][0]
+        self.assertEqual(listed["at"], {"line": 3, "ch": 0, "end_line": 3, "end_ch": 17, "status": "exact"})
+
+    def test_source_comment_from_a_stale_editor_copy_is_refused(self):
+        client = self.ann()
+        sha = client.call("/api/p/demo/file?path=main.tex")[1]["sha"]
+        base = {"type": "source", "file": "main.tex", "line": 3, "ch": 0, "quote": "\\input{sec/intro}"}
+        for anchor in (dict(base, sha="0" * 40, dirty=False),   # the editor loaded another version
+                       dict(base, sha=sha, dirty=True),         # it has unsaved edits
+                       dict(base),                              # it does not say which version
+                       dict(base, sha=sha, dirty=False, ch=2)):  # the quote is not at that place
+            status, body, _ = client.call("/api/p/demo/comments", {"anchor": anchor, "text": "x"})
+            self.assertEqual(status, 409, anchor)
+            self.assertIn("main.tex", body["error"])
+
+    def test_save_writes_the_working_tree_and_comments_follow_the_text(self):
+        client = self.ann()
+        path = os.path.join(self.top, "tex", "sec", "intro.tex")
+        head, branches = git(self.top, "rev-parse", "HEAD"), git(self.top, "branch", "-a")
+        _, loaded, _ = client.call("/api/p/demo/file?path=sec/intro.tex")
+        _, thread, _ = client.call("/api/p/demo/comments", {
+            "anchor": {"type": "source", "file": "sec/intro.tex", "line": 5, "ch": 0, "quote": "Second paragraph.",
+                       "sha": loaded["sha"], "dirty": False}, "text": "tighten"})
+        self.assertTrue(loaded["same_as_published"])
+        new_text = "% a new first line\n" + loaded["text"]
+        status, saved, _ = client.call("/api/p/demo/file", {"path": "sec/intro.tex", "text": new_text,
+                                                            "base_sha": loaded["sha"], "author": "Mallory"})
+        self.assertEqual(status, 200, saved)
+        self.assertTrue(saved["changed"])
+        self.assertEqual(saved["repo"]["changed"], ["sec/intro.tex"])
+        # the file is in the project's working tree, uncommitted; no commit, no branch
+        with open(path) as handle:
+            self.assertEqual(handle.read(), new_text)
+        self.assertEqual(git(self.top, "status", "--porcelain"), "M tex/sec/intro.tex")
+        self.assertEqual((git(self.top, "rev-parse", "HEAD"), git(self.top, "branch", "-a")), (head, branches))
+        self.assertEqual(git(repo.Repo(self.data, "demo").dir, "for-each-ref", "refs/heads"), "")
+        # the page learns that the PDF is now older than the source
+        self.assertEqual(client.call("/api/p/demo/status")[1]["repo"]["changed"], ["sec/intro.tex"])
+        _, again, _ = client.call("/api/p/demo/file?path=sec/intro.tex")
+        self.assertFalse(again["same_as_published"])
+        self.assertEqual((again["text"], again["sha"]), (new_text, saved["sha"]))
+        self.assertEqual(again["line_map"][:4], [0, 0, 1, 2])
+        # the diff gutter shows the save against HEAD at once
+        self.assertEqual([(h["kind"], h["start"]) for h in client.call("/api/p/demo/diff?path=sec/intro.tex")[1]["hunks"]],
+                         [("added", 1)])
+        # the comment moved down one line with its text
+        listed = [t for t in client.call("/api/p/demo/comments")[1] if t["id"] == thread["id"]][0]
+        self.assertEqual(listed["at"], {"line": 6, "ch": 0, "end_line": 6, "end_ch": 17, "status": "moved"})
+        self.assertEqual((listed["anchor"]["base"], listed["anchor"]["line"]), (saved["sha"], 6))   # rebased on the save
+        # a second save from the stale base is refused
+        status, body, _ = client.call("/api/p/demo/file", {"path": "sec/intro.tex", "text": "x", "base_sha": loaded["sha"]})
+        self.assertEqual(status, 409)
+        # so is a save over a change made on disk since loading (VS Code, Claude)
+        helpers.write(path, new_text + "from VS Code\n")
+        status, body, _ = client.call("/api/p/demo/file", {"path": "sec/intro.tex", "text": "x", "base_sha": saved["sha"]})
+        self.assertEqual(status, 409, body)
+        with open(path) as handle:
+            self.assertEqual(handle.read(), new_text + "from VS Code\n")
+        self.assertTrue(client.call("/api/p/demo/file?path=sec/intro.tex")[1]["text"].endswith("from VS Code\n"))
+        helpers.write(path, helpers.INTRO)
+
+    def test_a_comment_stays_on_its_text_when_that_is_edited_on_disk_and_goes_when_deleted(self):
+        client = self.ann()
+        path = os.path.join(self.top, "tex", "sec", "intro.tex")
+        _, loaded, _ = client.call("/api/p/demo/file?path=sec/intro.tex")
+        line = loaded["text"].split("\n").index("Second paragraph.") + 1
+        _, thread, _ = client.call("/api/p/demo/comments", {
+            "anchor": {"type": "source", "file": "sec/intro.tex", "line": line, "ch": 0, "quote": "Second paragraph.",
+                       "sha": loaded["sha"], "dirty": False}, "text": "stays on its text"})
+        try:
+            # an agent edits the text and the same words are higher up: the comment stays on its own text
+            helpers.write(path, "Second paragraph.\n" + loaded["text"].replace("Second paragraph.", "Second part."))
+            listed = {t["id"]: t for t in client.call("/api/p/demo/comments")[1]}
+            at = listed[thread["id"]]["at"]
+            self.assertEqual((at["line"], at["ch"], at["end_ch"], at["status"]), (line + 1, 0, len("Second part."), "moved"))
+            helpers.write(path, loaded["text"].replace("Second paragraph.", ""))
+            listed = [t["id"] for t in client.call("/api/p/demo/comments")[1]]
+            self.assertNotIn(thread["id"], listed)
+            kept = store.Store(self.data, "demo").thread(thread["id"])
+            self.assertEqual((kept["status"], kept["removed_reason"]), ("removed", "its text was deleted"))
+        finally:
+            helpers.write(path, helpers.INTRO)
+
+    def test_without_a_config_the_desk_cannot_save(self):
+        bare, base = server.start_in_thread(self.data)
+        try:
+            client = Client(base)
+            client.login("Ann Lee")
+            _, loaded, _ = client.call("/api/p/demo/file?path=main.tex")
+            status, body, _ = client.call("/api/p/demo/file", {"path": "main.tex", "text": "x", "base_sha": loaded["sha"]})
+            self.assertEqual(status, 400, body)
+            self.assertFalse(client.call("/api/p/demo/status")[1]["repo"]["can_save"])
+        finally:
+            bare.shutdown()
+            bare.server_close()
+        with open(os.path.join(self.top, "tex", "main.tex")) as handle:
+            self.assertNotEqual(handle.read(), "x")
+
+    def test_only_listed_source_files_can_be_read_or_written(self):
+        client = self.ann()
+        for path in ("figure.png", "../README", "/etc/passwd", "sec/../../README", ".git/config", ""):
+            self.assertEqual(client.call("/api/p/demo/file?path=" + urllib.request.quote(path, safe=""))[0], 404, path)
+            self.assertEqual(client.call("/api/p/demo/file", {"path": path, "text": "x", "base_sha": ""})[0], 404, path)
+        self.assertEqual(client.call("/api/p/nope/manifest")[0], 404)
+        self.assertEqual(client.call("/api/p/..%2f..%2fdata/manifest")[0], 404)
+
+    def test_pdf_is_served_in_ranges(self):
+        client = self.ann()
+        status, body, headers = client.call("/api/p/demo/pdf")
+        size = len(body)
+        self.assertEqual((status, headers["Accept-Ranges"], body[:8]), (200, "bytes", b"%PDF-1.4"))
+        status, part, headers = client.call("/api/p/demo/pdf", headers={"Range": "bytes=9-18"})
+        self.assertEqual((status, part, headers["Content-Range"]), (206, b"0123456789", "bytes 9-18/{}".format(size)))
+        status, part, _ = client.call("/api/p/demo/pdf", headers={"Range": "bytes=-6"})
+        self.assertEqual((status, part), (206, b"%%EOF\n"))
+        self.assertEqual(client.call("/api/p/demo/pdf", headers={"Range": "bytes={}-".format(size + 5)})[0], 416)
+
+    def test_other_hosts_and_origins_are_refused(self):
+        client = self.ann()
+        self.assertEqual(client.call("/api/projects", headers={"Host": "evil.example:80"})[0], 403)
+        self.assertEqual(client.call("/", headers={"Host": "10.0.0.5:8765"})[0], 403)
+        body = {"anchor": {"type": "plan", "node": "n"}, "text": "x"}
+        self.assertEqual(client.call("/api/p/demo/comments", body, headers={"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(client.call("/api/p/demo/comments", body, headers={"Sec-Fetch-Site": "cross-site"})[0], 403)
+        request = urllib.request.Request(self.base + "/api/p/demo/comments", data=json.dumps(body).encode(),
+                                         headers={"Cookie": client.cookie, "Content-Type": "text/plain"})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request)
+        self.assertEqual(caught.exception.code, 415)
+        caught.exception.close()
+
+    def test_angles_record_who_chose(self):
+        client = self.ann()
+        unit = "plan:01-intro"
+        store.Store(self.data, "demo").propose_angle(unit, store.CLAUDE, "Lead with the example")
+        _, record, _ = client.call("/api/p/demo/angles/{}/propose".format(unit), {"statement": "Lead with the theorem", "author": "X"})
+        self.assertEqual([p["author"] for p in record["proposals"]], ["Claude", "Ann Lee"])
+        _, record, _ = client.call("/api/p/demo/angles/{}/choose".format(unit), {"id": record["proposals"][0]["id"], "author": "X"})
+        self.assertEqual(record["choice"]["author"], "Ann Lee")
+        _, record, _ = client.call("/api/p/demo/angles/{}/edit".format(unit),
+                                   {"id": record["proposals"][1]["id"], "statement": "Lead with the main theorem"})
+        self.assertEqual(record["proposals"][1]["edited_by"], "Ann Lee")
+        self.assertEqual(list(client.call("/api/p/demo/angles")[1]), [unit])
+
+    def test_plan_and_hitl_are_served(self):
+        client = self.ann()
+        plan = client.call("/api/p/demo/plan")[1]
+        self.assertEqual(plan["nodes"]["01-intro"]["source"], {"file": "sec/intro.tex", "label": "sec:intro", "line": 2,
+                                                              "how": "label"})
+        self.assertEqual(client.call("/api/p/demo/hitl")[1]["items"][0]["refs"], [{"file": "sec/intro.tex", "lines": [[3, 3]]}])
+        self.assertEqual(client.call("/api/p/demo/synctex")[1]["pages"], [])
+
+
+class LiveGroundingTest(unittest.TestCase):
+    """The grounding records are read live from <project root>/cited_papers/grounding.json:
+    a grounding run shows without a republish; /live tells the page when to reload them."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.project, self.data, self.top = helpers.make_project(self.tmp.name)
+        cfg = helpers.make_config(self.tmp.name, {"demo": {k: v for k, v in self.project.items() if k != "id"}}, self.data)
+        helpers.publish(self.project, self.data)
+        self.server, base = server.start_in_thread(self.data, config=cfg)
+        self.client = Client(base)
+        self.client.login("Ann Lee")
+        self.path = os.path.join(self.top, "cited_papers", "grounding.json")
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def write(self, verdict, size_pad=""):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        record = {"id": "r1", "file": "tex/sec/intro.tex", "line": 5, "key": "k", "anchor": "Second paragraph.",
+                  "claim": "Second paragraph.", "verdict": verdict, "explanation": "x" + size_pad}
+        with open(self.path, "w") as handle:
+            json.dump({"version": 1, "papers": {}, "citations": [record]}, handle)
+
+    def test_records_appear_and_change_without_a_republish(self):
+        status, none, _ = self.client.call("/api/p/demo/grounding")
+        self.assertEqual((status, none["citations"]), (200, []))
+        live0 = self.client.call("/api/p/demo/live")[1]
+        self.assertEqual(live0["grounding"], none["stamp"])
+        self.write("grounded")
+        live1 = self.client.call("/api/p/demo/live")[1]
+        self.assertNotEqual(live1["grounding"], live0["grounding"])
+        data = self.client.call("/api/p/demo/grounding")[1]
+        self.assertEqual(data["stamp"], live1["grounding"])
+        c = data["citations"][0]
+        # the fixture's anchor holds no \cite of the key: no place (grounding.find_cite, rule c)
+        self.assertEqual((c["file"], c["line"], c["verdict"], c["anchor_status"], c["stale"]),
+                         ("sec/intro.tex", None, "grounded", "no cite in anchor", True))
+        self.assertEqual(self.client.call("/api/p/demo/live")[1], live1)     # unchanged file: same stamp
+        self.write("partial", "longer")
+        data = self.client.call("/api/p/demo/grounding")[1]
+        self.assertNotEqual(data["stamp"], live1["grounding"])
+        self.assertEqual(data["citations"][0]["verdict"], "partial")
+
+    def test_live_reports_each_source_file_as_it_is_on_disk(self):
+        """/live carries the working tree's blob id of every source file, the same id
+        /file reports: the page refetches an open file an agent changed on disk."""
+        live0 = self.client.call("/api/p/demo/live")[1]
+        opened = self.client.call("/api/p/demo/file?path=sec/intro.tex")[1]
+        self.assertEqual(set(live0["files"]), {"main.tex", "sec/intro.tex"})
+        self.assertEqual(live0["files"]["sec/intro.tex"], opened["sha"])
+        with open(os.path.join(self.project["latex_root"], "sec", "intro.tex"), "a") as handle:
+            handle.write("Written by an agent.\n")
+        live1 = self.client.call("/api/p/demo/live")[1]
+        now = self.client.call("/api/p/demo/file?path=sec/intro.tex")[1]
+        self.assertNotEqual(live1["files"]["sec/intro.tex"], opened["sha"])
+        self.assertEqual(live1["files"]["sec/intro.tex"], now["sha"])
+        self.assertTrue(now["text"].endswith("Written by an agent.\n"))
+        self.assertEqual(live1["files"]["main.tex"], live0["files"]["main.tex"])
+
+    def test_the_editor_place_is_in_the_file_on_disk(self):
+        """The PDF's side is placed in the bundle's sources, the editor's in the file as it
+        is on disk now, each by the same exact rules; a change on disk changes the stamp."""
+        self.write("grounded")
+        before = self.client.call("/api/p/demo/grounding")[1]
+        self.assertEqual(before["citations"][0]["editor"]["rule"], "c")
+        intro = os.path.join(self.project["latex_root"], "sec", "intro.tex")
+        with open(intro, "w") as handle:
+            handle.write(helpers.INTRO.replace("Second paragraph.", "Second paragraph~\\cite{k}."))
+        live = self.client.call("/api/p/demo/live")[1]
+        data = self.client.call("/api/p/demo/grounding")[1]
+        self.assertNotEqual(live["grounding"], before["stamp"])
+        self.assertEqual(data["stamp"], live["grounding"])
+        c = data["citations"][0]
+        self.assertEqual((c["rule"], c["line"]), ("c", None))   # the PDF's sources: no \cite of k
+        self.assertEqual(c["editor"], {"sha": live["files"]["sec/intro.tex"], "rule": "b", "line": 5,
+                                       "ch": len("Second paragraph~\\cite{k}"), "stale": True,
+                                       "stale_reason": "the sentence changed since the check"})
+        with open(intro, "w") as handle:
+            handle.write(helpers.INTRO + "Third~\\cite{k}.\n\nFourth~\\cite{k}.\n")
+        c = self.client.call("/api/p/demo/grounding")[1]["citations"][0]
+        self.assertEqual((c["editor"]["rule"], c["editor"]["line"], c["editor"]["ch"]), ("c", None, None))
+
+    def test_a_half_written_file_keeps_the_last_records(self):
+        self.write("grounded")
+        good = self.client.call("/api/p/demo/grounding")[1]
+        with open(self.path, "w") as handle:
+            handle.write('{"version": 1, "citations": [')
+        self.assertEqual(self.client.call("/api/p/demo/grounding")[1], good)
+
+    def test_synctex_is_revalidated_by_bundle(self):
+        status, _, headers = self.client.call("/api/p/demo/synctex")
+        if headers.get("ETag") is None:
+            self.skipTest("the test project has no SyncTeX index")
+        self.assertIn("no-cache", headers["Cache-Control"])
+        self.assertEqual(self.client.call("/api/p/demo/synctex", headers={"If-None-Match": headers["ETag"]})[0], 304)
+
+
+if __name__ == "__main__":
+    unittest.main()

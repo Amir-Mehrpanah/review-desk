@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review desk</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/vendor/codemirror/codemirror.css">
+<link rel="stylesheet" href="/static/vendor/codemirror/dialog.css">
+<link rel="stylesheet" href="/static/vendor/pdfjs/pdf_viewer.css">
+<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/diff.css">
+<link rel="stylesheet" href="/static/statusmarks.css"><!-- status marks -->
+<link rel="stylesheet" href="/static/selcomment.css"><!-- selection comment -->
+<link rel="stylesheet" href="/static/grounding.css"><!-- grounding -->
+<script src="/static/js/theme.js"></script>
+</head>
+<body>
+<header id="top">
+  <span class="brand">Review desk</span>
+  <select id="project" title="Project"></select>
+  <span class="info-wrap" hidden>
+    <button id="bundle-facts" type="button" class="info-btn" aria-label="About this PDF" aria-describedby="bundle-tip"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="7.6" r="1.3" fill="currentColor"/><path d="M12 11v6.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+    <span id="bundle-tip" role="tooltip"></span>
+  </span>
+  <span id="bundle-info" class="muted"></span>
+  <span id="stale" class="badge warn" hidden></span>
+  <button id="compile" type="button" hidden title="Rebuild the whole PDF and the SyncTeX index from the saved edits">Compile</button>
+  <button id="compile-chapter" type="button" hidden title="Compile only the chapter of the open file: one pass in seconds, references and citations from the last full compile">Compile chapter</button>
+  <button id="build-status" type="button" class="link small" hidden title="Show the build log"></button>
+  <span class="spacer"></span>
+  <span id="message" class="muted" role="status"></span>
+  <button id="theme" type="button" title="Colour theme: system, light or dark (click to cycle)">Theme: system</button>
+  <span id="user-name"></span>
+  <button id="logout" type="button" class="link">Log out</button>
+</header>
+
+<div id="layoutbar" role="toolbar" aria-label="Panes">
+  <span class="group-label" id="panes-label">Panes</span>
+  <button type="button" class="pane-toggle" data-pane="files" aria-pressed="false" aria-controls="files-pane" title="Show or hide the file explorer">Files</button>
+  <button type="button" class="pane-toggle" data-pane="plan" aria-pressed="true" aria-controls="left" title="Show or hide the plan and goal trees">Plan</button>
+  <button type="button" class="pane-toggle" data-pane="editor" aria-pressed="true" aria-controls="mid" title="Show or hide the source editor">Source</button>
+  <button type="button" class="pane-toggle" data-pane="pdf" aria-pressed="true" aria-controls="right" title="Show or hide the PDF">PDF</button>
+  <button type="button" class="pane-toggle" data-pane="side" aria-pressed="true" aria-controls="side" title="Show or hide the human-in-the-loop items (to decide, review or approve) and the comments">HITL</button>
+  <!-- status marks -->
+  <span class="sep" role="separator"></span>
+  <button id="status-marks" type="button" aria-pressed="true" title="Show or hide the plan-status icons beside the text in the source and the PDF">Status marks</button>
+  <!-- grounding -->
+  <button id="grounding-toggle" type="button" aria-pressed="true" title="Show or hide the citation grounding icons in the source and the PDF">Grounding</button>
+  <button id="comments-toggle" type="button" aria-pressed="true" title="Show or hide the comment marks in the source and the comment pins in the PDF">Comments</button>
+</div>
+
+<main id="panes">
+  <section id="files-pane" class="pane" data-pane="files" aria-label="Files" hidden>
+    <div class="bar pane-head">
+      <span class="pane-title">Files</span>
+      <span class="spacer"></span>
+      <button type="button" class="pane-close" data-pane="files" aria-label="Hide the file explorer" title="Hide the file explorer">&times;</button>
+    </div>
+    <nav id="file-tree" class="list" aria-label="Source files"></nav>
+  </section>
+  <section id="left" class="pane" data-pane="plan" aria-label="Plan and goal trees">
+    <div class="pane-tabs">
+      <div class="tabs" role="tablist" aria-label="Trees">
+        <button type="button" role="tab" data-tab="plan" class="active">Plan <span class="count" id="count-plan"></span></button>
+        <button type="button" role="tab" data-tab="goals" title="The writing workflows' goal trees">Goals <span class="count" id="count-goals"></span></button>
+      </div>
+      <button type="button" class="pane-close" data-pane="plan" aria-label="Hide the plan and goal trees" title="Hide the plan and goal trees">&times;</button>
+    </div>
+    <div class="tab-tools">
+      <input id="filter" type="search" placeholder="Filter" aria-label="Filter the tree">
+    </div>
+    <div id="list" class="list" tabindex="0"></div>
+  </section>
+  <section id="mid" class="pane" data-pane="editor" aria-label="Source">
+    <div class="bar">
+      <span id="file" title="Open file"></span>
+      <span id="file-state" class="muted"></span>
+      <span class="spacer"></span>
+      <button type="button" class="pane-close" data-pane="editor" aria-label="Hide the source editor" title="Hide the source editor">&times;</button>
+    </div>
+    <div id="editor"></div>
+  </section>
+  <section id="right" class="pane" data-pane="pdf" aria-label="PDF">
+    <div class="bar">
+      <button id="zoom-out" type="button" title="Zoom out">&minus;</button>
+      <button id="zoom-in" type="button" title="Zoom in">+</button>
+      <button id="zoom-fit" type="button" title="Fit the page width">Fit</button>
+      <label>Page <input id="page" type="number" min="1" value="1"> / <span id="page-count">?</span></label>
+      <button id="pdf-dim" type="button" aria-pressed="false" title="Dim the PDF page (off by default)">Dim</button>
+      <span class="spacer"></span>
+      <button type="button" class="pane-close" data-pane="pdf" aria-label="Hide the PDF" title="Hide the PDF">&times;</button>
+    </div>
+    <div id="pdf" tabindex="0" title="Double-click or Ctrl+click to open the source line; Alt+click to comment on a spot"></div>
+  </section>
+  <section id="side" class="pane" data-pane="side" aria-label="Human in the loop: items to decide, review or approve, and comments">
+    <div class="pane-tabs">
+      <div class="tabs" role="tablist" aria-label="Review">
+        <button type="button" role="tab" data-tab="hitl" class="active">To decide <span class="count" id="count-hitl"></span></button>
+        <button type="button" role="tab" data-tab="comments">Comments <span class="count" id="count-comments"></span></button>
+      </div>
+      <button type="button" class="pane-close" data-pane="side" aria-label="Hide the human-in-the-loop pane" title="Hide the human-in-the-loop pane">&times;</button>
+    </div>
+    <div class="tab-tools">
+      <input id="side-filter" type="search" placeholder="Filter" aria-label="Filter the list">
+      <label id="open-only-wrap" hidden><input id="open-only" type="checkbox" checked> open only</label>
+      <label id="settled-wrap" title="Also list the items that are approved or wait for a revision"><input id="show-settled" type="checkbox"> show settled</label>
+    </div>
+    <div id="side-list" class="list" tabindex="0"></div>
+    <div class="hsplit" id="split-detail" title="Drag to resize"></div>
+    <div id="detail" class="detail"><p class="muted">Select a plan node, a goal-tree node, an item to decide, or a comment.</p></div>
+  </section>
+  <p id="no-panes" class="muted" hidden>All panes are hidden. Show one with the buttons above.</p>
+</main>
+
+<dialog id="build-dialog" aria-labelledby="build-title">
+  <div class="dialog-head"><h2 id="build-title">Build</h2><span class="spacer"></span><button id="build-close" type="button">Close</button></div>
+  <p id="build-summary" class="meta"></p>
+  <div id="build-errors"></div>
+  <pre id="build-log"></pre>
+</dialog>
+
+<div id="login" class="overlay" hidden>
+  <form id="login-form" class="card">
+    <h1>Review desk</h1>
+    <label>Name <input id="login-name" autocomplete="username" required></label>
+    <p id="login-error" class="error" role="alert"></p>
+    <button type="submit">Log in</button>
+    <p class="muted small">Pick any name; it is stamped on your comments and edits.</p>
+  </form>
+</div>
+
+<script src="/static/vendor/codemirror/codemirror.js"></script>
+<script src="/static/vendor/codemirror/stex.js"></script>
+<script src="/static/vendor/codemirror/searchcursor.js"></script>
+<script src="/static/vendor/codemirror/dialog.js"></script>
+<script src="/static/vendor/codemirror/search.js"></script>
+<script src="/static/vendor/codemirror/jump-to-line.js"></script>
+<script src="/static/vendor/codemirror/active-line.js"></script>
+<script src="/static/vendor/pdfjs/pdf.min.js"></script>
+<script src="/static/vendor/pdfjs/pdf_viewer.js"></script>
+<script type="module" src="/static/js/main.js"></script>
+</body>
+</html>

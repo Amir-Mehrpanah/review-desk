@@ -1,0 +1,1545 @@
+// Review desk: the page. Plain ES modules, no build step.
+import { CiteHover } from './citehover.js';
+import { SyncIndex } from './sync.js';
+import { PdfView } from './pdfview.js';
+import { Layout } from './layout.js';
+import { h } from './dom.js';
+import { hitlPane } from './hitlpane.js';
+import { DiffDesk } from './diff.js';         // diff gutter
+import { StatusMarks } from './statusmarks.js';   // status marks
+import { statusMenu } from './statusmarks.js';   // status edit
+import { SelComment, SPARKLES } from './selcomment.js';   // selection comment
+import { Grounding } from './grounding.js';   // grounding
+import { CommentMarks } from './commentmarks.js';   // comment highlights
+
+const $ = (id) => document.getElementById(id);
+const CM = window.CodeMirror;
+
+// ---- small helpers ---------------------------------------------------------
+
+class ApiError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+
+async function api(path, body) {
+  const options = { credentials: 'same-origin' };
+  if (body !== undefined) {
+    options.method = 'POST';
+    options.headers = { 'Content-Type': 'application/json' };
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
+  let data = null;
+  try { data = await response.json(); } catch (e) { /* not JSON */ }
+  if (response.status === 401 && path !== '/api/session') showLogin();
+  if (!response.ok) throw new ApiError(response.status, (data && data.error) || response.statusText);
+  return data;
+}
+
+function say(text, isError) {
+  const el = $('message');
+  el.textContent = text || '';
+  el.classList.toggle('error', !!isError);
+  clearTimeout(say.timer);
+  if (text && !isError) say.timer = setTimeout(() => { el.textContent = ''; }, 5000);
+}
+
+function when(iso) {
+  const d = new Date(iso);
+  if (isNaN(d)) return iso || '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function anchorLabel(a) {
+  if (a.type === 'source') return `${a.file}:${a.line}${a.end_line > a.line ? '-' + a.end_line : ''}`;
+  if (a.type === 'pdf') return a.src ? `PDF spot at ${a.src.file}:${a.src.line}` : `PDF p${a.page}`;
+  if (a.type === 'plan') return `Plan: ${(S.plan.nodes[a.node] || {}).title || a.node}`;
+  if (a.type === 'hitl') {
+    const item = S.hitl.items.find((i) => i.id === a.item);
+    return `To decide ${item && item.plain ? item.text.slice(0, 40) : a.item}`;
+  }
+  if (a.type === 'goal') {
+    const n = goalNode(a.doc, a.node);
+    return `Goal tree ${a.doc}: ${n && n.heading ? n.heading : a.node}`;
+  }
+  return '?';
+}
+
+// ---- state -----------------------------------------------------------------
+const S = {
+  user: null, project: null, manifest: null, repo: null,
+  plan: { roots: [], nodes: {} }, hitl: { sections: [], items: [] }, goals: { docs: [] },
+  sync: new SyncIndex({ files: [], pages: [] }),
+  threads: [], angles: {},
+  planTab: 'plan', sideTab: 'hitl',  // the tabs of the plan pane and of the side panel
+  selected: null,                    // {kind: plan|goal|hitl|thread|source|pdf, ...}
+  collapsed: new Set(), docs: new Map(), current: null, files: new Set(),
+};
+let cm = null;
+let pdf = null;
+let layout = null;
+
+// ---- login -----------------------------------------------------------------
+function showLogin() {
+  $('login').hidden = false;
+  $('login-name').focus();
+}
+
+$('login-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  $('login-error').textContent = '';
+  try {
+    const data = await api('/api/session', { name: $('login-name').value });
+    S.user = data.user;
+    $('login').hidden = true;
+    // logged in again after the session ended: keep the open project and its unsaved edits
+    if (S.project) { $('user-name').textContent = S.user.name; await refreshReview(true); } else await start();
+  } catch (e) {
+    $('login-error').textContent = e.message;
+  }
+});
+
+$('logout').addEventListener('click', async () => {
+  if (dirtyFiles().length && !confirm('There are unsaved edits. Log out anyway?')) return;
+  await api('/api/session', { logout: true });
+  S.docs.clear();
+  location.reload();
+});
+
+// ---- editor ----------------------------------------------------------------
+function makeEditor() {
+  cm = CM($('editor'), {
+    mode: 'stex', lineNumbers: true, lineWrapping: true, styleActiveLine: true,
+    gutters: ['CodeMirror-linenumbers'], readOnly: true,
+    extraKeys: { 'Ctrl-S': save, 'Cmd-S': save },
+  });
+  cm.on('change', () => {
+    const cur = S.current && S.docs.get(S.current);
+    if (cur) { cur.dirty = cur.doc.getValue() !== cur.saved; updateFileState(); }
+  });
+  // A plain click on a line scrolls the PDF to it (forward search). The DOM click
+  // comes after CodeMirror has placed the cursor, also when the click fell inside
+  // an existing selection.
+  cm.getWrapperElement().addEventListener('click', (ev) => {
+    if (ev.button !== 0 || ev.shiftKey || ev.target.closest('.CodeMirror-gutters, .CodeMirror-dialog')) return;
+    setTimeout(() => {
+      if (cm.somethingSelected() || !S.current) return;
+      forward(S.current, cm.getCursor().line + 1, { quiet: true, stay: true });
+    }, 0);
+  });
+}
+
+function dirtyFiles() {
+  return [...S.docs.entries()].filter(([, d]) => d.dirty).map(([name]) => name);
+}
+
+// Each line remembers which line of the published file it was, so that
+// forward and inverse search keep working while the text is edited.
+function setPubLines(doc, lineMap) {
+  let n = 0;
+  doc.eachLine((handle) => { n++; handle.pubLine = lineMap ? lineMap[n] : n; });
+}
+
+// The file changed on disk (an agent, another editor; /live tells): the editor shows
+// the disk's text, never a second, older version. Unsaved edits are not overwritten:
+// a notice, and saving them is refused (409, base_sha) so the disk's version is kept.
+async function syncFromDisk(path, diskSha) {
+  const entry = S.docs.get(path);
+  if (!entry || !diskSha || diskSha === entry.sha || entry.saving) return;   // saving: the desk's own write
+  if (entry.dirty) {
+    if (entry.diskNotice !== diskSha) {
+      entry.diskNotice = diskSha;
+      say(`${path} changed on disk while you have unsaved edits here; they are kept, but saving will be refused. Copy your text, reload the page, and apply it again.`, true);
+    }
+    return;
+  }
+  const data = await api(`/api/p/${S.project}/file?path=${encodeURIComponent(path)}`);
+  if (S.docs.get(path) !== entry || entry.dirty || data.sha === entry.sha) return;   // edited or reloaded meanwhile
+  const current = S.current === path, doc = entry.doc;
+  const cursor = doc.getCursor(), scroll = current && cm.getScrollInfo();
+  entry.sha = data.sha; entry.saved = data.text;
+  doc.setValue(data.text);
+  setPubLines(doc, data.line_map);
+  doc.clearHistory();                       // no undo back to the old text
+  doc.setCursor(cursor, null, { scroll: false });
+  entry.dirty = false;
+  if (current) {
+    cm.scrollTo(scroll.left, scroll.top);
+    drawCommentMarks();
+    if (statusMarks) statusMarks.drawGutter();
+    updateFileState();
+  }
+  if (diffDesk) diffDesk.update();   // diff gutter
+  refreshReview().catch(() => {});   // the comments' places in the new text (the server maps them; a comment whose text was deleted is gone)
+}
+
+// Open a file in the editor, optionally at lines: at.line (and at.end) are lines of
+// the editor's text; at.pub (and at.pubEnd) are lines of the published file
+// (SyncTeX, plan, hitl, goal markers), converted once the file is loaded.
+// Returns the editor line placed at, true when opened without one, false on failure.
+async function openFile(path, at = {}) {
+  if (!S.files.has(path)) { say(`${path} is not among the project's source files`, true); return false; }
+  // Opening a file shows the editor; at.keep (going to a plan, hitl, goal or comment item)
+  // loads it without changing the layout, so a hidden editor stays hidden.
+  if (layout && !placing && !at.keep) layout.show('editor');
+  let entry = S.docs.get(path);
+  if (!entry) {
+    const data = await api(`/api/p/${S.project}/file?path=${encodeURIComponent(path)}`);
+    const doc = CM.Doc(data.text, 'stex');
+    entry = { doc, sha: data.sha, saved: data.text, dirty: false };
+    setPubLines(doc, data.line_map);
+    doc.clearHistory();
+    S.docs.set(path, entry);
+  }
+  if (S.current !== path) {
+    S.current = path;
+    cm.swapDoc(entry.doc);
+    cm.setOption('readOnly', false);
+    $('file').textContent = path;
+    drawCommentMarks();
+    markFile();
+  }
+  updateFileState();
+  let line = at.line, endLine = at.end;
+  if (at.pub) { line = curLineOf(path, at.pub); endLine = at.pubEnd && curLineOf(path, at.pubEnd); }
+  if (line) {
+    const from = Math.max(0, Math.min(line - 1, cm.lineCount() - 1));
+    const to = Math.max(from, Math.min((endLine || line) - 1, cm.lineCount() - 1));
+    const whole = at.whole || (endLine && endLine > line);      // at.whole: select the lines, also a single one
+    cm.setSelection({ line: from, ch: 0 }, { line: to, ch: whole ? cm.getLine(to).length : 0 }, { scroll: false });
+    const top = cm.charCoords({ line: from, ch: 0 }, 'local').top;
+    cm.scrollTo(null, Math.max(0, top - cm.getScrollInfo().clientHeight / 3));
+    flashLine(from);
+  }
+  cm.refresh();
+  return line || true;
+}
+
+// Open a file at a line of the published file and forward-search it in the PDF
+// (opts.forward false: open only). True when the PDF has a place for it.
+async function goSource(path, pubLine, opts = {}) {
+  const line = await openFile(path, { pub: pubLine, keep: opts.keep });
+  return !!line && opts.forward !== false && forward(path, line, opts);
+}
+
+// no file open: an empty, read-only editor
+function clearEditor() {
+  S.current = null;
+  cm.swapDoc(CM.Doc('', 'stex'));
+  cm.setOption('readOnly', true);
+  $('file').textContent = '';
+}
+
+function flashLine(line) {
+  const handle = cm.getLineHandle(line);
+  if (!handle) return;
+  cm.addLineClass(handle, 'background', 'rd-flash');
+  setTimeout(() => cm.removeLineClass(handle, 'background', 'rd-flash'), 1600);
+}
+
+// current editor line (1-based) -> line of the published file
+function pubLineOf(path, line) {
+  const entry = S.docs.get(path);
+  if (!entry) return line;
+  for (let n = line - 1; n >= 0; n--) {
+    const handle = entry.doc.getLineHandle(n);
+    if (handle && handle.pubLine) return handle.pubLine;
+  }
+  return 1;
+}
+
+// line of the published file -> current editor line (1-based)
+function curLineOf(path, pubLine) {
+  const entry = S.docs.get(path);
+  if (!entry) return pubLine;
+  let found = null, n = 0;
+  entry.doc.eachLine((handle) => {
+    n++;
+    if (found === null && handle.pubLine && handle.pubLine >= pubLine) found = n;
+  });
+  return found || entry.doc.lineCount();
+}
+
+function updateFileState() {
+  const entry = S.current && S.docs.get(S.current);
+  let text = '';
+  if (entry && entry.dirty) text = 'unsaved changes (Ctrl+S saves)';
+  else if (S.repo && S.repo.changed && S.repo.changed.includes(S.current)) text = 'edited since the PDF was built';
+  $('file-state').textContent = text;
+  $('file-state').classList.toggle('warn-text', !!text);
+}
+
+function updateStale() {
+  const el = $('stale');
+  const changed = (S.repo && S.repo.changed) || [];
+  el.hidden = !changed.length;
+  if (changed.length) {
+    el.textContent = `PDF is older than the source: ${changed.length} file${changed.length > 1 ? 's' : ''} edited since the build`;
+    el.title = changed.join('\n');
+  }
+  updateFileState();
+}
+
+// Save (Ctrl+S / Cmd+S in the editor; there is no button): the text goes into the project's working tree on disk (no commit, no branch);
+// refused (409) when the file changed on disk since it was opened.
+async function save() {
+  const path = S.current, entry = path && S.docs.get(path);
+  if (!entry || !entry.dirty) { if (entry) say('No unsaved changes'); return; }
+  const text = entry.doc.getValue();
+  entry.saving = true;
+  try {
+    const out = await api(`/api/p/${S.project}/file`, { path, text, base_sha: entry.sha });
+    entry.sha = out.sha; entry.saved = text; entry.dirty = entry.doc.getValue() !== text; entry.saving = false;
+    S.repo = out.repo;
+    if (diffDesk) diffDesk.update();   // diff gutter
+    updateStale();
+    say(out.changed ? `Saved ${path} to the working tree (not committed)` : 'Nothing changed');
+    await refreshReview();
+  } catch (e) {
+    entry.saving = false;
+    say(e.status === 409 ? `${path} changed on the server since you opened it. Copy your text, reload the page, and apply it again.`
+      : `Save failed: ${e.message}`, true);
+  }
+}
+
+// the source comments of the open file: a light blue highlight on their text (commentmarks.js)
+function drawCommentMarks() {
+  if (commentMarks) commentMarks.draw();
+}
+
+// ---- linking source and PDF ---------------------------------------------------
+// opts.quiet: no message, and scroll only when the place is off screen;
+// opts.stay: do not reopen a hidden PDF pane (a plain click in the source).
+function forward(path, curLine, opts = {}) {
+  const rects = S.sync.forward(path, pubLineOf(path, curLine));
+  if (!rects.length) {
+    if (!opts.quiet) say(`No PDF position for ${path}:${curLine}`);
+    return false;
+  }
+  pdf.highlight(rects);
+  if (opts.stay && !layout.isShown('pdf')) return true;
+  layout.show('pdf');
+  pdf.scrollTo(rects[0].page, rects[0].y, opts.quiet);
+  return true;
+}
+
+// The SyncTeX rects of editor lines from..to (1-based) of `path`: every line of the
+// range that has output (the first line with output after `from` when none has).
+function rangeRects(path, from, to) {
+  const lo = pubLineOf(path, from), hi = Math.max(lo, pubLineOf(path, to));
+  const seen = new Set(), rects = [];
+  for (let line = lo; line <= hi; line++) {
+    for (const r of S.sync.forward(path, line, 0)) {
+      const key = [r.page, r.x, r.y, r.w].join();
+      if (r.line < lo || r.line > hi || seen.has(key)) continue;
+      seen.add(key); rects.push(r);
+    }
+  }
+  if (!rects.length) return S.sync.forward(path, lo);
+  return rects.sort((a, b) => a.page - b.page || a.y - b.y || a.x - b.x);
+}
+
+// Open lines pubFirst..pubLast of the published file, selected, and highlight all
+// their rects in the PDF, scrolled to the first. The stated page wins when SyncTeX
+// lands more than two pages away from it (or has nothing).
+async function goRange(path, pubFirst, pubLast, page) {
+  const from = await openFile(path, { pub: pubFirst, pubEnd: pubLast, keep: true, whole: true });
+  if (!from) { if (page) showPage(page); return; }
+  const rects = rangeRects(path, from, curLineOf(path, pubLast));
+  if (rects.length && (!page || Math.abs(rects[0].page - page) <= 2)) {
+    pdf.highlight(rects);
+    layout.show('pdf');
+    pdf.scrollTo(rects[0].page, rects[0].y);
+  } else if (page) {
+    showPage(page);
+  }
+}
+
+// Go to a PDF page (and y), reopening the PDF pane if it is hidden.
+function showPage(page, y) {
+  layout.show('pdf');
+  pdf.highlight([]);
+  pdf.scrollTo(page, y);
+}
+
+async function inverse(where) {
+  const hit = S.sync.inverse(where.page, where.x, where.y);
+  if (!hit) { say('No source position here (the bundle has no SyncTeX data)'); return; }
+  if (!S.files.has(hit.file)) { say(`This spot comes from ${hit.file}, which is not an editable source`); return; }
+  await goSource(hit.file, hit.line, { forward: false });
+}
+
+// ---- navigator -------------------------------------------------------------
+const STATUS_MARK = { done: '✓', live: '●', trial: '◐', stale: '✗', draft: '○', backlog: '◇', redo: '↻' };
+
+// the threads whose anchor has all the fields of `anchor`, e.g. {type: 'plan', node}
+function threadsOn(anchor) {
+  return S.threads.filter((t) => Object.entries(anchor).every(([k, v]) => t.anchor[k] === v));
+}
+
+// a thread shown in the lists, the gutter and the pins: open, or all with "open only" off
+function listed(t) { return t.status === 'open' || !$('open-only').checked; }
+
+function openCount(list) { return list.filter((t) => t.status === 'open').length; }
+function commentChip(list) {
+  const n = openCount(list);
+  return n ? h('span', { class: 'chip note', title: 'Open comments' }, n) : null;
+}
+const isSelected = (sel) => !!S.selected && ['kind', 'id', 'doc'].every((k) => S.selected[k] === sel[k]);
+
+// The plan pane (plan and goal trees) and the side panel (items to decide and comments).
+function drawList() {
+  for (const b of document.querySelectorAll('.tabs button[data-tab]')) {
+    const on = b.dataset.tab === S.planTab || b.dataset.tab === S.sideTab;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', String(on));
+  }
+  $('open-only-wrap').hidden = S.sideTab !== 'comments';
+  $('settled-wrap').hidden = S.sideTab !== 'hitl';
+  const draw = (list, filterBox, fn) => {
+    const scroll = list.scrollTop;
+    list.textContent = '';
+    fn(list, filterBox.value.trim().toLowerCase());
+    list.scrollTop = scroll;
+  };
+  draw($('list'), $('filter'), S.planTab === 'plan' ? drawPlan : drawGoals);
+  draw($('side-list'), $('side-filter'), S.sideTab === 'hitl' ? hitl.drawList : drawComments);
+  $('count-plan').textContent = Object.keys(S.plan.nodes).length || '';
+  $('count-goals').textContent = S.goals.docs.reduce((sum, d) => sum + Object.keys(d.nodes).length, 0) || '';
+  $('count-hitl').textContent = hitl.openCount() || '';
+  $('count-comments').textContent = openCount(S.threads) || '';
+}
+
+// One tree (the plan or a goal tree): the nodes that match the filter and their
+// ancestors, indented by depth and foldable (the folds are kept per project).
+// False when the filter leaves none of it.
+// t: {nodes, roots, kind, doc, cls, head, text(n), cells(n), key(id), unit(id), anchor(id)}
+function drawTree(list, filter, t) {
+  const keep = new Set();
+  if (filter) {
+    for (const n of Object.values(t.nodes)) {
+      if (!t.text(n).toLowerCase().includes(filter)) continue;
+      for (let cur = n; cur; cur = t.nodes[cur.parent]) keep.add(cur.id);
+    }
+    if (!keep.size) return false;
+  }
+  if (t.head) list.append(t.head);
+  const walk = (id, depth) => {
+    const n = t.nodes[id];
+    if (!n || (filter && !keep.has(id))) return;
+    const key = t.key(id), kids = n.children || [];
+    const sel = t.doc ? { kind: t.kind, doc: t.doc, id } : { kind: t.kind, id };
+    const closed = !filter && S.collapsed.has(key);
+    list.append(h('div', {
+      class: `row ${t.cls}` + (isSelected(sel) ? ' selected' : ''),
+      style: `padding-left:${6 + depth * 14}px`, dataset: t.doc ? { doc: t.doc, id } : { id }, title: key,
+      onclick: () => select(sel),
+    },
+      h('span', { class: 'twist' + (kids.length ? '' : ' none'), onclick: (ev) => { ev.stopPropagation(); toggleFold(key); } },
+        kids.length ? (closed ? '▸' : '▾') : ''),
+      t.cells(n), anglesChip(t.unit(id)), commentChip(threadsOn(t.anchor(id)))));
+    if (!closed) for (const kid of kids) walk(kid, depth + 1);
+  };
+  for (const root of t.roots) walk(root, 0);
+  return true;
+}
+
+function toggleFold(key) {
+  if (S.collapsed.has(key)) S.collapsed.delete(key); else S.collapsed.add(key);
+  try { localStorage.setItem('rd-collapsed-' + S.project, JSON.stringify([...S.collapsed])); } catch (e) { /* private mode */ }
+  drawList();
+}
+
+function drawPlan(list, filter) {
+  drawTree(list, filter, {
+    nodes: S.plan.nodes, roots: S.plan.roots, kind: 'plan', cls: 'plan-row',
+    text: (n) => n.title + ' ' + n.id + ' ' + n.note + ' ' + n.status,
+    cells: (n) => [statusEditButton({ kind: 'plan', id: n.id },   // status edit
+        h('span', { class: 'status st-' + (n.status || 'none'), title: n.status }, STATUS_MARK[n.status] || '?')),
+      h('span', { class: 'row-main' }, h('span', { class: 'row-title' }, n.title),
+        h('span', { class: 'row-note' }, n.note ? `${n.status} · ${n.note}` : n.status))],
+    key: (id) => id, unit: (id) => 'plan:' + id, anchor: (id) => ({ type: 'plan', node: id }),
+  });
+  if (!list.children.length) list.append(h('p', { class: 'muted pad' }, filter ? 'No plan node matches.' : 'This project has no plan tree.'));
+}
+
+// ---- goal trees (the writing workflows' writing/<doc>/tree.json) ----------------
+const GOAL_STATUS = {
+  'goal-set': ['○', 'st-draft'], 'angles-proposed': ['?', 'st-trial'], 'variants-requested': ['?', 'st-trial'],
+  'angle-chosen': ['◐', 'st-live'], 'plan-checked': ['◐', 'st-live'], decomposed: ['◐', 'st-live'],
+  scaffolded: ['◐', 'st-live'], written: ['●', 'st-live'], checked: ['●', 'st-live'], done: ['✓', 'st-done'],
+  cap: ['!', 'st-trial'], replan: ['↻', 'st-trial'], 'scaffold-failed': ['✗', 'st-stale'],
+  'critic-failed': ['✗', 'st-stale'], 'check-failed': ['✗', 'st-stale'],   // status edit
+};
+const goalUnit = (doc, id) => `goal:${doc}:${id}`;
+
+// ---- status edit: change a node's status from the page --------------------------------
+// The plan pane's and goal pane's status icons, the detail panel's status chip and a
+// right-click on a status mark (statusmarks.js) open a menu of statuses; the pick goes to
+// the server (the plans tool, with its roll-up, or the store tool), then the plan and goal
+// trees are fetched again. The server's lists: statusedit.PLAN_STATUSES, goals.STATUSES.
+const PLAN_STATUSES = ['live', 'trial', 'done', 'stale', 'draft', 'backlog', 'redo'];
+const GOAL_STATUSES = ['goal-set', 'angles-proposed', 'variants-requested', 'angle-chosen', 'plan-checked', 'decomposed',
+  'scaffolded', 'written', 'done', 'cap', 'replan', 'scaffold-failed', 'critic-failed', 'check-failed'];
+const editNode = (sel) => (sel.kind === 'plan' ? S.plan.nodes[sel.id] : goalNode(sel.doc, sel.id));
+function openStatusMenu(sel, anchor) {
+  const n = editNode(sel);
+  if (!n) return;
+  const items = sel.kind === 'plan' ? PLAN_STATUSES.map((v) => ({ value: v, mark: STATUS_MARK[v], cls: 'st-' + v }))
+    : GOAL_STATUSES.map((v) => ({ value: v, mark: GOAL_STATUS[v][0], cls: GOAL_STATUS[v][1] }));
+  statusMenu(anchor, { label: `Status of ${sel.kind === 'plan' ? n.title : `${sel.doc}:${n.id}`}`, items, current: n.status,
+                       pick: (status) => setStatus(sel, status) });
+}
+// a status icon that opens the menu (a click on it does not select the row)
+function statusEditButton(sel, inner, cls = '') {
+  return h('button', { type: 'button', class: 'status-edit ' + cls, 'aria-haspopup': 'menu', title: 'Change the status',
+    'aria-label': `Change the status (${(editNode(sel) || {}).status || 'none'})`, dataset: { statusEdit: sel.id },
+    onclick: (ev) => { ev.stopPropagation(); openStatusMenu(sel, ev.currentTarget); } }, inner);
+}
+async function setStatus(sel, status) {
+  try {
+    const r = await api(`/api/p/${S.project}/status`, { kind: sel.kind, node: sel.id, doc: sel.doc, status });
+    const [info, plan, goals] = await Promise.all([api(`/api/p/${S.project}/manifest`), api(`/api/p/${S.project}/plan`),
+                                                   api(`/api/p/${S.project}/goals`)]);
+    S.manifest = info.manifest; S.repo = info.repo; S.plan = plan; S.goals = goals;
+    render();
+    say(r.changed.map((c) => `${c.id}: ${c.was || 'none'} → ${c.status}`).join(' · ') +
+        (r.bundle ? '' : ' (the plan pane updates when the running build ends)'));
+  } catch (e) {
+    say(e.message, true);
+  }
+}
+
+function goalDoc(doc) { return S.goals.docs.find((d) => d.doc === doc); }
+function goalNode(doc, id) { const d = goalDoc(doc); return d ? d.nodes[id] : null; }
+function goalText(n) { return (n.takeaway && n.takeaway.text) || n.goal || ''; }
+function goalFacts(n) { return [`${n.unit} ${n.id}`, n.role, n.position, n.status].filter(Boolean).join(' · '); }
+function statusMark(n) {
+  const [mark, cls] = GOAL_STATUS[n.status] || ['?', 'st-none'];
+  return h('span', { class: 'status ' + cls, title: n.status }, mark);
+}
+
+function anglesChip(unit) {
+  const angles = S.angles[unit];
+  if (!angles || !angles.proposals.length) return null;
+  return h('span', { class: 'chip' + (angles.choice ? ' ok' : ''), title: angles.choice ? 'An angle is chosen' : 'Angles proposed, none chosen' },
+    (angles.choice ? '✓ ' : '') + angles.proposals.length + ' angle' + (angles.proposals.length > 1 ? 's' : ''));
+}
+
+function drawGoals(list, filter) {
+  for (const d of S.goals.docs) {
+    const nodes = d.nodes, ctx = d.context || {};
+    const drawn = drawTree(list, filter, {
+      nodes, roots: d.roots, kind: 'goal', doc: d.doc, cls: 'goal-row',
+      head: h('div', { class: 'section-head', title: d.path || '' }, d.doc,
+        ctx.genre ? h('span', { class: 'muted small' }, ' · ' + ctx.genre) : null),
+      text: (n) => n.id + ' ' + (n.heading || '') + ' ' + goalText(n) + ' ' + goalFacts(n),
+      cells: (n) => [statusEditButton({ kind: 'goal', doc: d.doc, id: n.id }, statusMark(n)), h('span', { class: 'row-main' },   // status edit
+        h('span', { class: 'row-title clamp' }, (n.heading ? n.heading + ' — ' : '') + goalText(n)),
+        h('span', { class: 'row-note' }, goalFacts(n)))],
+      key: (id) => goalUnit(d.doc, id), unit: (id) => goalUnit(d.doc, id), anchor: (id) => ({ type: 'goal', doc: d.doc, node: id }),
+    });
+    if (!drawn) continue;
+    // angles posted for nodes that are not in the published tree yet (publish --plan-only brings them in)
+    const prefix = goalUnit(d.doc, '');
+    for (const unit of Object.keys(S.angles).filter((u) => u.startsWith(prefix) && !nodes[u.slice(prefix.length)])) {
+      const id = unit.slice(prefix.length);
+      if (filter && !id.toLowerCase().includes(filter)) continue;
+      list.append(h('div', { class: 'row goal-row', dataset: { doc: d.doc, id }, title: unit,
+        onclick: () => select({ kind: 'goal', doc: d.doc, id }) },
+        h('span', { class: 'twist none' }), h('span', { class: 'status st-trial' }, '?'),
+        h('span', { class: 'row-main' }, h('span', { class: 'row-title' }, id),
+          h('span', { class: 'row-note' }, 'not in the published tree yet')), anglesChip(unit)));
+    }
+  }
+  if (!list.children.length) {
+    list.append(h('p', { class: 'muted pad' }, filter ? 'No goal-tree node matches.'
+      : 'No goal tree: a writing workflow keeps one per document in writing/<doc>/tree.json.'));
+  }
+}
+
+function drawComments(list, filter) {
+  const rows = S.threads.filter((t) => listed(t) &&
+    (!filter || (anchorLabel(t.anchor) + ' ' + t.messages.map((m) => m.author + ' ' + m.text).join(' ')).toLowerCase().includes(filter)))
+    .sort((a, b) => (b.updated || b.created).localeCompare(a.updated || a.created));
+  for (const t of rows) {
+    const first = t.messages[0];
+    const lastMsg = t.messages[t.messages.length - 1];
+    list.append(h('div', {
+      class: 'row thread-row' + (t.status === 'resolved' ? ' resolved' : '') +
+        (isSelected({ kind: 'thread', id: t.id }) ? ' selected' : ''),
+      dataset: { id: t.id }, onclick: () => select({ kind: 'thread', id: t.id }),
+    },
+      h('span', { class: 'row-main' },
+        h('span', { class: 'row-note' }, t.claude_chat ? claudeBadge() : null, anchorLabel(t.anchor)),
+        h('span', { class: 'row-title clamp' }, first.text),
+        h('span', { class: 'row-note' }, `${first.author} · ${when(t.updated || t.created)}` +
+          (t.messages.length > 1 ? ` · ${t.messages.length - 1} repl${t.messages.length > 2 ? 'ies' : 'y'}` : ''))),
+      t.request ? h('span', { class: 'chip request ' + t.request.state, title: requestLabel(t.request) },
+        t.request.state === 'working' ? 'Claude working' : '@claude queued') : null,
+      t.status === 'resolved' ? h('span', { class: 'chip ok' }, 'resolved') : null));
+  }
+  if (!rows.length) list.append(h('p', { class: 'muted pad' }, $('open-only').checked ? 'No open comments.' : 'No comments yet.'));
+}
+
+// The hitl items: list, detail panel with verdicts, going to a place (hitlpane.js).
+const hitl = hitlPane({
+  S, select: (sel) => select(sel), isSelected, threadsOn, commentChip, openFile, goRange, say, when,
+  threadView: (t) => threadView(t), composer: (label, anchor) => composer(label, anchor),
+  act: (path, body, done) => act(path, body, done), showPage: (page) => showPage(page),
+  redraw: () => drawDetail(true),
+});
+
+// ---- selection --------------------------------------------------------------
+// opts.keep (status marks): go there without changing the layout; a hidden pane stays hidden
+async function select(sel, opts = {}) {
+  S.selected = sel;
+  S.pinIdle = false;   // a click elsewhere on the PDF greys the selected comment's pin again
+  keepPlace();
+  if (!opts.keep) ensureDetail();   // status marks
+  render();
+  if (opts.stay) return;
+  const t = sel.kind === 'thread' ? S.threads.find((x) => x.id === sel.id)
+    : { anchor: { plan: { type: 'plan', node: sel.id }, goal: { type: 'goal', doc: sel.doc, node: sel.id },
+                  hitl: { type: 'hitl', item: sel.id } }[sel.kind] };
+  try {
+    if (t && t.anchor) await goAnchor(t, opts.keep ? { stay: true } : {});   // status marks
+  } catch (e) {
+    say(e.message, true);
+  }
+}
+
+// A goal-tree node opens its file at its marker line `% wf:<doc>:<node>`; when
+// text follows the marker, the PDF goes to that text. A node not written yet
+// opens where its text will go (its marker, else `planned`: after its anchor,
+// under the parent's heading, or the end of the file); the detail panel says so.
+// go: options for goSource (status marks: {stay: true} keeps a hidden PDF hidden)
+async function goGoal(n, go = {}) {
+  if (!n) return;
+  const src = n.source;
+  if (src && src.text) {
+    await goSource(src.file, src.line + 1, { keep: true, ...go });
+    return;
+  }
+  const place = src ? { file: src.file, line: src.line } : n.planned;
+  if (!place || !place.file || !place.line || !S.files.has(place.file) ||
+      !await goSource(place.file, place.line, { quiet: true, keep: true, ...go })) pdf.highlight([]);
+}
+
+function unwrittenNotice(doc, n) {
+  const status = (n.status || 'not started').replace(/-/g, ' ');
+  const src = n.source, plan = n.planned;
+  const file = src ? src.file : plan && plan.file;
+  let where = 'no file is planned for it yet';
+  if (file) {
+    const parent = n.parent && goalNode(doc, n.parent);
+    const how = src ? `, at its marker (line ${src.line})`
+      : plan.how === 'after' ? `, after the paragraph its anchor names (line ${plan.line})`
+      : plan.how === 'heading' ? `, under “${parent && parent.heading}” (line ${plan.line})`
+      : plan.how === 'end' ? ', at the end of the file'
+      : ' (not among the sources)';
+    where = `it will go in ${file}${how}`;
+  }
+  return h('p', { class: 'notice', role: 'note' }, `Not written yet (status: ${status}); ${where}.`);
+}
+
+async function goAnchor(t, go = {}) {   // go: status marks, passed on for plan and goal nodes
+  const a = t.anchor;
+  if (a.type === 'source') {
+    const at = t.at || a;
+    if (await openFile(a.file, { line: at.line, end: at.end_line, keep: true })) forward(a.file, at.line);
+  } else if (a.type === 'pdf' && a.src && t.at) {
+    if (await openFile(a.src.file, { line: t.at.line, end: t.at.line, keep: true })) forward(a.src.file, t.at.line);
+  } else if (a.type === 'pdf') {
+    showPage(a.page, a.y);
+    const hit = S.sync.inverse(a.page, a.x, a.y);
+    if (hit && S.files.has(hit.file)) await goSource(hit.file, hit.line, { forward: false, keep: true });
+  } else if (a.type === 'plan') {
+    const src = (S.plan.nodes[a.node] || {}).source;
+    if (src && !src.missing && S.files.has(src.file)) await goSource(src.file, src.line || 1, { keep: true, ...go });
+  } else if (a.type === 'hitl') {
+    await hitl.go(S.hitl.items.find((i) => i.id === a.item));
+  } else if (a.type === 'goal') {
+    await goGoal(goalNode(a.doc, a.node), go);
+  }
+}
+
+function updatePins() {
+  if (!pdf) return;
+  // every comment on a PDF spot or on source lines, the resolved ones too (a grey glyph),
+  // whatever the "open only" filter of the list; a source comment sits after the end of the
+  // first typeset line of its text (SyncTeX), several on one line side by side
+  const taken = new Map();
+  const spot = (t) => {
+    const src = t.anchor.type === 'pdf' ? t.anchor.src : t.anchor;
+    if (t.anchor.type === 'pdf' && (!src || !t.at || !S.sync)) {
+      return { page: t.anchor.page, x: t.anchor.x, y: t.anchor.y };   // no source place: the spot it was put on
+    }
+    if (t.anchor.type !== 'pdf' && (t.anchor.type !== 'source' || !t.at || !S.sync)) return null;
+    const rects = S.sync.forward(src.file, pubLineOf(src.file, t.at.line));
+    if (t.anchor.type === 'pdf') {   // a spot: its offset from its source line's typeset box
+      const r = rects[src.nth || 0] || rects[0];
+      return r ? { page: r.page, x: r.x + (src.dx || 0), y: r.y + (src.dy || 0) } : { page: t.anchor.page, x: t.anchor.x, y: t.anchor.y };
+    }
+    const r = rects.find((q) => q.w > 0) || rects[0];
+    if (!r) return null;
+    const key = [r.page, r.x + r.w, r.y].join();
+    const k = taken.get(key) || 0;
+    taken.set(key, k + 1);
+    return { page: r.page, x: r.x + r.w + 4 + 14 * k, y: r.y + 2 };
+  };
+  pdf.setPins(S.threads.filter(() => !S.commentsHidden).map((t) => [t, spot(t)]).filter(([, at]) => at).map(([t, at]) => ({
+    id: t.id, ...at, resolved: t.status === 'resolved',
+    active: !S.pinIdle && S.selected && S.selected.kind === 'thread' && S.selected.id === t.id,
+    label: `${t.messages[0].author}: ${t.messages[0].text.slice(0, 120)}`,
+  })).concat(S.selected && S.selected.kind === 'pdf'
+    ? [{ id: 'new', page: S.selected.page, x: S.selected.x, y: S.selected.y, active: true, label: 'New comment' }] : []));
+}
+
+// Redraw what shows the selection: the lists, the detail panel and the PDF pins.
+function render() { drawList(); drawDetail(true); updatePins(); if (diffDesk) diffDesk.update(); /* diff gutter */
+  if (statusMarks) statusMarks.update(); /* status marks */ }
+
+// A new comment on source lines or a PDF spot: its composer, focused.
+function compose(sel) {
+  S.selected = sel;
+  ensureDetail();
+  render();
+  const area = $('detail').querySelector('textarea');
+  if (area) area.focus();
+}
+
+// ---- detail panel -----------------------------------------------------------
+function busyTyping() {
+  if ($('detail').querySelector('.msg-confirm')) return true;   // a delete waiting for its confirmation
+  return [...$('detail').querySelectorAll('textarea, input[type=text]')].some((el) => el.value.trim()) ||
+    $('detail').contains(document.activeElement) && /TEXTAREA|INPUT/.test(document.activeElement.tagName);
+}
+
+// a text box of the detail panel, by the selection drawn, label and thread: what is
+// typed in it survives a redraw of the same selection (another box posted, a refresh)
+function draftKey(el) {
+  const thread = el.closest('[data-thread]');
+  return JSON.stringify([$('detail').dataset.sel, el.getAttribute('aria-label'), thread && thread.dataset.thread]);
+}
+
+function drawDetail(force) {
+  if (!force && busyTyping()) return;
+  const box = $('detail');
+  const scroll = force ? 0 : box.scrollTop;
+  const boxes = () => box.querySelectorAll('textarea, input[type=text]');
+  const drafts = new Map([...boxes()].filter((el) => el.value).map((el) => [draftKey(el), el.value]));
+  const focused = box.contains(document.activeElement) && draftKey(document.activeElement);
+  box.textContent = '';
+  box.dataset.sel = JSON.stringify(S.selected);
+  const sel = S.selected;
+  if (!sel) {
+    box.append(h('p', { class: 'muted' }, 'Select a plan node, a goal-tree node, an item to decide, or a comment.'));
+  } else if (sel.kind === 'plan') {
+    detailPlan(box, S.plan.nodes[sel.id]);
+  } else if (sel.kind === 'goal') {
+    detailGoal(box, sel.doc, sel.id);
+  } else if (sel.kind === 'hitl') {
+    hitl.detail(box, S.hitl.items.find((i) => i.id === sel.id));
+  } else if (sel.kind === 'thread') {
+    const t = S.threads.find((x) => x.id === sel.id);
+    if (t) box.append(threadView(t, true)); else box.append(h('p', { class: 'muted' }, 'This comment is gone.'));
+  } else if (sel.kind === 'source') {
+    const anchor = { type: 'source', file: sel.file, line: sel.line, ch: sel.ch, end_line: sel.end_line, quote: sel.quote,
+                     sha: sel.sha, dirty: sel.dirty };
+    box.append(h('h2', {}, anchorLabel(anchor)), quoteBlock(sel.quote),
+      sel.ask ? composer('Ask Claude', anchor, { ask: true }) : composer('Comment on these lines', anchor));
+  } else if (sel.kind === 'pdf') {
+    box.append(h('h2', {}, `PDF page ${sel.page}`));
+    if (sel.quote) box.append(quoteBlock(sel.quote));   // selection comment: the selected PDF text
+    const anchor = { type: 'pdf', page: sel.page, x: sel.x, y: sel.y, bundle: S.manifest.bundle_id, quote: sel.quote || undefined };
+    box.append(sel.ask ? composer('Ask Claude', anchor, { ask: true }) : composer('Comment on this spot', anchor));
+  }
+  for (const el of boxes()) {
+    const key = draftKey(el);
+    if (!el.value && drafts.has(key)) el.value = drafts.get(key);
+    if (key === focused) el.focus();
+  }
+  box.scrollTop = scroll;
+}
+
+function detailPlan(box, n) {
+  if (!n) { box.append(h('p', { class: 'muted' }, 'This plan node is not in the published plan tree.')); return; }
+  box.append(h('h2', {}, n.title));
+  box.append(h('p', { class: 'meta' }, statusEditButton({ kind: 'plan', id: n.id },   // status edit: the chip opens the menu
+      h('span', { class: 'status st-' + n.status }, (STATUS_MARK[n.status] || '?') + ' ' + n.status), 'status-chip'),
+    n.note ? ' · ' + n.note : ''));
+  box.append(h('p', { class: 'meta muted' }, n.id,
+    n.source ? [' · ', n.source.missing ? `${n.source.file} (not in the sources)` :
+      h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); select({ kind: 'plan', id: n.id }); } }, n.source.file)] : ' · no source file'));
+  if (n.source && n.source.approximate) box.append(placeNotice(n.source));
+  box.append(anglesView('plan:' + n.id));
+  box.append(h('h3', {}, 'Comments'));
+  for (const t of threadsOn({ type: 'plan', node: n.id })) box.append(threadView(t));
+  box.append(composer('Comment on this node', { type: 'plan', node: n.id }));
+  if (n.body) box.append(h('details', { class: 'body' }, h('summary', {}, 'Plan text'), h('pre', {}, n.body)));
+}
+
+// A plan node with no label or heading of its own shows its parent's section
+// (source.how "inherited") or the top of its named file ("file"); see plantree.py.
+function placeNotice(src) {
+  const parent = src.from && S.plan.nodes[src.from];
+  const text = src.how === 'inherited'
+    ? `No exact place; showing the parent section${parent ? ` (${parent.title})` : ''}.`
+    : `No exact place; showing the start of ${src.file}.`;
+  return h('p', { class: 'notice place-notice', role: 'note' }, text);
+}
+
+function detailGoal(box, doc, id) {
+  const n = goalNode(doc, id);
+  const unit = goalUnit(doc, id);
+  if (!n) {
+    box.append(h('h2', {}, `${doc}: ${id}`));
+    box.append(h('p', { class: 'muted' }, 'This node is not in the published goal tree yet; its angles are below.'));
+  } else {
+    box.append(h('h2', {}, n.heading || `${n.unit} ${n.id}`));
+    box.append(h('p', { class: 'meta' }, statusEditButton({ kind: 'goal', doc, id: n.id }, [statusMark(n), ' ', n.status || 'no status'], 'status-chip'),   // status edit
+      [...new Set([n.unit, n.role, n.position, n.shape, n.function].filter(Boolean))].map((x) => ' · ' + x)));
+    const src = n.source;
+    box.append(h('p', { class: 'meta muted' }, `${doc}:${n.id}`, ' · ',
+      src ? h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); goGoal(n); } },
+        `${src.file}:${src.line}` + (src.text ? '' : ' (no text yet)'))
+        : n.planned && n.planned.line ? h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); goGoal(n); } },
+          `${n.planned.file}:${n.planned.line} (no marker yet)`)
+        : (n.file ? `${n.file} (no marker in the sources)` : 'no place in the sources yet')));
+    if (!(src && src.text) && n.unit !== 'section') box.append(unwrittenNotice(doc, n));
+    box.append(h('h3', {}, 'Takeaway'));
+    box.append(h('p', { class: 'takeaway' }, goalText(n) || '(none yet)'));
+    if (n.takeaway && n.takeaway.motivation) box.append(h('p', { class: 'meta muted' }, 'Motivation: ' + n.takeaway.motivation));
+    if (n.goal && n.takeaway && n.takeaway.text && n.goal !== n.takeaway.text) box.append(h('p', { class: 'meta' }, 'Goal: ' + n.goal));
+    if (n.requests && n.requests.length) {   // requests: what the user asked for (stored with a revision node)
+      box.append(h('h3', {}, 'Requests'), h('ul', { class: 'requests' }, n.requests.map((r) => h('li', {}, r))));
+    }
+    const line = [['Builds on', n.builds_on], ['Prepares', n.prepares], ['Narrative', n.narrative]].filter((x) => x[1]);
+    if (line.length) box.append(h('ul', { class: 'meta' }, line.map(([k, v]) => h('li', {}, `${k}: ${v}`))));
+    if (n.angle) {
+      const all = (n.rounds || []).flatMap((r) => r.angles);
+      const a = all.find((x) => x.id === n.angle.chosen);
+      box.append(h('p', { class: 'meta ok-text' }, 'In the goal tree: angle ', n.angle.chosen,
+        a ? ` (${a.label})` : '', n.angle.text ? `: ${n.angle.text}` : '', n.angle.chosen_by ? `, chosen by ${n.angle.chosen_by}` : ''));
+    }
+  }
+  box.append(anglesView(unit, n));
+  box.append(h('h3', {}, 'Comments'));
+  for (const t of threadsOn({ type: 'goal', doc, node: id })) box.append(threadView(t));
+  box.append(composer('Comment on this node', { type: 'goal', doc, node: id }));
+}
+
+function quoteBlock(q) {
+  return q ? h('blockquote', {}, q.length > 400 ? q.slice(0, 400) + ' …' : q) : '';
+}
+
+// A review action: post, then fetch the comments and angles again and redraw.
+// `done(result)` runs before the refresh (to clear a box or change the selection).
+async function act(path, body, done) {
+  try {
+    const out = await api(`/api/p/${S.project}/${path}`, body);
+    if (done) done(out);
+    await refreshReview(true);
+    return out;
+  } catch (e) { say(e.message, true); return null; }
+}
+
+// The sparkles badge of a chat with Claude (a thread opened with "Ask Claude").
+function claudeBadge() {
+  const b = h('span', { class: 'claude-badge', title: 'Chat with Claude', role: 'img', 'aria-label': 'Chat with Claude' });
+  b.innerHTML = SPARKLES;
+  return b;
+}
+
+// opts.ask: a chat with Claude (sparkles): the thread's messages go to Claude without @claude
+function composer(label, anchor, opts = {}) {
+  const text = h('textarea', { rows: 3, 'aria-label': label,
+    placeholder: opts.ask ? 'Ask Claude about this…' : 'Write a comment. Mention @claude to ask Claude.' });
+  const form = h('form', { class: 'composer' + (opts.ask ? ' ask-claude' : ''), onsubmit: async (ev) => {
+    ev.preventDefault();
+    if (!text.value.trim()) return;
+    // a source comment: its place was taken from the editor's copy of the file; edited since? (sha, dirty)
+    const doc = anchor.type === 'source' && S.docs.get(anchor.file);
+    const sent = anchor.type === 'source' ? { ...anchor, dirty: anchor.dirty || !doc || doc.dirty || doc.sha !== anchor.sha } : anchor;
+    const t = await act('comments', { anchor: sent, text: text.value, ...(opts.ask ? { ask_claude: true } : {}) }, (t) => {
+      text.value = '';
+      if (anchor.type === 'source' || anchor.type === 'pdf') S.selected = { kind: 'thread', id: t.id };
+    });
+    if (t) say(opts.ask ? 'Asked Claude' : 'Comment added');
+  } }, opts.ask ? h('div', { class: 'ask-head' }, claudeBadge(), 'Ask Claude') : null, text, h('button', { type: 'submit' }, label));
+  return form;
+}
+
+const VERDICT_LABEL = { approve: 'Approved', revise: 'Revise requested', withdraw: 'Verdict withdrawn' };
+
+function threadView(t, withAnchor) {
+  const box = h('div', { class: 'thread' + (t.status === 'resolved' ? ' resolved' : ''), dataset: { thread: t.id } });
+  if (withAnchor) {
+    box.append(h('h2', {}, t.claude_chat ? claudeBadge() : null,
+      h('a', { href: '#', title: 'Go there', onclick: (ev) => { ev.preventDefault(); goAnchor(t); } }, anchorLabel(t.anchor))));
+    if (t.anchor.quote) box.append(quoteBlock(t.anchor.quote));
+    if (t.at && t.at.status === 'moved') box.append(h('p', { class: 'meta muted' }, `The text moved; now at line ${t.at.line}.`));
+    if (t.anchor.type === 'pdf' && !t.anchor.src && t.anchor.bundle && t.anchor.bundle !== S.manifest.bundle_id) {
+      box.append(h('p', { class: 'meta muted' }, 'Placed on an earlier PDF; the spot may have shifted.'));
+    }
+  }
+  for (const m of t.messages) {
+    const msg = h('div', { class: 'msg' + (m.author === 'Claude' ? ' claude' : ''), dataset: { msg: m.id } });
+    msg.append(h('div', { class: 'msg-head' }, h('b', {}, m.author), ' ', h('span', { class: 'muted' }, when(m.time)),
+        m.verdict ? h('span', { class: 'chip verdict ' + m.verdict }, VERDICT_LABEL[m.verdict] || m.verdict) : null,
+        S.user && m.author === S.user.name && m.author !== 'Claude' ? trashButton(t, m, msg) : null),
+      h('div', { class: 'msg-text' }, m.text));
+    box.append(msg);
+  }
+  if (t.request) box.append(requestChip(t.request));
+  if (t.claude_chat && !withAnchor) box.prepend(h('div', { class: 'ask-head' }, claudeBadge(), 'Chat with Claude'));
+  const reply = h('textarea', { rows: 2, placeholder: t.claude_chat ? 'Reply to Claude' : 'Reply (@claude asks Claude)', 'aria-label': 'Reply' });
+  box.append(h('form', { class: 'composer', onsubmit: async (ev) => {
+    ev.preventDefault();
+    if (reply.value.trim()) act(`comments/${t.id}/reply`, { text: reply.value }, () => { reply.value = ''; });
+  } }, reply, h('div', { class: 'buttons' },
+    h('button', { type: 'submit' }, 'Reply'),
+    h('button', { type: 'button', class: 'quiet',
+      onclick: () => act(`comments/${t.id}/status`, { status: t.status === 'open' ? 'resolved' : 'open' }) }, t.status === 'open' ? 'Resolve' : 'Reopen'),
+    t.status === 'resolved' && t.status_by ? h('span', { class: 'muted small' }, `resolved by ${t.status_by}`) : null)));
+  return box;
+}
+
+// Delete a message of one's own: the trash icon asks first, in the thread (Esc or Cancel keeps it).
+const TRASH = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false">' +
+  '<path fill="currentColor" d="M9 3h6l1 2h4v2H4V5h4zM6 9h12l-1 12H7zm4 2v8h1.5v-8zm2.5 0v8H14v-8z"/></svg>';
+function trashButton(t, m, msg) {
+  const btn = h('button', { type: 'button', class: 'msg-delete', 'aria-label': 'Delete message', title: 'Delete message' });
+  btn.innerHTML = TRASH;
+  btn.addEventListener('click', () => {
+    if (msg.querySelector('.msg-confirm')) return;
+    const cancel = () => { row.remove(); btn.focus(); };
+    const yes = h('button', { type: 'button', class: 'danger', onclick: () => act(`comments/${t.id}/delete`, { message: m.id },
+      () => say('Message deleted')) }, 'Delete');
+    const row = h('div', { class: 'msg-confirm', role: 'group', 'aria-label': 'Delete this message?',
+      onkeydown: (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancel(); } } },
+      h('span', {}, 'Delete this message?'), yes, h('button', { type: 'button', class: 'quiet', onclick: cancel }, 'Cancel'));
+    msg.append(row);
+    yes.focus();
+  });
+  return btn;
+}
+
+// A pending @claude request: queued until Claude claims it (`queue claim`), then working.
+function requestLabel(r) {
+  return r.state === 'working' ? 'Claude is working…' + (r.note ? ' ' + r.note : '') : 'queued — waiting for Claude';
+}
+function requestChip(r) {
+  return h('div', { class: 'request-chip ' + r.state, role: 'status' },
+    r.state === 'working' ? h('span', { class: 'spinner', 'aria-hidden': 'true' }) : null,
+    h('span', {}, r.state === 'working' ? 'Claude is working…' : 'queued — waiting for Claude'),
+    r.state === 'working' && r.note ? h('span', { class: 'request-note' }, r.note) : null,
+    r.time ? h('span', { class: 'muted small' }, ' since ' + when(r.time)) : null);
+}
+
+// The angles of one unit. For a goal-tree node `gnode`, each proposal is matched
+// to its angle in the tree (by `ref` or desk id) for its round, rank and how it
+// serves the takeaway; the current round comes first, ranked, then angles the
+// reviewers added, then the earlier rounds.
+function anglesView(unit, gnode) {
+  const record = S.angles[unit] || { proposals: [], choice: null };
+  const box = h('div', { class: 'angles' }, h('h3', {}, 'Angles'));
+  const call = (action, body) => act(`angles/${encodeURIComponent(unit)}/${action}`, body);
+  const rounds = (gnode && gnode.rounds) || [];
+  const treeAngles = rounds.flatMap((r) => r.angles);
+  const infoOf = (p) => treeAngles.find((a) => (p.ref && a.id === p.ref) || (a.desk_id && a.desk_id === p.id)) || {};
+  const items = record.proposals.map((p) => {
+    const info = infoOf(p);
+    return { p, info, round: p.round || info.round || null, rank: p.rank || info.rank || null };
+  });
+  const numbered = items.filter((x) => x.round);
+  const current = numbered.length ? Math.max(...numbered.map((x) => x.round))
+    : (rounds.length ? rounds[rounds.length - 1].round : null);
+  const byRank = (a, b) => (a.rank || 99) - (b.rank || 99);
+
+  const angleRow = (x) => {
+    const p = x.p;
+    const chosen = record.choice && record.choice.proposal === p.id;
+    const row = h('div', { class: 'angle' + (chosen ? ' chosen' : ''), dataset: { angle: p.id, ref: p.ref || '', rank: x.rank || '' } });
+    const show = () => {
+      row.textContent = '';
+      row.append(...[
+        h('label', { class: 'angle-pick' },
+          h('input', { type: 'radio', name: 'angle-' + unit, checked: chosen, onchange: () => call('choose', { id: p.id }) }),
+          x.rank ? h('span', { class: 'rank', title: `rank ${x.rank} in round ${x.round}` }, '#' + x.rank) : null,
+          h('span', { class: 'angle-statement' }, p.statement)),
+        p.outline ? h('pre', { class: 'outline' }, p.outline) : null,
+        x.info.serves_takeaway ? h('div', { class: 'meta small serves' }, 'Serves the takeaway: ' + x.info.serves_takeaway) : null,
+        h('div', { class: 'meta muted small' }, (p.ref ? p.ref + ' · ' : '') + `proposed by ${p.author} · ${when(p.created)}` +
+          (p.edited_by ? ` · edited by ${p.edited_by}` : ''),
+          ' ', h('button', { type: 'button', class: 'link', onclick: edit }, 'Edit')),
+        chosen ? h('div', { class: 'meta small ok-text' }, `Chosen by ${record.choice.author} · ${when(record.choice.time)}`) : null,
+      ].filter(Boolean));
+    };
+    const edit = () => {
+      const statement = h('input', { type: 'text', value: p.statement, 'aria-label': 'Angle statement' });
+      const outline = h('textarea', { rows: 3, 'aria-label': 'Outline' }, p.outline || '');
+      row.textContent = '';
+      row.append(h('form', { class: 'composer', onsubmit: (ev) => { ev.preventDefault(); call('edit', { id: p.id, statement: statement.value, outline: outline.value }); } },
+        statement, outline, h('div', { class: 'buttons' }, h('button', { type: 'submit' }, 'Save angle'),
+          h('button', { type: 'button', class: 'quiet', onclick: () => drawDetail(true) }, 'Cancel'))));
+      statement.focus();
+    };
+    show();
+    return row;
+  };
+
+  if (!record.proposals.length) {
+    const last = rounds[rounds.length - 1];
+    if (last && last.angles.length) {
+      box.append(h('p', { class: 'muted small' }, `Round ${last.round} is only in the goal tree: it was not posted to the desk, so it cannot be chosen here.`));
+      for (const a of last.angles) {
+        box.append(h('div', { class: 'angle tree-only' }, h('div', {}, h('span', { class: 'rank' }, '#' + (a.rank || '?')), ' ',
+          h('span', { class: 'angle-statement' }, `${a.label}: ${a.summary}`)),
+          a.serves_takeaway ? h('div', { class: 'meta small serves' }, 'Serves the takeaway: ' + a.serves_takeaway) : null));
+      }
+    } else {
+      box.append(h('p', { class: 'muted small' }, 'No angle proposed yet. An angle is one line on how this unit will present its point.'));
+    }
+  }
+  if (current) {
+    const r = rounds.find((x) => x.round === current);
+    box.append(h('p', { class: 'meta round-head' }, `Round ${current}`,
+      r && r.kind ? ` · ${r.kind === 'variants' ? 'variants' + (r.base ? ' of ' + r.base : '') : 'explore'}` : '',
+      r && r.feedback ? h('span', { class: 'muted' }, ` · asked: “${r.feedback}”`) : null));
+  }
+  for (const x of items.filter((y) => y.round === current && current).sort(byRank)) box.append(angleRow(x));
+  for (const x of items.filter((y) => !y.round)) box.append(angleRow(x));
+  const earlier = items.filter((y) => y.round && y.round !== current);
+  if (earlier.length) {
+    const open = earlier.some((x) => record.choice && record.choice.proposal === x.p.id);
+    const det = h('details', { class: 'earlier', open }, h('summary', {}, `Earlier rounds (${earlier.length} angle${earlier.length > 1 ? 's' : ''})`));
+    for (const r of [...new Set(earlier.map((x) => x.round))].sort((a, b) => b - a)) {
+      det.append(h('p', { class: 'meta muted' }, `Round ${r}`));
+      for (const x of earlier.filter((y) => y.round === r).sort(byRank)) det.append(angleRow(x));
+    }
+    box.append(det);
+  }
+  if (record.choice) {
+    box.append(h('button', { type: 'button', class: 'link small', onclick: () => call('choose', { id: null }) }, 'Clear the choice'));
+  }
+  const statement = h('input', { type: 'text', placeholder: 'Propose an angle: one line', 'aria-label': 'New angle' });
+  const outline = h('textarea', { rows: 2, placeholder: 'Optional short outline', 'aria-label': 'New angle outline' });
+  box.append(h('form', { class: 'composer new-angle', onsubmit: (ev) => {
+    ev.preventDefault();
+    if (statement.value.trim()) call('propose', { statement: statement.value, outline: outline.value });
+  } }, statement, outline, h('button', { type: 'submit' }, 'Add angle')));
+  if (gnode) box.append(h('p', { class: 'muted small' }, 'To ask for variants or a new set, comment on this node (“like r1a but …”); the workflow reads choices and comments when it resumes.'));
+  return box;
+}
+
+// ---- data -------------------------------------------------------------------
+async function refreshReview(force) {
+  if (!S.project) return;
+  const [threads, angles, status] = await Promise.all([
+    api(`/api/p/${S.project}/comments`), api(`/api/p/${S.project}/angles`), api(`/api/p/${S.project}/status`)]);
+  const changed = JSON.stringify([threads, angles]) !== JSON.stringify([S.threads, S.angles]);
+  S.threads = threads; S.angles = angles; S.repo = status.repo;
+  const watched = B.watch;          // a build this page saw running reloads the page itself (buildDone)
+  if (!B.reloading) showBuild(status.compile);
+  const fromBuild = status.compile && status.compile.build && status.compile.build.bundle === status.bundle;
+  if (status.bundle !== S.manifest.bundle_id && !(fromBuild && watched)) newBundle(status.bundle);
+  updateStale();
+  if (changed || force) { drawList(); drawDetail(force); drawCommentMarks(); updatePins(); }
+  if (statusMarks) statusMarks.update();   // status marks: a new plan or goal trees after a republish
+}
+
+async function loadProject(id) {
+  storePlace();                     // the place in the project being left
+  S.project = id; placed = false;
+  S.docs.clear(); S.selected = null;
+  clearEditor();
+  say('Loading…');
+  await fetchBundle(id);
+  try { S.collapsed = new Set(JSON.parse(localStorage.getItem('rd-collapsed-' + id) || 'null') || defaultCollapsed()); }
+  catch (e) { S.collapsed = new Set(defaultCollapsed()); }
+  await refreshReview(true);
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem('rd-place-' + id) || 'null'); } catch (e) { /* private mode */ }
+  await putPlace(saved || {});
+  say('');
+}
+
+async function loadPdf(place) {
+  pdf.highlight([]);
+  const pages = await pdf.load(`/api/p/${S.project}/pdf?b=${encodeURIComponent(S.manifest.bundle_id)}`);
+  pdf.restore(place && place.page > pages ? { ...place, page: pages } : place);   // a shorter PDF: its last page
+  $('page-count').textContent = pages;
+  $('page').max = pages;
+  updatePins();
+}
+
+// The bundle's manifest, plan, hitl, goal trees and SyncTeX index.
+async function fetchBundle(id) {
+  const [info, plan, hitl, goals, sync] = await Promise.all([
+    api(`/api/p/${id}/manifest`), api(`/api/p/${id}/plan`), api(`/api/p/${id}/hitl`), api(`/api/p/${id}/goals`),
+    api(`/api/p/${id}/synctex`)]);
+  S.manifest = info.manifest; S.repo = info.repo; S.plan = plan; S.hitl = hitl; S.goals = goals; S.sync = new SyncIndex(sync);
+  S.files = new Set(S.manifest.source.files.map((f) => f.path));
+  if (groundingMarks) groundingMarks.load(id).catch((e) => say(e.message, true));   // grounding
+  drawFiles();
+  const src = S.manifest.source;
+  $('bundle-info').classList.remove('warn-text');
+  const part = S.manifest.build && S.manifest.build.chapter;   // a chapter build: only that part is in the PDF
+  // the build facts sit behind the (i) button's tooltip; the header keeps only "Chapter draft"
+  const b = S.manifest.build;
+  $('bundle-tip').replaceChildren(...[
+    (part ? `Chapter draft of ${part}, built ${when(S.manifest.created)}` : `PDF built ${when(S.manifest.created)}`) +
+      (src.commit ? ` from ${src.commit.slice(0, 8)}${src.dirty ? '+' : ''}` : ''),
+    S.manifest.pdf.pages ? `${S.manifest.pdf.pages} pages` + (b ? `, compiled in ${b.seconds} s` : '') : null,
+    S.manifest.synctex.available ? null : 'No SyncTeX data: links use page numbers',
+    part ? 'Compile for the whole document' : null].filter(Boolean).map((t) => h('span', { class: 'tip-line' }, t)));
+  $('bundle-facts').closest('.info-wrap').hidden = false;
+  $('bundle-info').textContent = part ? 'Chapter draft' : '';
+  document.title = `${S.manifest.title} · Review desk`;
+}
+
+// ---- the reader's place ------------------------------------------------------------
+// Open file, cursor and scroll, selection, tabs, list scroll and PDF place: kept
+// across a Compile reload (reloadBundle) and, per project in localStorage, across
+// a page reload (loadProject).
+let placing = false, placed = false, placeTimer = 0;
+
+function takePlace() {
+  const ed = S.current ? { file: S.current, from: cm.getCursor('from'), to: cm.getCursor('to'), scroll: cm.getScrollInfo() } : {};
+  return { ...ed, scroll: ed.scroll && { left: ed.scroll.left, top: ed.scroll.top }, sel: S.selected,
+           planTab: S.planTab, sideTab: S.sideTab, list: $('list').scrollTop, pdf: pdf.place() };
+}
+
+// Order: file and line, then the selection (drawn only: its own jump would move
+// the PDF), then the PDF place. Whatever no longer exists is skipped.
+async function putPlace(p) {
+  placing = true;
+  try {
+    if (p.file && S.files.has(p.file)) {
+      await openFile(p.file);
+      cm.setSelection(p.from, p.to, { scroll: false });
+      if (p.scroll) cm.scrollTo(p.scroll.left, p.scroll.top);
+    } else {
+      clearEditor();
+    }
+    const sel = p.sel, ok = sel && (sel.kind === 'plan' ? S.plan.nodes[sel.id] : sel.kind === 'goal' ? goalNode(sel.doc, sel.id)
+      : sel.kind === 'hitl' ? S.hitl.items.some((i) => i.id === sel.id) : sel.kind === 'thread' ? S.threads.some((t) => t.id === sel.id) : true);
+    S.selected = ok ? sel : null;
+    if (p.planTab) S.planTab = p.planTab;
+    if (p.sideTab) S.sideTab = p.sideTab;
+    render();
+    $('list').scrollTop = p.list || 0;
+    await loadPdf(p.pdf);
+  } finally {
+    placing = false; placed = true;
+  }
+}
+
+function storePlace() {
+  clearTimeout(placeTimer); placeTimer = 0;
+  if (!S.project || !placed || placing || B.reloading) return;
+  try { localStorage.setItem('rd-place-' + S.project, JSON.stringify(takePlace())); } catch (e) { /* private mode */ }
+}
+
+function keepPlace() { if (!placeTimer) placeTimer = setTimeout(storePlace, 400); }
+
+// A new bundle of the same project (after Compile): reload everything in place.
+async function reloadBundle() {
+  if (B.reloading) return;
+  B.reloading = true;
+  try {
+    const keep = takePlace();
+    await fetchBundle(S.project);
+    S.docs.clear(); S.current = null;
+    await refreshReview(true);
+    await putPlace(keep);
+  } finally {
+    B.reloading = false;
+  }
+}
+
+// A bundle published from outside the page (`review-desk publish`, another reviewer's
+// Compile): swapped in place like a Compile reload; with unsaved edits only a notice.
+function newBundle(id) {
+  if (B.reloading || B.watch || !S.manifest || id === S.manifest.bundle_id) return;
+  if (dirtyFiles().length) {
+    $('bundle-info').textContent = 'A newer PDF was published. Save your edits, then reload the page to see it.';
+    $('bundle-info').classList.add('warn-text');
+    return;
+  }
+  reloadBundle().then(() => say('A newer PDF was published; the PDF, the plan and the marks are up to date'))
+    .catch((e) => say(e.message, true));
+}
+
+// live: every 4 s a cheap poll for a new bundle, for new grounding records
+// (cited_papers/grounding.json, reread by the server when it changes), for a new
+// HEAD of the source repository (the change bars are against it) and for source
+// files changed on disk
+async function pollLive() {
+  if (!S.project || !S.manifest || B.reloading) return;
+  const live = await api(`/api/p/${S.project}/live`);
+  if (live.bundle !== S.manifest.bundle_id) newBundle(live.bundle);
+  else if (groundingMarks && live.grounding !== groundingMarks.stamp) await groundingMarks.load(S.project);
+  // HEAD moved (a commit made outside the desk): the change bars are against the new HEAD
+  if (live.head !== undefined && S.head !== undefined && live.head !== S.head && diffDesk) diffDesk.reset();
+  S.head = live.head;
+  // a loaded file changed on disk: show the disk's text (syncFromDisk)
+  if (!B.reloading) for (const path of [...S.docs.keys()]) await syncFromDisk(path, (live.files || {})[path]);
+}
+
+// ---- compile -------------------------------------------------------------------
+// The server runs `publish` (of the working tree, saves included) in the background, one build at a time.
+const B = { info: null, at: 0, watch: null, poll: null, tick: null, reloading: false };
+
+function runningBuild() {
+  const info = B.info || {};
+  if (info.build && info.build.state === 'running') return info.build;
+  return info.other || null;
+}
+
+function secondsSince(build) { return Math.round(build.elapsed + (performance.now() - B.at) / 1000); }
+
+// the short status text of a chapter compile that runs as a full one (the reason: bundle.full_build_reason)
+const HOURGLASS = '<svg viewBox="0 0 24 24" width="14" height="14" focusable="false"><path fill="none" stroke="currentColor" ' +
+  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M6 3h12M6 21h12M8 3v2l4 7-4 7v2M16 3v2l-4 7 4 7v2"/></svg>';
+function fullShort(reason) {
+  return /citation|\.bib/.test(reason) ? 'Full compile (bib/cites changed)' : 'Full compile (refs changed)';
+}
+
+function drawBuild() {
+  const info = B.info || {}, btn = $('compile'), st = $('build-status');
+  btn.hidden = !info.can_build;
+  const run = runningBuild(), b = info.build;
+  const cbtn = $('compile-chapter');
+  cbtn.hidden = !info.can_build;
+  cbtn.disabled = !!run;
+  btn.textContent = run ? (run.chapter ? 'Compiling chapter…' : 'Compiling…') : 'Compile';
+  btn.setAttribute('aria-busy', run ? 'true' : 'false');
+  st.className = 'link small';
+  let text = '';
+  if (run && run.project !== S.project) {
+    text = `Another build is running (${run.project}, started by ${run.user}, ${secondsSince(run)} s)`;
+    st.classList.add('running');
+  } else if (run && run.full_build) {   // a chapter build that turned into a full one: minutes, not seconds
+    text = `${fullShort(run.full_build)} · ${secondsSince(run)} s · started by ${run.user}`;
+    st.classList.add('running');
+  } else if (run) {
+    text = `Compiling${run.chapter ? ' ' + run.chapter : ''} · ${secondsSince(run)} s · started by ${run.user}`;
+    st.classList.add('running');
+  } else if (b && b.state === 'ok') {
+    const n = (b.latex_errors || []).length;
+    text = (b.full_build ? 'Compiled (full)' : `Compiled${b.chapter ? ' ' + b.chapter : ''}`) +
+      ` in ${b.seconds} s by ${b.user}` + (n ? ` · ${n} LaTeX error${n > 1 ? 's' : ''}` : '');
+    if (n) st.classList.add('failed');
+  } else if (b && b.state === 'failed') {
+    text = `Compile failed (started by ${b.user}) · show log`;
+    st.classList.add('failed');
+  } else if (b && b.state === 'interrupted') {
+    text = 'Last build was interrupted';
+  }
+  const full = run ? run.project === S.project && run.full_build : b && b.state === 'ok' && b.full_build;
+  const icon = full ? h('span', { class: 'full-icon', 'aria-hidden': 'true' }) : null;
+  if (icon) icon.innerHTML = HOURGLASS;
+  st.replaceChildren(...(icon ? [icon] : []), text);
+  st.title = full ? `Full compile instead of a chapter compile: ${full}. Click for the build log` : 'Show the build log';
+  st.hidden = !text;
+  if (!$('build-dialog').open) return;
+  drawBuildDialog();
+}
+
+function drawBuildDialog() {
+  const b = runningBuild() || (B.info && B.info.build);
+  if (!b) return;
+  const state = { running: `running for ${secondsSince(b)} s`, ok: `finished in ${b.seconds} s`, failed: `failed after ${b.seconds} s`,
+                  interrupted: 'interrupted' }[b.state] || b.state;
+  $('build-title').textContent = `Build of ${b.project}${b.chapter ? ', ' + b.chapter + ' only' : ''}`;
+  $('build-summary').textContent = `Started by ${b.user} at ${when(b.started)}, ${state}` +
+    (b.state === 'failed' && b.message ? ` — ${b.message}` : '') + (b.bundle && b.state === 'ok' ? ` · bundle ${b.bundle}` : '');
+  const errs = b.latex_errors || [];
+  $('build-errors').replaceChildren(...(errs.length ? [h('h3', null, 'LaTeX errors'), h('ul', null, errs.map((e) => h('li', null, e)))] : []));
+  const parts = [];
+  if (b.latex_tail && b.latex_tail.length) parts.push('— end of the LaTeX log —\n' + b.latex_tail.join('\n'));
+  if (b.log_tail && b.log_tail.length) parts.push('— publish —\n' + b.log_tail.join('\n'));
+  $('build-log').textContent = parts.join('\n\n') || (b.state === 'running' ? 'The log is shown when the build ends.' : '');
+}
+
+async function pollBuild() {
+  if (!S.project) return;
+  try { showBuild(await api(`/api/p/${S.project}/compile`)); } catch (e) { /* next round */ }
+}
+
+function showBuild(info) {
+  if (!info) return;
+  B.info = info; B.at = performance.now();
+  const run = runningBuild();
+  if (run && run.project === S.project) B.watch = run.id;
+  if (run) {
+    if (!B.poll) B.poll = setInterval(pollBuild, 1500);
+    if (!B.tick) B.tick = setInterval(drawBuild, 1000);
+  } else {
+    clearInterval(B.poll); clearInterval(B.tick); B.poll = B.tick = null;
+  }
+  drawBuild();
+  const b = info.build;
+  if (b && B.watch === b.id && b.state !== 'running') {
+    B.watch = null;
+    buildDone(b).catch((e) => say(e.message, true));
+  }
+}
+
+async function buildDone(b) {
+  if (b.state !== 'ok') { say(`Compile failed: ${b.message || 'see the log'}`, true); return; }
+  if (S.manifest && b.bundle === S.manifest.bundle_id) return;
+  if (dirtyFiles().length) {
+    $('bundle-info').textContent = 'A new PDF was compiled. Save your edits, then reload the page to see it.';
+    $('bundle-info').classList.add('warn-text');
+    return;
+  }
+  await reloadBundle();
+  say(`Compiled in ${b.seconds} s; the PDF and the plan are up to date`);
+}
+
+// chapter: compile only the top-level part of the document holding that file (the server finds it)
+async function compile(chapter) {
+  if (dirtyFiles().length && !confirm('Unsaved edits are not part of the build: it compiles what was saved. Compile anyway?')) return;
+  try {
+    const out = await api(`/api/p/${S.project}/compile`, chapter ? { chapter } : {});
+    showBuild(out);
+    if (!out.started) {
+      const run = runningBuild();
+      say(run ? `A build is already running, started by ${run.user}` : 'A build is already running');
+    }
+  } catch (e) {
+    say(`Compile: ${e.message}`, true);
+  }
+}
+
+function defaultCollapsed() {
+  // Open the first two levels; deeper nodes start closed.
+  const out = [];
+  const walk = (id, depth) => {
+    const n = S.plan.nodes[id];
+    if (!n) return;
+    if (depth >= 2 && n.children.length) out.push(id);
+    n.children.forEach((kid) => walk(kid, depth + 1));
+  };
+  S.plan.roots.forEach((root) => walk(root, 0));
+  // goal trees: paragraphs start closed (their children are the sentence plan)
+  for (const d of S.goals.docs) {
+    for (const n of Object.values(d.nodes)) if (n.unit === 'paragraph' && n.children.length) out.push(goalUnit(d.doc, n.id));
+  }
+  return out;
+}
+
+// ---- layout: panes, the detail panel, the file explorer -------------------------
+// The detail panel (selection, comments, angles) lives in the side panel; when
+// that is hidden it moves under the plan tree; when both are hidden, a selection
+// that needs it reopens the side panel.
+function placeDetail() {
+  const host = layout.isShown('side') || !layout.isShown('plan') ? $('side') : $('left');
+  if ($('detail').parentElement !== host) host.append($('split-detail'), $('detail'));
+}
+
+function ensureDetail() {
+  if (layout && !layout.isShown('side') && !layout.isShown('plan')) layout.show('side');
+}
+
+// The project's source files (from the published bundle) as a folder tree of
+// <details> (a fold keeps its state across redraws); a click opens the file, and
+// the open file is marked.
+const closedDirs = new Set();
+
+function drawFiles() {
+  const box = $('file-tree');
+  if (!layout || !layout.isShown('files')) return;      // drawn when the pane is shown
+  const root = { dirs: new Map(), files: [] };
+  for (const path of [...S.files].sort()) {
+    let node = root;
+    for (const dir of path.split('/').slice(0, -1)) {
+      if (!node.dirs.has(dir)) node.dirs.set(dir, { dirs: new Map(), files: [] });
+      node = node.dirs.get(dir);
+    }
+    node.files.push(path);
+  }
+  const walk = (node, prefix, depth) => {
+    const ul = h('ul', {}), pad = `padding-left:${6 + depth * 14}px`;
+    for (const [name, kid] of [...node.dirs].sort((a, b) => a[0].localeCompare(b[0]))) {
+      const key = prefix + name + '/';
+      const fold = h('details', { open: !closedDirs.has(key),
+        ontoggle: () => { if (fold.open) closedDirs.delete(key); else closedDirs.add(key); } },
+        h('summary', { class: 'tree-row tree-dir', dataset: { dir: key }, style: pad },
+          h('span', { class: 'twist', 'aria-hidden': 'true' }), name + '/'),
+        walk(kid, key, depth + 1));
+      ul.append(h('li', {}, fold));
+    }
+    for (const path of node.files) {
+      const built = S.sync.has(path);
+      ul.append(h('li', {}, h('button', { type: 'button', class: 'tree-row tree-file' + (built ? '' : ' no-output'),
+        dataset: { path }, style: pad, title: path + (built ? '' : ' (nothing of it in the PDF)'),
+        onclick: () => openFile(path).catch((e) => say(e.message, true)) },
+        h('span', { class: 'twist', 'aria-hidden': 'true' }), path.slice(prefix.length))));
+    }
+    return ul;
+  };
+  box.replaceChildren(S.files.size ? walk(root, '', 0) : h('p', { class: 'muted pad' }, 'No source files in this bundle.'));
+  markFile();
+}
+
+// mark the open file in the explorer
+function markFile() {
+  for (const b of $('file-tree').querySelectorAll('.tree-file')) {
+    const current = b.dataset.path === S.current;
+    b.classList.toggle('current', current);
+    if (current) b.setAttribute('aria-current', 'true'); else b.removeAttribute('aria-current');
+  }
+}
+
+// ---- wiring -----------------------------------------------------------------
+function wire() {
+  for (const b of document.querySelectorAll('.tabs button[data-tab]')) {
+    b.addEventListener('click', () => {
+      if (b.dataset.tab === 'plan' || b.dataset.tab === 'goals') S.planTab = b.dataset.tab; else S.sideTab = b.dataset.tab;
+      drawList(); keepPlace();
+    });
+  }
+  $('filter').addEventListener('input', drawList);
+  $('side-filter').addEventListener('input', drawList);
+  $('open-only').addEventListener('change', () => { drawList(); drawCommentMarks(); updatePins(); });
+  // the Comments toggle: comment marks in the editor and pins in the PDF (a new comment's pin stays)
+  try { S.commentsHidden = localStorage.getItem('rd-comments') === 'off'; } catch (e) { /* storage blocked: shown */ }
+  $('comments-toggle').setAttribute('aria-pressed', String(!S.commentsHidden));
+  $('comments-toggle').addEventListener('click', () => {
+    S.commentsHidden = !S.commentsHidden;
+    try { localStorage.setItem('rd-comments', S.commentsHidden ? 'off' : 'on'); } catch (e) { /* private mode */ }
+    $('comments-toggle').setAttribute('aria-pressed', String(!S.commentsHidden));
+    drawCommentMarks(); updatePins();
+  });
+  $('show-settled').addEventListener('change', drawList);
+  $('project').addEventListener('change', () => {
+    if (dirtyFiles().length && !confirm('There are unsaved edits. Switch project anyway?')) { $('project').value = S.project; return; }
+    try { localStorage.setItem('rd-project', $('project').value); } catch (e) { /* private mode */ }
+    loadProject($('project').value).catch((e) => say(e.message, true));
+  });
+  $('compile').addEventListener('click', () => {
+    if (runningBuild()) { $('build-dialog').showModal(); drawBuildDialog(); } else compile();
+  });
+  $('compile-chapter').addEventListener('click', () => {
+    if (runningBuild()) return;
+    if (!S.current) { say('Open a file of the chapter first', true); return; }
+    compile(S.current);
+  });
+  $('build-status').addEventListener('click', () => { $('build-dialog').showModal(); drawBuildDialog(); });
+  $('build-close').addEventListener('click', () => $('build-dialog').close());
+  // selection comment: the Comment buttons are gone; selecting text shows an icon (selcomment.js)
+  $('zoom-in').addEventListener('click', () => pdf.zoom(1.2));
+  $('zoom-out').addEventListener('click', () => pdf.zoom(1 / 1.2));
+  $('zoom-fit').addEventListener('click', () => pdf.fit());
+  $('page').addEventListener('change', () => showPage(Number($('page').value) || 1));
+  $('pdf').addEventListener('scroll', keepPlace, { capture: true, passive: true });   // capture: also a scroller inside the pane
+  $('list').addEventListener('scroll', keepPlace, { passive: true });
+  cm.on('cursorActivity', keepPlace);
+  cm.on('scroll', keepPlace);
+  window.addEventListener('pagehide', storePlace);
+  window.addEventListener('beforeunload', (ev) => { if (dirtyFiles().length) { ev.preventDefault(); ev.returnValue = ''; } });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && S.project) refreshReview().catch(() => {}); });
+  // every 20 s; every 4 s while an @claude request is queued or being worked on
+  let lastRefresh = Date.now();
+  setInterval(() => {
+    if (document.hidden || !S.project || !S.user) return;
+    pollLive().catch(() => {});
+    const pending = (S.threads || []).some((t) => t.request);
+    if (!pending && Date.now() - lastRefresh < 20000) return;
+    lastRefresh = Date.now();
+    refreshReview().catch(() => {});
+  }, 4000);
+
+  // the divider between a list and the detail panel (the pair moves between panes, see placeDetail)
+  const hbar = $('split-detail');
+  hbar.addEventListener('pointerdown', (ev) => {
+    const list = hbar.previousElementSibling, start = ev.clientY, height = list.getBoundingClientRect().height;
+    hbar.setPointerCapture(ev.pointerId);
+    const move = (e) => { list.style.flex = `0 0 ${Math.max(80, height + e.clientY - start)}px`; };
+    const up = () => { hbar.removeEventListener('pointermove', move); hbar.removeEventListener('pointerup', up); };
+    hbar.addEventListener('pointermove', move);
+    hbar.addEventListener('pointerup', up);
+  });
+}
+
+async function start() {
+  $('user-name').textContent = S.user.name;
+  const projects = await api('/api/projects');
+  $('project').replaceChildren(...projects.map((p) => h('option', { value: p.id }, p.title)));
+  if (!projects.length) { say('No project is published yet. Run: review-desk publish PROJECT', true); return; }
+  let wanted = new URLSearchParams(location.search).get('project');
+  try { wanted = wanted || localStorage.getItem('rd-project'); } catch (e) { /* private mode */ }
+  const id = projects.some((p) => p.id === wanted) ? wanted : projects[0].id;
+  $('project').value = id;
+  try { localStorage.setItem('rd-project', id); } catch (e) { /* private mode */ }
+  await loadProject(id);
+}
+
+let citeHover = null;   // the citation hover card
+let diffDesk = null;   // diff gutter
+let statusMarks = null;   // status marks
+let groundingMarks = null;   // grounding
+let commentMarks = null;     // comment highlights
+
+async function boot() {
+  makeEditor();
+  pdf = new PdfView($('pdf'), {
+    inverse: (where) => inverse(where).catch((e) => say(e.message, true)),
+    spot: (where) => compose({ kind: 'pdf', ...where }),
+    pin: (id) => select({ kind: 'thread', id }, { stay: true }),
+    page: (n) => { if (document.activeElement !== $('page')) $('page').value = n; },
+  });
+  // a plain click on the PDF away from a pin, link or mark: the selected comment's pin goes
+  // back to its colour (grey when resolved); the thread stays open in the sidebar
+  $('pdf').addEventListener('click', (ev) => {
+    if (ev.target.closest('.pin, .change-bar, .status-mark, .gr-pdf, a, button')) return;
+    const text = window.getSelection();
+    if (text && !text.isCollapsed) return;
+    if (S.selected && S.selected.kind === 'thread' && !S.pinIdle) { S.pinIdle = true; updatePins(); }
+  });
+  layout = new Layout($('panes'), {
+    change: ({ shown }) => {
+      placeDetail();
+      if (shown.includes('editor')) cm.refresh();
+      if (shown.includes('files')) drawFiles();
+    },
+    resized: () => cm.refresh(),
+  });
+  placeDetail();
+  wire();
+  // hitlBase(path): the selected hitl item's base revision when `path` is one of its places, else null
+  window.reviewDesk = { S, pdf, cm, layout, openFile, hitlBase: hitl.baseFor };          // for the browser tests and for debugging
+  // diff gutter: changes against the hitl item's base or HEAD, in the editor and the PDF (diff.js)
+  diffDesk = new DiffDesk({ cm, pdf, S, api, pubLineOf, places: (item) => hitl.places(item),
+                            hitlBase: (path) => window.reviewDesk.hitlBase && window.reviewDesk.hitlBase(path),
+                            hitlLines: (path) => hitl.baseLines(path) });
+  window.reviewDesk.diff = diffDesk;
+  // status marks: the plan pane's status icons beside the text, in the editor gutter and the PDF margin
+  statusMarks = new StatusMarks({ cm, pdf, S, curLineOf, select: (sel) => select(sel, { keep: true }),
+    planMark: (n) => [STATUS_MARK[n.status] || '?', 'st-' + (n.status || 'none')],
+    goalMark: (n) => GOAL_STATUS[n.status] || ['?', 'st-none'],
+    goalTitle: (n) => n.heading || goalText(n) || `${n.unit} ${n.id}`,
+    statusMenu: (sel, el) => openStatusMenu(sel, el) });   // status edit
+  window.reviewDesk.statusMarks = statusMarks;
+  // selection comment: an icon above a selection in the editor or the PDF opens the composer
+  window.reviewDesk.selComment = new SelComment({ cm, pdf, S, compose });
+  // grounding: citation verdict icons in the PDF and the editor (grounding.js)
+  groundingMarks = new Grounding({ cm, pdf, S, api, curLineOf });
+  citeHover = new CiteHover({ pdf, S, api });   // the citation hover card
+  window.reviewDesk.citeHover = citeHover;
+  // comment highlights: a source comment's text highlighted; hover shows the thread, a click opens it
+  commentMarks = new CommentMarks({ cm, S, open: (id) => { ensureDetail(); select({ kind: 'thread', id }, { stay: true }); } });
+  window.reviewDesk.grounding = groundingMarks;
+  const session = await api('/api/session');
+  if (!session.user) { showLogin(); return; }
+  S.user = session.user;
+  await start();
+}
+
+boot().catch((e) => say(e.message, true));

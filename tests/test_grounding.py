@@ -1,0 +1,264 @@
+"""Citation grounding records (reviewdesk/grounding.py, docs/grounding-format.md):
+loading, relocating the anchors, stale records, and the bundle's grounding.json."""
+import json
+import os
+import tempfile
+import unittest
+
+from reviewdesk import bundle, goals, grounding
+from tests import helpers
+from tests.helpers import git
+
+INTRO = ("\\section{Intro}\n"
+         "Faults are found by their content~\\cite{lap19}.\n"
+         "Two at once~\\citep[p.~3]{a1} and~\\cite{b2,lap19}.\n")
+
+
+def record(**kw):
+    out = {"id": "x", "file": "sec/intro.tex", "line": 2, "anchor": "their content~\\cite{lap19}", "key": "lap19",
+           "claim": "Faults are found by their content~\\cite{lap19}.", "verdict": "grounded", "quote": "q",
+           "page": 3, "explanation": "e", "checked": "2026-11-29"}
+    out.update(kw)
+    return out
+
+
+def write(tmp, citations, papers=None):
+    path = os.path.join(tmp, "cited_papers", "grounding.json")
+    helpers.write(path, json.dumps({"version": 1, "papers": papers or {}, "citations": citations}))
+    return path
+
+
+class LoadTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.files = {"sec/intro.tex": INTRO}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def load(self, citations, text=None, **kw):
+        files = dict(self.files)
+        if text is not None:
+            files["sec/intro.tex"] = text
+        return grounding.load(write(self.tmp.name, citations), files, files.get, **kw)
+
+    def test_missing_file_gives_no_records(self):
+        self.assertEqual(grounding.load(os.path.join(self.tmp.name, "none.json"), [], lambda n: None)["citations"], [])
+        self.assertEqual(grounding.load(None, [], lambda n: None), grounding.empty())
+        self.assertIsNone(grounding.find_file([self.tmp.name, None]))
+
+    def test_load_keeps_the_fields_and_places_the_cite(self):
+        data = self.load([record()], )
+        c = data["citations"][0]
+        self.assertEqual((c["file"], c["line"], c["anchor_status"], c["stale"]), ("sec/intro.tex", 2, "found", False))
+        self.assertEqual((c["verdict"], c["quote"], c["page"], c["checked"]), ("grounded", "q", 3, "2026-11-29"))
+        self.assertEqual(c["cite"], {"nth": 0, "count": 1, "key_index": 0, "keys": ["lap19"]})
+
+    def test_relocated_after_lines_were_added(self):
+        c = self.load([record()], text="% new\n% lines\n" + INTRO)["citations"][0]
+        self.assertEqual((c["line"], c["anchor_status"], c["stale"]), (4, "moved", False))
+
+    def test_an_anchor_found_twice_is_not_placed(self):
+        c = self.load([record()], text=INTRO + INTRO)["citations"][0]
+        self.assertEqual((c["line"], c["anchor_status"], c["stale"], c["rule"], c["at"]), (None, "ambiguous", True, "c", []))
+        self.assertNotIn("cite", c)
+        self.assertEqual(c["stale_reason"], "the key is cited 4 times; the record cannot be placed")
+
+    def test_which_cite_of_a_line_holds_the_key(self):
+        c = self.load([record(line=3, anchor="and~\\cite{b2,lap19}", claim="Two at once")])["citations"][0]
+        self.assertEqual(c["cite"], {"nth": 1, "count": 2, "key_index": 1, "keys": ["b2", "lap19"]})
+
+    def test_a_key_cited_twice_on_a_line_is_the_cite_of_the_anchor(self):
+        text = INTRO + "Short~\\cite{lap19} and still cited~\\cite{lap19}.\n"
+        first, second = self.load([record(line=4, anchor="Short~\\cite{lap19}", claim="Short"),
+                                   record(line=4, anchor="still cited~\\cite{lap19}", claim="still cited")],
+                                  text=text)["citations"]
+        self.assertEqual((first["line"], first["cite"]["nth"]), (4, 0))
+        self.assertEqual((second["line"], second["cite"]["nth"], second["cite"]["count"]), (4, 1, 2))
+
+    def test_stale_when_the_claim_changed_or_the_anchor_is_gone(self):
+        edited = INTRO.replace("Faults are found", "Faults are located")
+        c = self.load([record()], text=edited)["citations"][0]
+        self.assertEqual((c["stale"], c["stale_reason"], c["anchor_status"]), (True, "claim changed since the check", "found"))
+        gone = self.load([record(anchor="no such text \\cite{lap19}")])["citations"][0]
+        self.assertEqual((gone["stale"], gone["anchor_status"], gone["line"], gone["rule"]), (True, "not found", None, "c"))
+        elsewhere = self.load([record(file="sec/other.tex")])["citations"][0]
+        self.assertEqual((elsewhere["stale"], elsewhere["anchor_status"]), (True, "no file"))
+
+    def test_claim_over_a_line_break_still_matches(self):
+        text = INTRO.replace("found by their", "found by\n  their")
+        c = self.load([record()], text=text)["citations"][0]
+        self.assertFalse(c["stale"])
+        self.assertEqual(c["line"], 3)
+
+    def test_unknown_verdict_and_incomplete_records(self):
+        data = self.load([record(verdict="maybe"), {"file": "sec/intro.tex"}, "junk"])
+        self.assertEqual([c["verdict"] for c in data["citations"]], ["unavailable"])
+
+    def test_missing_or_mismatched_paper_makes_the_record_unavailable(self):
+        for status in ("missing", "mismatch"):
+            path = write(self.tmp.name, [record()], papers={"lap19": {"status": status}})
+            c = grounding.load(path, self.files, self.files.get)["citations"][0]
+            self.assertEqual((c["verdict"], c["paper_status"]), ("unavailable", status))
+
+    def test_path_relative_to_the_project_root(self):
+        root = os.path.join(self.tmp.name, "repo")
+        c = grounding.load(write(self.tmp.name, [record(file="tex/sec/intro.tex")]), self.files, self.files.get,
+                           project_root=root, latex_root=os.path.join(root, "tex"))["citations"][0]
+        self.assertEqual((c["file"], c["anchor_status"]), ("sec/intro.tex", "found"))
+
+    def test_broken_file_raises(self):
+        path = os.path.join(self.tmp.name, "cited_papers", "grounding.json")
+        helpers.write(path, "{not json")
+        with self.assertRaises(grounding.GroundingError):
+            grounding.load(path, [], lambda n: None)
+
+    def test_the_editor_place_is_in_the_text_the_editor_shows(self):
+        disk = "% new line\n" + INTRO.replace("their content~\\cite{lap19}", "what they hold~\\cite{lap19}")
+        disk = disk.replace("\\cite{b2,lap19}", "\\cite{b2}")
+        c = self.load([record()], read_editor=lambda name: (disk, "sha1"))["citations"][0]
+        self.assertEqual((c["rule"], c["line"], c["stale"]), ("a", 2, False))   # the PDF's sources: unchanged
+        self.assertEqual(c["editor"], {"sha": "sha1", "rule": "b", "line": 3,
+                                       "ch": len("Faults are found by what they hold~\\cite{lap19}"),
+                                       "stale": True, "stale_reason": "the sentence changed since the check"})
+
+
+# The case reported on chapters/introduction.tex: one \cite of two keys, rewritten
+# into two \cite commands of one key each in the same sentence.
+REPORTED_BEFORE = ("The word \\emph{often} is deliberate. \n"
+                   "Field studies of migrating birds report many patterns whose strength depends on conditions "
+                   "that are rarely recorded \\cite{smith_alpha_2020,jones_beta_2021}, "
+                   "such as the wind speed measured at dawn and the cloud cover observed at dusk.\n")
+REPORTED_AFTER = ("The word \\emph{often} is deliberate. \n"
+                  "Field studies of migrating birds report many patterns whose strength depends on conditions "
+                  "that are rarely recorded, such as the wind speed measured at dawn "
+                  "\\cite{smith_alpha_2020} or the cloud cover observed at dusk "
+                  "\\cite{jones_beta_2021}. \n")
+REPORTED = [{"id": i, "file": "chapters/introduction.tex", "line": 2, "key": k, "verdict": "partial",
+             "anchor": "are rarely recorded \\cite{smith_alpha_2020,jones_beta_2021}",
+             "claim": "Field studies of migrating birds report many patterns whose strength depends on conditions "
+                      "that are rarely recorded \\cite{smith_alpha_2020,jones_beta_2021}, "
+                      "such as the wind speed measured at dawn and the cloud cover observed at dusk."}
+            for i, k in (("a3c19e0b7d42", "jones_beta_2021"), ("9f0b2d6e1c58", "smith_alpha_2020"))]
+
+
+class FindCiteTest(unittest.TestCase):
+    """find_cite's exact rules: a (the anchor, once), b (the key's only live \\cite), c (nowhere)."""
+
+    def end_of(self, text, cite):
+        """(line, ch) right after the only occurrence of `cite` in `text`."""
+        self.assertEqual(text.count(cite), 1)
+        end = text.index(cite) + len(cite)
+        return text.count("\n", 0, end) + 1, end - (text.rfind("\n", 0, end) + 1)
+
+    def place(self, rec, text):
+        out = grounding.find_cite(rec, text)
+        return out["rule"], out["line"], out["ch"], out["stale"], out["stale_reason"]
+
+    def test_rule_a_the_anchor_once(self):
+        text = INTRO + "Also~\\cite{lap19} here.\n"
+        self.assertEqual(self.place(record(), text), ("a", 2, len("Faults are found by their content~\\cite{lap19}"), False, None))
+        out = grounding.find_cite(record(line=3, anchor="and~\\cite{b2,lap19}", claim="Two at once"), text)
+        self.assertEqual((out["rule"], out["line"], out["ch"], out["cite"]["key_index"]),
+                         ("a", 3, len("Two at once~\\citep[p.~3]{a1} and~\\cite{b2,lap19}"), 1))
+
+    def test_rule_a_keeps_the_claim_check(self):
+        text = INTRO.replace("Faults are found", "Faults are located")
+        self.assertEqual(self.place(record(), text),
+                         ("a", 2, len("Faults are located by their content~\\cite{lap19}"), True, "claim changed since the check"))
+
+    def test_rule_b_the_anchor_gone_and_the_key_cited_once(self):
+        text = "\\section{Intro}\nFaults are found by what they hold.\nLater, at last~\\cite{lap19}.\n"
+        self.assertEqual(self.place(record(), text),
+                         ("b", 3, len("Later, at last~\\cite{lap19}"), True, "the sentence changed since the check"))
+
+    def test_rule_c_the_key_cited_twice(self):
+        text = "\\section{Intro}\nOne~\\cite{lap19}.\nTwo~\\cite{x,lap19}.\n"
+        self.assertEqual(self.place(record(), text),
+                         ("c", None, None, True, "the key is cited 2 times; the record cannot be placed"))
+
+    def test_rule_c_the_citation_gone(self):
+        self.assertEqual(self.place(record(), "\\section{Intro}\nNothing cited.\n"),
+                         ("c", None, None, True, "the citation is no longer in the file"))
+        self.assertEqual(self.place(record(), None)[:2], ("c", None))
+
+    def test_a_commented_out_cite_is_not_counted(self):
+        text = "% Faults are found by their content~\\cite{lap19}.\nNow they are found~\\cite{lap19}. % was \\cite{lap19}\n"
+        self.assertEqual(self.place(record(), text),
+                         ("b", 2, len("Now they are found~\\cite{lap19}"), True, "the sentence changed since the check"))
+        out = grounding.find_cite(record(), text)
+        self.assertEqual((out["cite"]["nth"], out["cite"]["count"]), (0, 2))   # citemarks.py counts the line's matches
+        self.assertEqual(self.place(record(), "Costs 5\\% of their content~\\cite{lap19}.\n")[0], "a")
+        self.assertEqual(self.place(record(), "\\begin{verbatim}\ntheir content~\\cite{lap19}\n\\end{verbatim}\n")[0], "c")
+
+    def test_an_anchor_found_twice_is_never_picked(self):
+        self.assertEqual(self.place(record(), "their content~\\cite{lap19} and their content~\\cite{lap19}.\n")[:2], ("c", None))
+        # twice, but one is commented out: the key's only live \cite (rule b), not the anchor
+        rule, line, _, stale, reason = self.place(record(), "% their content~\\cite{lap19}\nFaults: their content~\\cite{lap19}.\n")
+        self.assertEqual((rule, line, stale, reason), ("b", 2, True, "the sentence changed since the check"))
+
+    def test_the_ch_counts_utf16_units_as_the_editor_does(self):
+        text = "\U0001F600 é their content~\\cite{lap19}.\n"
+        self.assertEqual(self.place(record(), text)[1:3], (1, len("\U0001F600 é their content~\\cite{lap19}") + 1))
+
+    def test_the_reported_case(self):
+        for rec in REPORTED:
+            self.assertEqual(grounding.find_cite(rec, REPORTED_BEFORE)["rule"], "a")
+        after = {r["key"]: self.place(r, REPORTED_AFTER) for r in REPORTED}
+        stale = "the sentence changed since the check"
+        self.assertEqual(after["smith_alpha_2020"],
+                         ("b", *self.end_of(REPORTED_AFTER, "\\cite{smith_alpha_2020}"), True, stale))
+        self.assertEqual(after["jones_beta_2021"],
+                         ("b", *self.end_of(REPORTED_AFTER, "\\cite{jones_beta_2021}"), True, stale))
+        # the key cited again later in the chapter: no place at all, never the old line's end or another \cite
+        later = REPORTED_AFTER + "\nThe flocks return each spring~\\cite{smith_alpha_2020}.\n"
+        self.assertEqual(self.place(REPORTED[1], later),
+                         ("c", None, None, True, "the key is cited 2 times; the record cannot be placed"))
+        self.assertEqual(self.place(REPORTED[0], later)[0], "b")
+
+
+class PublishTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.project, self.data, self.top = helpers.make_project(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def published(self):
+        directory, manifest = bundle.current_bundle(self.data, "demo")
+        with open(os.path.join(directory, "grounding.json"), encoding="utf-8") as handle:
+            return json.load(handle), manifest
+
+    def test_publish_and_plan_only_read_the_records_from_the_repository_root(self):
+        helpers.write(os.path.join(self.top, "tex", "sec", "intro.tex"), INTRO)
+        git(self.top, "commit", "-qam", "cite")
+        write(self.top, [record(file="tex/sec/intro.tex")])
+        helpers.publish(self.project, self.data)
+        data, manifest = self.published()
+        self.assertEqual(manifest["grounding"], {"citations": 1, "stale": 0})
+        self.assertEqual(data["citations"][0]["file"], "sec/intro.tex")
+        write(self.top, [record(file="tex/sec/intro.tex", claim="Something else.")])
+        bundle.publish(self.project, self.data, do_build=False, plan_only=True)
+        data, manifest = self.published()
+        self.assertEqual(manifest["grounding"], {"citations": 1, "stale": 1})
+
+    def test_no_file_gives_an_empty_listing(self):
+        helpers.publish(self.project, self.data)
+        data, manifest = self.published()
+        self.assertEqual((data["citations"], manifest["grounding"]), ([], {"citations": 0, "stale": 0}))
+
+
+class GoalRequestsTest(unittest.TestCase):
+    def test_requests_are_kept_beside_the_goal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "tree.json")
+            helpers.write(path, json.dumps({"root": {"id": "s", "goal": "G", "requests": ["shorter", "  "]},
+                                            "revisions": {"r1": {"id": "r1", "goal": "T", "requests": "one ask"}}}))
+            nodes = goals.load_tree("d", path, {}, lambda n: None)["nodes"]
+        self.assertEqual(nodes["s"]["requests"], ["shorter"])
+        self.assertEqual((nodes["r1"]["goal"], nodes["r1"]["requests"]), ("T", ["one ask"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

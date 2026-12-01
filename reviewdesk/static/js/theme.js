@@ -1,0 +1,56 @@
+// Review desk: colour theme and PDF dimming. A classic script loaded in <head>
+// (the CSP forbids inline script), so data-theme is on <html> before the body
+// is painted and a chosen dark theme never flashes light.
+//   no data-theme      follow the system (prefers-color-scheme)
+//   data-theme=light   light whatever the system says
+//   data-theme=dark    dark whatever the system says
+(function () {
+  var THEME_KEY = 'rd-theme', DIM_KEY = 'rd-pdf-dim', ORDER = ['system', 'light', 'dark'];
+  var LABEL = { system: 'Theme: system', light: 'Theme: light', dark: 'Theme: dark' };
+  var root = document.documentElement;
+
+  function load(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
+  function store(key, value) {
+    try { if (value == null) localStorage.removeItem(key); else localStorage.setItem(key, value); } catch (e) { /* private mode */ }
+  }
+
+  function current() { var t = load(THEME_KEY); return t === 'light' || t === 'dark' ? t : 'system'; }
+  function applyTheme(theme) {
+    if (theme === 'light' || theme === 'dark') root.setAttribute('data-theme', theme);
+    else root.removeAttribute('data-theme');
+  }
+  function applyDim(on) {
+    if (on) root.setAttribute('data-pdf-dim', ''); else root.removeAttribute('data-pdf-dim');
+  }
+
+  var theme = current();
+  applyTheme(theme);
+  applyDim(load(DIM_KEY) === '1');
+
+  function wire() {
+    var button = document.getElementById('theme');
+    if (button) {
+      var show = function () { button.textContent = LABEL[theme]; button.dataset.theme = theme; };
+      show();
+      button.addEventListener('click', function () {
+        theme = ORDER[(ORDER.indexOf(theme) + 1) % ORDER.length];
+        store(THEME_KEY, theme === 'system' ? null : theme);
+        applyTheme(theme);
+        show();
+      });
+    }
+    var dim = document.getElementById('pdf-dim');
+    if (dim) {
+      var showDim = function () { dim.setAttribute('aria-pressed', root.hasAttribute('data-pdf-dim') ? 'true' : 'false'); };
+      showDim();
+      dim.addEventListener('click', function () {
+        var on = !root.hasAttribute('data-pdf-dim');
+        applyDim(on);
+        store(DIM_KEY, on ? '1' : null);
+        showDim();
+      });
+    }
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wire);
+  else wire();
+})();

@@ -1,0 +1,1739 @@
+// End-to-end check in a real headless browser (Playwright). See tests/e2e/README.md.
+//   node run.mjs --base http://127.0.0.1:PORT --data DIR --project paper --browser chromium \
+//        --exe /path/to/browser --shots DIR --user NAME --playwright /path/to/node_modules/playwright-core
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { checkPlacement } from './grounding_place.mjs';
+
+const args = {};
+for (let i = 2; i < process.argv.length; i += 2) args[process.argv[i].replace(/^--/, '')] = process.argv[i + 1];
+const require = createRequire(import.meta.url);
+const pw = require(args.playwright || 'playwright-core');
+const here = path.dirname(fileURLToPath(import.meta.url));
+const cli = path.resolve(here, '..', '..', 'review-desk');
+const plan = JSON.parse(args.plan || '{}');   // per-project expectations, see run.sh
+
+const results = [];
+let failed = 0;
+function check(name, ok, detail) {
+  results.push(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? '  [' + detail + ']' : ''}`);
+  if (!ok) failed++;
+}
+
+const browser = await pw[args.browser || 'chromium'].launch({ headless: true, executablePath: args.exe || undefined });
+const context = await browser.newContext({ viewport: { width: 1680, height: 1000 } });
+const page = await context.newPage();
+const errors = [];
+let expect401 = false;
+let expect409 = false;
+page.on('console', (m) => {
+  if (m.type() !== 'error') return;
+  const url = (m.location() || {}).url || '';
+  if (url.endsWith('/api/session') && /403/.test(m.text())) return;   // the deliberate reserved name
+  if (expect401 && /401/.test(m.text())) return;                       // the deliberately ended session
+  if (expect409 && /409/.test(m.text())) return;                       // the deliberately conflicting save
+  errors.push(m.text() + (url ? ' ' + url : ''));
+});
+page.on('pageerror', (e) => errors.push(String(e)));
+const shot = (name) => page.screenshot({ path: path.join(args.shots, `${args.tag || args.browser}-${name}.png`) });
+const state = () => page.evaluate(() => {
+  const { S, cm, pdf } = window.reviewDesk;
+  return { file: S.current, line: cm.getCursor('from').line + 1, pdfPage: pdf.currentPage(),
+           hl: (pdf.rects || []).map((r) => r.page),      // the boxes fade; the rects stay
+           stale: !document.getElementById('stale').hidden, lineText: cm.getLine(cm.getCursor('from').line) };
+});
+// the first highlighted rect, in window coordinates (from pdf.rects: the .hl boxes fade out)
+const hlBox = () => page.evaluate(() => {
+  const { pdf } = window.reviewDesk; const r = (pdf.rects || [])[0]; if (!r) return null;
+  const p = pdf.pages[r.page - 1].el.getBoundingClientRect();
+  return { left: p.left + r.x * pdf.scale, top: p.top + r.y * pdf.scale, width: Math.max(r.w, 4) * pdf.scale, height: Math.max(r.h, 4) * pdf.scale };
+});
+// selection comment: select the cursor's line (editor focused) and click the comment icon above it
+const commentOnLine = async () => {
+  await page.evaluate(() => { const { cm } = window.reviewDesk; let l = cm.getCursor('from').line;
+    while (!cm.getLine(l).trim() && l < cm.lineCount() - 1) l++;    // a blank line: the next line with text
+    cm.focus(); cm.setSelection({ line: l, ch: 0 }, { line: l, ch: cm.getLine(l).length }); });
+  await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(async () => {
+    throw new Error('no selection icon: ' + JSON.stringify(await page.evaluate(() => ({ focus: window.reviewDesk.cm.hasFocus(),
+      sel: window.reviewDesk.cm.somethingSelected(), file: window.reviewDesk.S.current, active: document.activeElement.className }))));
+  });
+  await page.click('.sel-comment');
+};
+const hlVisible = async () => {
+  const a = await hlBox(); if (!a) return false;
+  const b = await page.evaluate(() => { const r = document.getElementById('pdf').getBoundingClientRect(); return { top: r.top, bottom: r.bottom }; });
+  return a.top >= b.top && a.top + a.height <= b.bottom;
+};
+
+try {
+  // -- login --------------------------------------------------------------
+  await page.goto(args.base + '/?project=' + args.project);
+  await page.waitForSelector('#login:not([hidden])');
+  await page.fill('#login-name', 'Claude');
+  await page.click('#login-form button[type=submit]');
+  await page.waitForFunction(() => document.getElementById('login-error').textContent.length > 0);
+  check('the reserved name Claude is refused', await page.isVisible('#login'));
+  await page.fill('#login-name', args.user);
+  await page.click('#login-form button[type=submit]');
+  await page.waitForSelector('.plan-row');
+  await page.waitForSelector('.page[data-loaded]', { timeout: 60000 });
+  check('logged in; plan tree, PDF first page rendered', true,
+    `${await page.locator('.plan-row').count()} plan rows shown, ${await page.textContent('#page-count')} pages`);
+  check('user name shown comes from the session', (await page.textContent('#user-name')) === args.user);
+  await shot('1-overview');
+
+  // -- select a plan node ----------------------------------------------------
+  await page.fill('#filter', plan.nodeFilter);
+  await page.click(`.plan-row[data-id="${plan.node}"]`);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.nodeFile);
+  await page.waitForSelector('.hl');
+  let s = await state();
+  check('plan node opens its source file', s.file === plan.nodeFile, `${s.file}:${s.line}`);
+  check('plan node scrolls the PDF to the synced page', s.hl[0] === plan.nodePage && s.pdfPage === plan.nodePage && await hlVisible(),
+    `highlight on p${s.hl[0]}, viewer at p${s.pdfPage}`);
+  await page.waitForSelector(`.page[data-page-number="${plan.nodePage}"][data-loaded]`, { timeout: 60000 });
+  await page.fill('#filter', '');
+  await shot('2-plan-node');
+  await page.waitForTimeout(1600);
+  check('the SyncTeX highlight flashes and is gone after ~1.5 s', (await page.locator('.hl').count()) === 0 && (await state()).hl.length > 0);
+  await page.fill('#filter', plan.nodeFilter);
+  await page.click(`.plan-row[data-id="${plan.node}"]`);
+  await page.waitForSelector('.hl', { timeout: 3000 });
+  check('a repeated jump flashes the highlight again', (await page.locator('.hl').count()) > 0);
+  await page.fill('#filter', '');
+
+  // -- plan nodes with no Source line: placed by their heading, or by their parent --
+  for (const p of plan.placed || []) {
+    await page.evaluate((f) => window.reviewDesk.openFile(f), plan.otherFile);
+    await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.otherFile);
+    await page.evaluate(() => window.reviewDesk.pdf.highlight([]));
+    await page.click(`.plan-row[data-id="${p.node}"]`);
+    await page.waitForFunction(([f, l]) => window.reviewDesk.S.current === f &&
+      window.reviewDesk.cm.getCursor('from').line + 1 === l, [p.file, p.line], { timeout: 5000 }).catch(() => {});
+    await page.waitForFunction(() => (window.reviewDesk.pdf.rects || []).length > 0, null, { timeout: 5000 }).catch(() => {});
+    s = await state();
+    const notice = await page.locator('#detail .place-notice').count() ? await page.textContent('#detail .place-notice') : '';
+    const how = await page.evaluate((id) => window.reviewDesk.S.plan.nodes[id].source.how, p.node);
+    check(`a plan node with no Source line (${p.how}) opens ${p.file}:${p.line} and forward-searches the PDF`,
+      how === p.how && s.file === p.file && s.line === p.line && s.hl[0] === p.page, `${how} ${s.file}:${s.line}, highlight p${s.hl[0]}`);
+    check(p.notice ? 'its detail panel says it shows the parent section' : 'its detail panel shows no approximate notice',
+      p.notice ? notice.includes(p.notice) : notice === '', notice);
+  }
+
+  // -- select a hitl item ------------------------------------------------------
+  await page.click('.tabs button[data-tab=hitl]');
+  await page.click(`.hitl-row[data-id="${plan.hitl}"]`);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.hitlFile);
+  await page.waitForFunction((p) => window.reviewDesk.pdf.currentPage() === p, plan.hitlPage);
+  s = await state();
+  check('hitl item opens its file at its line', s.file === plan.hitlFile && s.line === plan.hitlLine, `${s.file}:${s.line}`);
+  check('hitl item scrolls the PDF to its page', s.pdfPage === plan.hitlPage && s.hl.includes(plan.hitlPage), `p${s.pdfPage}, highlight p${s.hl[0]}`);
+  await page.waitForSelector(`.page[data-page-number="${plan.hitlPage}"][data-loaded]`, { timeout: 60000 });
+  if (plan.hitlEnd) {
+    // the JSON item's anchor moved its stated lines 5-6 to 6-7: exactly those lines are selected,
+    // and the PDF highlights the rects of the whole range, scrolled to the first
+    const range = await page.evaluate(() => {
+      const { cm, pdf } = window.reviewDesk;
+      const from = cm.getCursor('from'), to = cm.getCursor('to');
+      return { from: from.line + 1, fromCh: from.ch, to: to.line + 1, whole: to.ch === cm.getLine(to.line).length,
+               lines: [...new Set((pdf.rects || []).map((r) => r.line))] };
+    });
+    check('a hitl item selects exactly its lines (anchor resolved at publish) and the PDF highlights the whole range',
+      range.from === plan.hitlLine && range.fromCh === 0 && range.to === plan.hitlEnd && range.whole &&
+      range.lines.includes(plan.hitlLine) && range.lines.includes(plan.hitlEnd) && await hlVisible(), JSON.stringify(range));
+    const panel = await page.evaluate(() => ({
+      kind: (document.querySelector('#detail .chip.kind') || {}).textContent,
+      recommended: [...document.querySelectorAll('#detail ul.options li.recommended')].map((li) => li.firstChild.textContent),
+      options: document.querySelectorAll('#detail ul.options li').length,
+      places: [...document.querySelectorAll('#detail ul.places a')].map((a) => a.textContent),
+      buttons: [...document.querySelectorAll('#detail .verdict-box button')].map((b) => b.getAttribute('aria-label')),
+    }));
+    check('the detail panel shows kind, options with the recommended one marked, each place as file:lines (p N), and the verdict buttons',
+      panel.kind === 'decide' && panel.options === 2 && panel.recommended.join() === 'keep it' &&
+      panel.places.join() === `${plan.hitlFile}:${plan.hitlLine}-${plan.hitlEnd} (p ${plan.hitlPage})` &&
+      panel.buttons.join() === 'Approve this item,Ask Claude to revise this item', JSON.stringify(panel));
+  }
+  await shot('3-hitl-item');
+
+  // diff gutter: the hitl item's base (an older commit of the example) -> a modified line
+  // marked in the editor gutter and in the PDF margin; each opens the old text
+  if (plan.hitlBase) {
+    const markAt = (line) => page.evaluate((l) => {
+      const m = (window.reviewDesk.cm.lineInfo(l - 1).gutterMarkers || {})['rd-diff'];
+      return m ? m.className : null;
+    }, line);
+    await page.waitForFunction(() => document.querySelector('.rd-diff-mark'), null, { timeout: 5000 }).catch(() => {});
+    const marked = await markAt(plan.hitlLine);
+    check('the diff gutter marks the line changed since the hitl item\'s base (blue: modified)', /modified/.test(marked || ''), marked);
+    await page.click('.rd-diff-mark.modified');
+    const widget = await page.evaluate(() => {
+      const v = document.querySelector('.CodeMirror .rd-diff-view');
+      return v && { old: v.querySelector('.rd-diff-old').textContent, now: v.querySelector('.rd-diff-new').textContent,
+                    base: v.querySelector('.rd-diff-head code').textContent };
+    });
+    check('clicking the mark opens the old and new lines under the hunk, naming the base',
+      !!widget && widget.old.includes('The second paragraph gives the contribution') && !widget.old.includes('paragraph{') &&
+      widget.now.includes('\\paragraph{Our contribution.}') && widget.base.startsWith(plan.hitlBase), JSON.stringify(widget));
+    const words = await page.evaluate(() => {
+      const v = document.querySelector('.CodeMirror .rd-diff-view');
+      return { now: [...v.querySelectorAll('.rd-diff-new .rd-diff-word')].map((w) => w.textContent),
+               old: v.querySelectorAll('.rd-diff-old .rd-diff-word').length };
+    });
+    check('the change view marks only the changed words of the modified line with the word class (like VS Code)',
+      words.now.length === 1 && words.now[0].trim() === '\\paragraph{Our contribution.}' && words.old === 0, JSON.stringify(words));
+    await page.click('.rd-diff-mark.modified');
+    const toggled = await page.locator('.CodeMirror .rd-diff-view').count();
+    await page.click('.rd-diff-mark.modified');
+    await page.keyboard.press('Escape');
+    check('a second click on the mark closes it, and so does Esc', toggled === 0 && await page.locator('.CodeMirror .rd-diff-view').count() === 0);
+    const bar = `.change-bar.modified[data-file="${plan.hitlFile}"][data-line="${plan.hitlLine}"]`;
+    await page.waitForSelector(bar, { timeout: 5000 }).catch(() => {});
+    const barPage = await page.evaluate((sel) => { const b = document.querySelector(sel); return b && Number(b.closest('.page').dataset.pageNumber); }, bar);
+    check('the PDF shows a change bar in the margin of the changed line', barPage === plan.hitlPage, `p${barPage}`);
+    if (barPage) {
+      await page.click('.rd-diff-mark.modified');
+      await page.click(bar);
+      const pop = await page.evaluate(() => {
+        const p = document.getElementById('change-pop');
+        return p.matches(':popover-open') && p.querySelector('.rd-diff-old').textContent;
+      });
+      await shot('11-diff');
+      await page.keyboard.press('Escape');
+      const escClosed = !(await page.evaluate(() => document.getElementById('change-pop').matches(':popover-open')));
+      await page.click(bar);
+      await page.click('#file');         // outside: the editor's file name
+      const outClosed = !(await page.evaluate(() => document.getElementById('change-pop').matches(':popover-open')));
+      check('clicking the bar opens a popover with the old text; Esc and a click outside close it',
+        typeof pop === 'string' && pop.includes('The second paragraph gives the contribution') && escClosed && outClosed, JSON.stringify(pop));
+    }
+    // the item's base covers only its own lines: with the item moved off the changed line,
+    // that line is compared with HEAD (unchanged), so it has no mark and no bar
+    const moved = await page.evaluate(async (id) => {
+      const { S, diff } = window.reviewDesk;
+      const item = S.hitl.items.find((i) => i.id === id);
+      const where = item.where;
+      item.where = where.map((p) => ({ ...p, lines: [2, 3] }));
+      diff.reset();
+      await new Promise((r) => setTimeout(r, 1500));
+      const mark = !!(window.reviewDesk.cm.lineInfo(5).gutterMarkers || {})['rd-diff'];
+      const bars = document.querySelectorAll('.change-bar').length;
+      item.where = where;
+      diff.reset();
+      return { mark, bars };
+    }, plan.hitl);
+    check('a hitl item\'s base applies only to its own lines; the rest of the file is compared with HEAD',
+      !moved.mark && moved.bars === 0, JSON.stringify(moved));
+  }
+
+  // -- forward search: click a source line -----------------------------------
+  const at = await page.evaluate(async (line) => {
+    const { cm } = window.reviewDesk;
+    cm.scrollIntoView({ line: line - 1, ch: 0 }, 200);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const c = cm.charCoords({ line: line - 1, ch: 3 }, 'window');
+    return { x: c.left + 2, y: (c.top + c.bottom) / 2 };
+  }, plan.clickLine);
+  await page.mouse.click(at.x, at.y);
+  await page.waitForFunction((l) => (window.reviewDesk.pdf.rects || []).some((r) => r.line === l), plan.clickLine);
+  s = await state();
+  check('clicking a source line highlights its place in the PDF', s.line === plan.clickLine && s.hl[0] === plan.clickPage && await hlVisible(),
+    `line ${s.line} -> p${s.hl[0]}`);
+
+  // -- inverse search: double-click the PDF -------------------------------------
+  const box = await hlBox();
+  const target = { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+  await page.evaluate((f) => window.reviewDesk.openFile(f), plan.otherFile);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.otherFile);
+  await page.mouse.dblclick(target.x, target.y);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.hitlFile);
+  s = await state();
+  check('double-click in the PDF opens the source line', s.file === plan.hitlFile && s.line === plan.clickLine, `${s.file}:${s.line}`);
+  await page.evaluate((f) => window.reviewDesk.openFile(f), plan.otherFile);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.otherFile);
+  await page.keyboard.down('Control');
+  await page.mouse.click(target.x, target.y);
+  await page.keyboard.up('Control');
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.hitlFile);
+  check('ctrl-click in the PDF opens the source line', (await state()).line === plan.clickLine);
+
+  // -- links in the PDF (hyperref): \ref and \cite jump to their target ----------
+  if (plan.links) {
+    for (const [kind, dest] of [['\\ref', plan.links.ref], ['\\cite', plan.links.cite]]) {
+      await page.evaluate(() => window.reviewDesk.pdf.scrollTo(1));
+      await page.waitForSelector(`.page[data-page-number="1"] .linkAnnotation > a[href="#${dest}"]`, { timeout: 30000 });
+      if (kind === '\\ref') {
+        await page.hover(`.page[data-page-number="1"] .linkAnnotation > a[href="#${dest}"]`);
+        const look = await page.$eval(`.page[data-page-number="1"] .linkAnnotation > a[href="#${dest}"]`, (e) => ({ cursor: getComputedStyle(e).cursor, outline: getComputedStyle(e).outlineStyle }));
+        check('a hidelinks link shows a pointer and an outline on hover', look.cursor === 'pointer' && look.outline === 'solid', JSON.stringify(look));
+      }
+      await page.click(`.page[data-page-number="1"] .linkAnnotation > a[href="#${dest}"]`);
+      await page.waitForFunction((p) => window.reviewDesk.pdf.currentPage() === p, plan.links.page, { timeout: 5000 }).catch(() => {});
+      const now = await page.evaluate(() => window.reviewDesk.pdf.currentPage());
+      check(`clicking a ${kind} link in the PDF scrolls to its target page`, now === plan.links.page, `${dest} -> p${now}`);
+    }
+    // the citation hover card: 2 s on a \cite link shows the cited work from the bibliography
+    await page.evaluate(() => window.reviewDesk.pdf.scrollTo(1));
+    const cite = `.page[data-page-number="1"] .linkAnnotation > a[href="#${plan.links.cite}"]`;
+    await page.waitForSelector(cite, { timeout: 30000 });
+    await page.hover(cite);
+    const early = await page.waitForTimeout(800).then(() => page.evaluate(() => !document.getElementById('cite-card').hidden));
+    const card = await page.waitForFunction(() => { const c = document.getElementById('cite-card'); return !c.hidden && c.textContent; },
+      null, { timeout: 4000 }).then((x) => x.jsonValue(), () => null);
+    const title = await page.$eval(cite, (a) => a.getAttribute('title'));
+    check('holding the pointer on a citation for 2 s shows the cited work (not before), without the PDF pane\'s hint',
+      !early && typeof card === 'string' && card.includes('Literate programming') && title === '', JSON.stringify({ early, card, title }));
+    await page.mouse.move(5, 5);
+  }
+
+  // -- text layer: drag selects and copies text; a single click is not inverse search --
+  if (plan.select) {
+    // the window box of the first text-layer span on page n that contains `text`
+    const spanBox = (n, text) => page.evaluate(([n, text]) => {
+      const span = [...document.querySelectorAll(`.page[data-page-number="${n}"] .textLayer span`)].find((e) => e.textContent.includes(text));
+      if (!span) return null;
+      span.scrollIntoView({ block: 'center' });
+      const r = span.getBoundingClientRect();
+      return { left: r.left, right: r.right, y: (r.top + r.bottom) / 2 };
+    }, [n, text]);
+    const drag = async (a, b) => {
+      await page.evaluate(() => window.getSelection().removeAllRanges());
+      await page.mouse.move(a.x, a.y);
+      await page.mouse.down();
+      await page.mouse.move((a.x + b.x) / 2, (a.y + b.y) / 2, { steps: 4 });
+      await page.mouse.move(b.x, b.y, { steps: 4 });
+      await page.mouse.up();
+      return page.evaluate(() => window.getSelection().toString());
+    };
+    const dragLine = async (label) => {
+      await page.waitForSelector(`.page[data-page-number="${plan.select.page}"] .textLayer span`, { timeout: 30000 });
+      const sp = await spanBox(plan.select.page, plan.select.word);
+      const got = sp ? await drag({ x: sp.left + 1, y: sp.y }, { x: sp.right - 1, y: sp.y }) : '';
+      check(`a drag over a line in the PDF selects its text${label}`, got.includes(plan.select.word), JSON.stringify(got.slice(0, 60)));
+    };
+    await page.evaluate((n) => window.reviewDesk.pdf.scrollTo(n), plan.select.page);
+    await dragLine('');
+    // Ctrl+C. A synthetic key press in headless Chromium runs no editing command, so there the key
+    // goes in over CDP with the "copy" command it maps to; the clipboard is then read back.
+    await page.evaluate(() => { window.keySwallowed = null;
+      window.addEventListener('keydown', (e) => { if (e.key === 'c') window.keySwallowed = e.defaultPrevented; }); });
+    if (args.browser === 'chromium' || !args.browser) {
+      await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: args.base });
+      const cdp = await context.newCDPSession(page);
+      for (const type of ['keyDown', 'keyUp']) {
+        await cdp.send('Input.dispatchKeyEvent', { type, modifiers: 2, key: 'c', code: 'KeyC', windowsVirtualKeyCode: 67,
+                                                   commands: type === 'keyDown' ? ['copy'] : [] });
+      }
+    } else {
+      await page.keyboard.press('Control+c');
+    }
+    const swallowed = await page.evaluate(() => window.keySwallowed);
+    const copied = await page.evaluate(() => navigator.clipboard.readText().catch((e) => 'unreadable: ' + e));
+    check('Ctrl+C copies the PDF selection', swallowed === false && copied.includes(plan.select.word), `${swallowed} ${JSON.stringify(copied)}`);
+    const [l1, l2] = plan.select.lines;
+    const a1 = await spanBox(plan.select.page, l1), a2 = await spanBox(plan.select.page, l2);
+    const across = a1 && a2 ? await drag({ x: a1.left + 1, y: a1.y }, { x: a2.right - 1, y: a2.y }) : '';
+    check('a drag across lines selects text on both lines', across.includes(l1) && across.includes(l2), JSON.stringify(across.slice(0, 80)));
+    // a single click on the text selects nothing and leaves the source where it is
+    await page.evaluate((f) => window.reviewDesk.openFile(f), plan.otherFile);
+    await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.otherFile);
+    const sp = await spanBox(plan.select.page, plan.select.word);
+    await page.mouse.click(sp.left + 2, sp.y);
+    await page.waitForTimeout(700);
+    check('a single click on PDF text does not jump to the source', (await state()).file === plan.otherFile);
+    await page.mouse.dblclick(sp.left + 2, sp.y);
+    await page.waitForFunction((f) => window.reviewDesk.S.current !== f, plan.otherFile, { timeout: 5000 }).catch(() => {});
+    s = await state();
+    check('a double-click on PDF text jumps to its source line', s.file === plan.hitlFile && s.line === plan.select.line, `${s.file}:${s.line}`);
+    // still selectable when zoomed in, with Dim on; links still on top of the text
+    await page.click('#pdf-dim');
+    await page.evaluate(() => window.reviewDesk.pdf.zoom(1.6));
+    await page.waitForFunction((n) => { const v = window.reviewDesk.pdf.viewer.getPageView(n - 1);
+      return v.renderingState === 3 && v.textLayer && v.textLayer.renderingDone; }, plan.select.page, { timeout: 30000 });
+    await dragLine(' (zoomed in, Dim on)');
+    if (plan.links) {
+      const top = await page.evaluate((dest) => {
+        const a = document.querySelector(`.page[data-page-number="1"] .linkAnnotation > a[href="#${dest}"]`);
+        a.scrollIntoView({ block: 'center' });
+        const r = a.getBoundingClientRect();
+        const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        return hit === a;
+      }, plan.links.ref);
+      check('a link stays on top of the text layer', top);
+    }
+    await page.evaluate(() => window.reviewDesk.pdf.fit());
+    await page.click('#pdf-dim');
+    await page.evaluate(() => window.getSelection().removeAllRanges());
+  }
+
+  // -- comment on a source range, with @claude ---------------------------------
+  await page.evaluate((line) => {
+    const { cm } = window.reviewDesk;
+    cm.focus();   // selection comment: the icon shows for a selection the reader makes (editor focused)
+    cm.setSelection({ line: line - 1, ch: 0 }, { line: line - 1, ch: cm.getLine(line - 1).length });
+  }, plan.clickLine);
+  const quoted = (await state()).lineText;
+  // selection comment: a small icon just above the selection's end opens the composer
+  await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
+  const selIcon = await page.evaluate(() => {
+    const { cm } = window.reviewDesk, b = document.querySelector('.sel-comment');
+    const end = cm.cursorCoords(cm.getCursor('to'), 'window'), r = b.getBoundingClientRect();
+    return { shown: !b.hidden, label: b.getAttribute('aria-label'), above: r.bottom <= end.top + 1 && end.top - r.bottom < 12,
+             near: Math.abs((r.left + r.right) / 2 - end.left) < 20, focusable: b.tabIndex >= 0,
+             buttons: document.querySelectorAll('#comment-source, #comment-pdf').length };
+  });
+  check('selection comment: selecting source text shows a focusable comment icon just above the selection\'s end (no Comment buttons)',
+    selIcon.shown && selIcon.above && selIcon.near && selIcon.focusable && /Ctrl\+Alt\+M/.test(selIcon.label) && selIcon.buttons === 0, JSON.stringify(selIcon));
+  await page.keyboard.press('Escape');
+  const escHidden = await page.evaluate(() => document.querySelector('.sel-comment').hidden);
+  await page.evaluate((line) => { const { cm } = window.reviewDesk; cm.setCursor({ line: line - 1, ch: 0 });
+    cm.setSelection({ line: line - 1, ch: 0 }, { line: line - 1, ch: cm.getLine(line - 1).length }); }, plan.clickLine);
+  await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
+  await page.click('.sel-comment');
+  check('selection comment: Esc hides the icon; a click on it opens the composer on the selected lines and hides it',
+    escHidden && await page.evaluate(() => document.activeElement === document.querySelector('#detail textarea') &&
+      document.querySelector('.sel-comment').hidden));
+  await page.fill('#detail textarea', 'Is this sentence needed here? @claude what does the plan say?');
+  await page.click('#detail form.composer button[type=submit]');
+  await page.waitForSelector('#detail .thread');
+  check('source comment shows as a thread with the session author',
+    (await page.textContent('#detail .thread .msg-head b')) === args.user && (await page.locator('.CodeMirror .rd-cmt').count()) >= 1);
+  const threads = JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString());
+  const mine = threads.find((t) => t.anchor.type === 'source' && t.messages[0].text.startsWith('Is this sentence'));
+  check('stored anchor has file, line and the quoted text',
+    mine && mine.anchor.file === plan.hitlFile && mine.anchor.line === plan.clickLine && mine.anchor.quote === quoted.trim(),
+    mine && `${mine.anchor.file}:${mine.anchor.line} "${mine.anchor.quote.slice(0, 40)}..."`);
+  const queue = JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString());
+  check('the @claude comment is in the queue', queue.some((q) => q.thread === mine.id));
+
+  // -- request state: queued, then claimed from the CLI (the page polls), then answered --
+  await page.waitForSelector('#detail .request-chip.queued', { timeout: 5000 }).catch(() => {});
+  check('request chip: a new @claude comment shows "queued — waiting for Claude" in the thread',
+    (await page.textContent('#detail .request-chip.queued').catch(() => '')).includes('queued — waiting for Claude'));
+  execFileSync(cli, ['--data', args.data, 'queue', 'claim', args.project, mine.id, 'reading the plan']);
+  await page.waitForSelector('#detail .request-chip.working', { timeout: 15000 }).catch(() => {});
+  check('request chip: after `queue claim` the page shows "Claude is working…" with the note and a spinner, without reload',
+    (await page.textContent('#detail .request-chip.working').catch(() => '')).includes('Claude is working…') &&
+    (await page.textContent('#detail .request-chip.working')).includes('reading the plan') &&
+    (await page.locator('#detail .request-chip.working .spinner').count()) === 1);
+
+  // -- answer from the CLI as Claude; the page shows it --------------------------
+  execFileSync(cli, ['--data', args.data, 'queue', 'answer', args.project, mine.id, 'Test answer posted by the CLI as Claude.']);
+  await page.waitForSelector('#detail .msg.claude', { timeout: 30000 });
+  check('the CLI answer appears in the thread as Claude (picked up by the poll), and the request chip is gone',
+    (await page.textContent('#detail .msg.claude .msg-head b')) === 'Claude' &&
+    (await page.locator('#detail .request-chip').count()) === 0);
+  await shot('4-source-comment-claude');
+
+  // -- comment marks in the editor: light blue highlight, hover popover, click opens; resolved: grey comment glyph --
+  const tokenColor = (name) => page.evaluate((n) => { const p = document.createElement('span'); p.style.color = `var(${n})`;
+    document.body.append(p); const c = getComputedStyle(p).color; p.remove(); return c; }, name);
+  const cmtSel = `.CodeMirror .rd-cmt[data-thread="${mine.id}"]`;
+  const hl = await page.evaluate(([sel, quote]) => {
+    const els = [...document.querySelectorAll(sel)];
+    const probe = document.createElement('span'); probe.style.backgroundColor = 'var(--cmt-bg)'; document.body.append(probe);
+    const want = getComputedStyle(probe).backgroundColor; probe.remove();
+    return { n: els.length, text: els.map((e) => e.textContent).join(''), blue: !!els.length && getComputedStyle(els[0]).backgroundColor === want,
+             want, dots: document.querySelectorAll('.rd-dot, .CodeMirror-gutter.rd-comments').length, quote };
+  }, [cmtSel, quoted.trim()]);
+  check('comment marks: the commented text has a light blue highlight (no gutter circle)',
+    hl.n >= 1 && hl.blue && hl.text.trim() === hl.quote && hl.dots === 0, JSON.stringify(hl));
+  await page.hover(cmtSel);
+  await page.waitForSelector('#cmt-pop:not([hidden])', { timeout: 3000 }).catch(() => {});
+  const cpop = await page.textContent('#cmt-pop').catch(() => '');
+  check('comment marks: hovering the highlight shows the thread\'s messages', cpop.includes('Is this sentence needed here?') &&
+    cpop.includes('Test answer posted by the CLI'), cpop.slice(0, 160));
+  await page.evaluate(() => { window.reviewDesk.S.selected = null; window.reviewDesk.cm.setCursor({ line: 0, ch: 0 }); });
+  await page.click(cmtSel);
+  await page.waitForFunction((id) => (window.reviewDesk.S.selected || {}).id === id, mine.id, { timeout: 3000 }).catch(() => {});
+  check('comment marks: a click on the highlight opens the thread in the sidebar',
+    await page.evaluate((id) => (window.reviewDesk.S.selected || {}).id === id && !!document.querySelector(`#detail .thread[data-thread="${id}"]`), mine.id));
+  await page.click(`#detail .thread[data-thread="${mine.id}"] button:has-text("Resolve")`);
+  const iconSel = `.CodeMirror .rd-cmt-icon[data-thread="${mine.id}"]`;
+  await page.waitForSelector(iconSel, { timeout: 5000 }).catch(() => {});
+  const greyWant = await tokenColor('--dot-resolved');
+  const res = await page.evaluate(([sel, hlSel]) => {
+    const el = document.querySelector(sel), glyph = (x) => x && [...x.querySelectorAll('svg path')].map((p) => p.getAttribute('d')).join('|');
+    return el && { hl: document.querySelectorAll(hlSel).length, color: getComputedStyle(el).color, shown: !!el.offsetParent,
+      sameGlyph: !!glyph(el) && glyph(el) === glyph(document.querySelector('.sel-comment')),
+      statusIcon: !!el.closest('.status-mark') || el.classList.contains('status-mark') };
+  }, [iconSel, cmtSel]);
+  check('comment marks: a resolved comment loses its highlight and shows the selection-comment glyph, greyed (no status icon)',
+    res && res.hl === 0 && res.color === greyWant && res.shown && res.sameGlyph && !res.statusIcon, JSON.stringify([res, greyWant]));
+  await page.evaluate(() => { window.reviewDesk.S.selected = null; window.reviewDesk.cm.setCursor({ line: 0, ch: 0 }); });
+  await page.hover(iconSel);
+  await page.waitForSelector('#cmt-pop:not([hidden])', { timeout: 3000 }).catch(() => {});
+  const rpop = await page.textContent('#cmt-pop').catch(() => '');
+  await page.click(iconSel);
+  await page.waitForFunction((id) => (window.reviewDesk.S.selected || {}).id === id, mine.id, { timeout: 3000 }).catch(() => {});
+  check('comment marks: the resolved glyph shows the thread on hover and opens it on click',
+    rpop.includes('Is this sentence needed here?') && /Resolved/.test(rpop) &&
+    await page.evaluate((id) => (window.reviewDesk.S.selected || {}).id === id, mine.id), rpop.slice(0, 120));
+  // the PDF shows a source comment too: a pin after its first typeset line, grey once resolved
+  const pdfPin = await page.evaluate((id) => {
+    const { S } = window.reviewDesk, t = S.threads.find((x) => x.id === id), el = document.querySelector(`.pin[data-thread="${id}"]`);
+    const r = t && S.sync.forward(t.anchor.file, t.at.line).find((q) => q.w > 0);
+    const page = el && Number(el.closest('.page').dataset.pageNumber);
+    if (el) el.classList.remove('active');   // the selected thread's pin is drawn in the accent
+    return el && r && { page, want: r.page, resolved: el.classList.contains('resolved'), color: getComputedStyle(el).color };
+  }, mine.id);
+  check('a resolved source comment has a grey pin in the PDF, on the page of its line',
+    !!pdfPin && pdfPin.page === pdfPin.want && pdfPin.resolved && pdfPin.color === greyWant, JSON.stringify([pdfPin, greyWant]));
+  // the Comments toggle hides the comment marks and pins, and shows them again
+  const counts = () => page.evaluate(([id, sel]) => ({ pin: !!document.querySelector(`.pin[data-thread="${id}"]`), mark: !!document.querySelector(sel) }), [mine.id, iconSel]);
+  await page.click('#comments-toggle');
+  const hidden = await counts();
+  await page.click('#comments-toggle');
+  const back = await counts();
+  check('the Comments toggle hides the comment marks in the source and the pins in the PDF, and shows them again',
+    !hidden.pin && !hidden.mark && back.pin && back.mark, JSON.stringify({ hidden, back }));
+  // a click on the pin selects the comment (accent); a click elsewhere on the page greys it again
+  const pinSel = `.pin[data-thread="${mine.id}"]`;
+  await page.click(pinSel);
+  const on = await page.$eval(pinSel, (el) => el.classList.contains('active')).catch(() => null);
+  await page.click(`.page[data-page-number="${pdfPin ? pdfPin.page : 1}"]`, { position: { x: 12, y: 12 } });
+  const off = await page.$eval(pinSel, (el) => !el.classList.contains('active') && getComputedStyle(el).color).catch(() => null);
+  check('a click on a comment pin selects it (accent); a click elsewhere on the PDF turns it back to grey',
+    on === true && off === greyWant, JSON.stringify({ on, off, greyWant }));
+  await page.click(`#detail .thread[data-thread="${mine.id}"] button:has-text("Reopen")`);
+  await page.waitForSelector(cmtSel, { timeout: 5000 }).catch(() => {});
+  await page.mouse.move(2, 2);
+
+  // -- comment on a PDF spot ----------------------------------------------------
+  await page.keyboard.down('Alt');   // selection comment: no button; Alt+click places a spot
+  await page.mouse.click(target.x + 30, target.y + 40);
+  await page.keyboard.up('Alt');
+  await page.fill('#detail textarea', 'This spot in the PDF looks cramped.');
+  await page.click('#detail form.composer button[type=submit]');
+  await page.waitForSelector('.pin');
+  const pinLook = await page.evaluate(() => { const el = document.querySelector('.pin'), g = (x) => x && [...x.querySelectorAll('svg path')].map((p) => p.getAttribute('d')).join('|');
+    return { glyph: !!g(el) && g(el) === g(document.querySelector('.sel-comment')), color: getComputedStyle(el).color, active: el.classList.contains('active') }; });
+  check('PDF spot comment leaves a pin on the page: the comment glyph in the comment blue (the accent while selected)',
+    (await page.locator('.pin').count()) >= 1 && pinLook.glyph && pinLook.color === await tokenColor(pinLook.active ? '--accent' : '--dot'), JSON.stringify(pinLook));
+  // the spot comment belongs to the source: the server records the source line under the spot,
+  // and the pin is drawn from that line's typeset box, where it was placed
+  const spotSrc = await page.waitForFunction(() => {
+    const { S, pdf } = window.reviewDesk, t = S.threads.find((x) => x.anchor.type === 'pdf' && x.messages[0].text.includes('cramped'));
+    const el = t && document.querySelector(`.pin[data-thread="${t.id}"]`);
+    return t && t.anchor.src && el && { file: t.anchor.src.file, line: t.at && t.at.line,
+      dx: Math.abs(parseFloat(el.style.left) - t.anchor.x * pdf.scale), dy: Math.abs(parseFloat(el.style.top) - t.anchor.y * pdf.scale) };
+  }, null, { timeout: 15000 }).then((x) => x.jsonValue(), () => null);
+  check('a PDF spot comment is anchored to the source line under it, and its pin is drawn there',
+    !!spotSrc && /\.tex$/.test(spotSrc.file) && spotSrc.line >= 1 && spotSrc.dx < 1 && spotSrc.dy < 1, JSON.stringify(spotSrc));
+  const spotPin = () => { const { S } = window.reviewDesk;
+    return [...document.querySelectorAll('.pin:not([data-thread="new"])')].find((el) => (S.threads.find((x) => x.id === el.dataset.thread) || {}).anchor?.type === 'pdf'); };
+  await page.waitForFunction(spotPin);
+  const pinAt = () => page.evaluate((f) => {
+    const { S, pdf } = window.reviewDesk, el = eval(f)();
+    const t = S.threads.find((x) => x.id === el.dataset.thread);
+    return { left: parseFloat(el.style.left), want: t.anchor.x * pdf.scale };
+  }, `(${spotPin})`);
+  await page.evaluate(() => window.reviewDesk.pdf.zoom(1.25));
+  const zoomedPin = await pinAt();
+  await page.evaluate(() => window.reviewDesk.pdf.fit());
+  const fittedPin = await pinAt();
+  check('the pins follow a zoom and a fit', Math.abs(zoomedPin.left - zoomedPin.want) < 0.5 && Math.abs(fittedPin.left - fittedPin.want) < 0.5 &&
+    Math.abs(zoomedPin.left - fittedPin.left) > 1, JSON.stringify([zoomedPin, fittedPin]));
+
+  // -- selection comment: a PDF text selection shows the icon; its composer queues @claude --
+  if (plan.select) {
+    await page.evaluate((n) => window.reviewDesk.pdf.scrollTo(n), plan.select.page);
+    await page.waitForSelector(`.page[data-page-number="${plan.select.page}"] .textLayer span`, { timeout: 30000 });
+    const sp = await page.evaluate(([n, text]) => {
+      const span = [...document.querySelectorAll(`.page[data-page-number="${n}"] .textLayer span`)].find((e) => e.textContent.includes(text));
+      span.scrollIntoView({ block: 'center' });
+      const r = span.getBoundingClientRect();
+      return { left: r.left, right: r.right, y: (r.top + r.bottom) / 2 };
+    }, [plan.select.page, plan.select.word]);
+    await page.evaluate(() => window.getSelection().removeAllRanges());
+    await page.mouse.move(sp.left + 1, sp.y);
+    await page.mouse.down();
+    await page.mouse.move(sp.right - 1, sp.y, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
+    const pdfIcon = await page.evaluate(() => {
+      const b = document.querySelector('.sel-comment'), sel = window.getSelection();
+      const rs = [...sel.getRangeAt(0).getClientRects()].filter((x) => x.width > 0), end = rs[rs.length - 1], r = b.getBoundingClientRect();
+      return { shown: !b.hidden, text: sel.toString(), above: r.bottom <= end.top + 1 && end.top - r.bottom < 12, near: Math.abs((r.left + r.right) / 2 - end.right) < 20 };
+    });
+    check('selection comment: selecting text in the PDF shows the icon just above the selection\'s end',
+      pdfIcon.shown && pdfIcon.above && pdfIcon.near && pdfIcon.text.includes(plan.select.word), JSON.stringify(pdfIcon));
+    await page.click('.sel-comment');
+    await page.waitForSelector('#detail textarea');
+    const pdfComposer = await page.evaluate(() => ({ head: document.querySelector('#detail h2').textContent,
+      quote: (document.querySelector('#detail blockquote') || {}).textContent || '', focused: document.activeElement === document.querySelector('#detail textarea') }));
+    check('selection comment: the icon opens the composer on the PDF spot with the selected text',
+      pdfComposer.head === `PDF page ${plan.select.page}` && pdfComposer.quote.includes(plan.select.word) && pdfComposer.focused, JSON.stringify(pdfComposer));
+    await page.fill('#detail textarea', '@claude is this wording right?');
+    await page.click('#detail form.composer button[type=submit]');
+    await page.waitForSelector('#detail .thread');
+    const pq = JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString());
+    const pt = JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString())
+      .find((t) => t.messages[0].text === '@claude is this wording right?');
+    check('selection comment: the @claude comment from a PDF selection is stored with its page and text and lands in the queue',
+      pt && pt.anchor.type === 'pdf' && pt.anchor.page === plan.select.page && pt.anchor.quote.includes(plan.select.word) &&
+      pq.some((q) => q.thread === pt.id), pt && JSON.stringify(pt.anchor));
+    // the Ctrl+Alt+M shortcut opens the composer for an editor selection
+    await page.evaluate((line) => { const { cm } = window.reviewDesk; cm.focus();
+      cm.setSelection({ line: line - 1, ch: 0 }, { line: line - 1, ch: 5 }); }, plan.clickLine);
+    const before = await page.evaluate(() => ({ focus: window.reviewDesk.cm.hasFocus(), sel: window.reviewDesk.cm.somethingSelected(),
+      owner: window.reviewDesk.selComment.owner }));
+    await page.keyboard.press('Control+Alt+KeyM');
+    await page.waitForFunction(() => document.activeElement === document.querySelector('#detail textarea') &&
+      /^\S+:\d+/.test(document.querySelector('#detail h2').textContent), null, { timeout: 3000 }).catch(() => {});
+    const viaKey = await page.evaluate(() => ({ focused: document.activeElement === document.querySelector('#detail textarea'),
+      head: document.querySelector('#detail h2').textContent }));
+    check('selection comment: Ctrl+Alt+M opens the composer for the selection', viaKey.focused && /^\S+:\d+/.test(viaKey.head),
+      JSON.stringify([before, viaKey]));
+    // -- ask Claude: a sparkles icon beside the comment icon opens a chat with Claude (no @claude needed) --
+    await page.evaluate((n) => window.reviewDesk.pdf.scrollTo(n), plan.select.page);
+    const sp2 = await page.evaluate(([n, text]) => {
+      const span = [...document.querySelectorAll(`.page[data-page-number="${n}"] .textLayer span`)].find((e) => e.textContent.includes(text));
+      span.scrollIntoView({ block: 'center' });
+      const r = span.getBoundingClientRect();
+      return { left: r.left, right: r.right, y: (r.top + r.bottom) / 2 };
+    }, [plan.select.page, plan.select.word]);
+    await page.evaluate(() => window.getSelection().removeAllRanges());
+    await page.mouse.move(sp2.left + 1, sp2.y);
+    await page.mouse.down();
+    await page.mouse.move(sp2.right - 1, sp2.y, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForSelector('.sel-ask:not([hidden])', { timeout: 3000 }).catch(() => {});
+    const pair = await page.evaluate(() => {
+      const c = document.querySelector('.sel-comment:not(.sel-ask)'), a = document.querySelector('.sel-ask');
+      const rc = c.getBoundingClientRect(), ra = a.getBoundingClientRect(), st = getComputedStyle(a), sc = getComputedStyle(c);
+      const clear = (s) => s.backgroundColor === 'rgba(0, 0, 0, 0)' && s.borderTopWidth === '0px' && s.boxShadow === 'none';
+      return { both: !c.hidden && !a.hidden, side: Math.abs(rc.top - ra.top) < 1 && ra.left > rc.right - 1 && ra.left - rc.right < 12,
+               label: a.getAttribute('aria-label'), title: a.title, svg: a.querySelectorAll('svg path').length === 1,
+               clear: clear(st) && clear(sc), hit: ra.width >= 24 && ra.height >= 24 && rc.width >= 24 };
+    });
+    check('ask Claude: a text selection shows the comment icon and a sparkles "Ask Claude" icon side by side, no circle, same hit area',
+      pair.both && pair.side && /Ask Claude/.test(pair.label) && /Ask Claude/.test(pair.title) && pair.svg && pair.clear && pair.hit, JSON.stringify(pair));
+    await page.click('.sel-ask');
+    await page.waitForSelector('#detail form.composer.ask-claude textarea', { timeout: 3000 }).catch(() => {});
+    const askBox = await page.evaluate(() => { const t = document.querySelector('#detail form.composer.ask-claude textarea');
+      return { ok: !!t, focused: !!t && document.activeElement === t, placeholder: t && t.placeholder,
+               badge: !!document.querySelector('#detail form.ask-claude .claude-badge svg'),
+               quote: ((document.querySelector('#detail blockquote') || {}).textContent || ''),
+               hidden: document.querySelector('.sel-ask').hidden && document.querySelector('.sel-comment').hidden }; });
+    check('ask Claude: the sparkles opens the composer on the selection, marked as a Claude chat and focused; the icons hide',
+      askBox.ok && askBox.focused && askBox.badge && /Ask Claude about this/.test(askBox.placeholder) &&
+      askBox.quote.includes(plan.select.word) && askBox.hidden, JSON.stringify(askBox));
+    const askText = 'What does this wording mean here?';
+    await page.fill('#detail form.ask-claude textarea', askText);
+    await page.click('#detail form.ask-claude button[type=submit]');
+    await page.waitForSelector('#detail .thread', { timeout: 5000 }).catch(() => {});
+    const aq = JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString());
+    const at = JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString())
+      .find((t) => t.messages[0].text === askText);
+    check('ask Claude: submitting makes a claude_chat thread on the PDF spot whose request is in the queue (no @claude typed)',
+      at && at.claude_chat === true && at.anchor.type === 'pdf' && at.anchor.quote.includes(plan.select.word) &&
+      aq.some((q) => q.thread === at.id && q.text === askText), at && JSON.stringify(at.anchor));
+    check('ask Claude: the thread view shows the sparkles badge',
+      await page.locator('#detail .thread h2 .claude-badge svg').count() === 1);
+    // -- delete a message of one's own: trash icon, inline confirmation (Esc or Cancel keeps it) --
+    const extra = 'A reply to delete again.';
+    await page.fill('#detail .thread textarea[aria-label=Reply]', extra);
+    await page.click('#detail .thread form.composer button[type=submit]');
+    await page.waitForFunction((x) => [...document.querySelectorAll('#detail .msg-text')].some((e) => e.textContent === x), extra, { timeout: 5000 }).catch(() => {});
+    const lastTrash = () => page.locator('#detail .thread .msg .msg-delete').last().click();
+    const trash = await page.evaluate(() => { const ms = [...document.querySelectorAll('#detail .thread .msg')];
+      return ms.map((m) => !!m.querySelector('.msg-delete[aria-label="Delete message"] svg')); });
+    await lastTrash();
+    const asked = await page.evaluate(() => { const c = document.querySelector('#detail .msg-confirm');
+      return { shown: !!c && c.textContent.includes('Delete this message?'), focus: document.activeElement && document.activeElement.textContent }; });
+    await page.keyboard.press('Escape');
+    const afterEsc = await page.evaluate((x) => ({ confirm: !!document.querySelector('#detail .msg-confirm'),
+      kept: [...document.querySelectorAll('#detail .msg-text')].some((e) => e.textContent === x) }), extra);
+    await lastTrash();
+    await page.click('#detail .msg-confirm button.quiet');
+    const afterCancel = await page.evaluate((x) => !document.querySelector('#detail .msg-confirm') &&
+      [...document.querySelectorAll('#detail .msg-text')].some((e) => e.textContent === x), extra);
+    check('delete message: own messages carry a trash icon; it asks "Delete this message?" in the thread, Esc and Cancel keep it',
+      trash.length >= 2 && trash.every(Boolean) && asked.shown && asked.focus === 'Delete' && !afterEsc.confirm && afterEsc.kept && afterCancel,
+      JSON.stringify([trash, asked, afterEsc, afterCancel]));
+    await lastTrash();
+    await page.click('#detail .msg-confirm button.danger');
+    await page.waitForFunction((x) => ![...document.querySelectorAll('#detail .msg-text')].some((e) => e.textContent === x), extra, { timeout: 5000 }).catch(() => {});
+    const gone = await page.evaluate((x) => ![...document.querySelectorAll('#detail .msg-text')].some((e) => e.textContent === x), extra);
+    const stored = JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString())
+      .find((t) => t.id === at.id);
+    const dq = JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString());
+    check('delete message: Delete removes the message from the thread and its request from the queue',
+      gone && stored && stored.messages.length === 1 && dq.filter((q) => q.thread === at.id).length === 1,
+      stored && JSON.stringify(stored.messages.map((m) => m.text)));
+    // Ctrl+Alt+A: the same from the keyboard, for an editor selection
+    await page.evaluate((line) => { const { cm } = window.reviewDesk; cm.focus();
+      cm.setSelection({ line: line - 1, ch: 0 }, { line: line - 1, ch: 5 }); }, plan.clickLine);
+    await page.keyboard.press('Control+Alt+KeyA');
+    await page.waitForFunction(() => document.activeElement === document.querySelector('#detail form.ask-claude textarea'), null, { timeout: 3000 }).catch(() => {});
+    check('ask Claude: Ctrl+Alt+A opens the Claude-chat composer for an editor selection',
+      await page.evaluate(() => document.activeElement === document.querySelector('#detail form.ask-claude textarea') &&
+        /^\S+:\d+/.test(document.querySelector('#detail h2').textContent)));
+    await page.keyboard.press('Escape');
+  }
+
+  // -- grounding: citation icons in the PDF and the editor, popover, stale greyed, toggle --
+  if (plan.grounding) {
+    const g = plan.grounding;
+    const toPageG = async (n) => {
+      await page.evaluate((n) => window.reviewDesk.pdf.scrollTo(n, 0), n);
+      await page.waitForFunction((n) => { const v = window.reviewDesk.pdf.viewer.getPageView(n - 1);
+        return v.renderingState === 3 && v.textLayer && v.textLayer.renderingDone; }, n, { timeout: 30000 });
+    };
+    const pdfIconSel = (n, extra) => `.page[data-page-number="${n}"] .gr-pdf${extra}`;
+    await toPageG(g.page);
+    await page.waitForSelector(pdfIconSel(g.page, '[data-verdict="grounded"]'), { timeout: 5000 }).catch(() => {});
+    const gi = await page.evaluate(([sel, n, label, dest]) => {
+      const el = document.querySelector(sel);
+      if (!el) return null;
+      el.scrollIntoView({ block: 'center' });
+      const span = [...document.querySelectorAll(`.page[data-page-number="${n}"] .textLayer span`)].find((x) => x.textContent.includes(label));
+      let lr = null;
+      if (span) { const i = span.textContent.indexOf(label), r = document.createRange();
+        r.setStart(span.firstChild, i); r.setEnd(span.firstChild, i + label.length); lr = r.getBoundingClientRect(); }
+      const r = el.getBoundingClientRect();
+      // the hyperref link of the key: the exact box of the rendered number
+      const link = document.querySelector(`.page[data-page-number="${n}"] .annotationLayer a[href$="#${dest}"]`);
+      const lk = link && link.parentElement.getBoundingClientRect();
+      return { stale: el.dataset.stale, svg: !!el.querySelector('svg'), label: el.getAttribute('aria-label'),
+               icon: [r.left, r.top, r.right, r.bottom].map(Math.round), text: lr && [lr.left, lr.top, lr.right, lr.bottom].map(Math.round),
+               link: lk && [lk.left, lk.top, lk.right, lk.bottom].map(Math.round),
+               // superscript-like: at the right of the label, its bottom at or above the label text's vertical middle
+               right: !!lk && r.left >= lk.right - 1 && r.left <= lr.right + 4,
+               above: !!lr && r.bottom <= (lr.top + lr.bottom) / 2 + 0.5 && r.bottom >= lr.top - 2 };
+    }, [pdfIconSel(g.page, '[data-verdict="grounded"]'), g.page, g.label, g.dest]);
+    check('grounding: a grounded citation shows a green shield (inline SVG) at the top right of its label in the PDF (at the build\'s citation mark)',
+      gi && gi.right && gi.above && gi.svg && gi.stale === 'false' && /grounded/.test(gi.label), JSON.stringify(gi));
+    await page.hover(pdfIconSel(g.page, '[data-verdict="grounded"]'));
+    await page.waitForSelector('#gr-pop:not([hidden])', { timeout: 3000 }).catch(() => {});
+    const pop = await page.textContent('#gr-pop');
+    check('grounding: hovering the icon opens a popover with the verdict, the claim, the quote with its page and the date',
+      /^Grounded/.test(pop) && pop.includes('Claim:') && pop.includes(g.quote) && pop.includes(`(p. ${g.quotePage})`) && pop.includes('Checked '), pop.slice(0, 160));
+    await page.mouse.move(2, 2);
+    await page.waitForSelector('#gr-pop', { state: 'hidden', timeout: 3000 }).catch(() => {});
+    await toPageG(g.stalePage);
+    await page.waitForSelector(pdfIconSel(g.stalePage, '.gr-stale'), { timeout: 5000 }).catch(() => {});
+    const st = await page.evaluate((sel) => {
+      const el = document.querySelector(sel);
+      if (!el) return null;
+      const probe = document.createElement('span'); probe.style.color = 'var(--gr-stale)'; document.body.append(probe);
+      const want = getComputedStyle(probe).color; probe.remove();
+      el.focus();
+      return { grey: getComputedStyle(el).color === want, verdict: el.dataset.verdict, pop: document.getElementById('gr-pop').textContent };
+    }, pdfIconSel(g.stalePage, '.gr-stale'));
+    check('grounding: a stale record is greyed and its popover (on focus) says the claim changed',
+      st && st.grey && st.verdict === 'partial' && /Claim changed since the check/.test(st.pop), JSON.stringify(st));
+    await page.evaluate(() => document.activeElement.blur());
+    const edMark = async (file) => {
+      await page.evaluate((f) => window.reviewDesk.openFile(f), file);
+      await page.waitForFunction((f) => window.reviewDesk.S.current === f, file);
+      return page.evaluate(() => {
+        const { cm } = window.reviewDesk;
+        return cm.getAllMarks().filter((m) => m.type === 'bookmark' && m.replacedWith && m.replacedWith.classList.contains('gr-mark'))
+          .map((m) => { const at = m.find(); return { verdict: m.replacedWith.dataset.verdict, stale: m.replacedWith.dataset.stale,
+            before: cm.getRange({ line: at.line, ch: 0 }, at), shown: !!m.replacedWith.offsetParent, svg: !!m.replacedWith.querySelector('svg') }; });
+      });
+    };
+    const em = await edMark(g.file), es = await edMark(g.staleFile);
+    check('grounding: the editor shows the same icons right after the \\cite (the stale one greyed)',
+      em.length === 1 && em[0].verdict === 'grounded' && em[0].before.endsWith('\\cite{knuth84}') && em[0].shown && em[0].svg &&
+      es.length === 1 && es[0].stale === 'true', JSON.stringify([em, es]));
+    await page.click('#grounding-toggle');
+    const off = await page.evaluate(() => ({ n: document.querySelectorAll('.gr-pdf, .CodeMirror .gr-mark').length,
+      pressed: document.getElementById('grounding-toggle').getAttribute('aria-pressed'), kept: localStorage.getItem('rd-grounding') }));
+    await page.click('#grounding-toggle');
+    const on = await page.evaluate(() => document.querySelectorAll('.gr-pdf, .CodeMirror .gr-mark').length);
+    check('grounding: the toolbar toggle hides and shows the icons and is remembered', off.n === 0 && off.pressed === 'false' &&
+      off.kept === 'off' && on > 0, JSON.stringify([off, on]));
+    await shot('13-grounding');
+    // live: a grounding run rewrites cited_papers/grounding.json; the icons follow without a reload or republish
+    const gfile = path.join(args.source, args.prefix, 'cited_papers', 'grounding.json');
+    const gtext = fs.readFileSync(gfile, 'utf8');
+    const gdata = JSON.parse(gtext);
+    gdata.citations.find((c) => c.file === g.file).verdict = 'ungrounded';
+    fs.writeFileSync(gfile, JSON.stringify(gdata, null, 2));
+    await toPageG(g.page);
+    const liveOk = await page.waitForSelector(pdfIconSel(g.page, '[data-verdict="ungrounded"]'), { timeout: 15000 }).then(() => true, () => false);
+    const liveEd = (await edMark(g.file)).map((m) => m.verdict);
+    fs.writeFileSync(gfile, gtext);
+    const liveBack = await page.waitForSelector(pdfIconSel(g.page, '[data-verdict="grounded"]'), { timeout: 15000 }).then(() => true, () => false);
+    check('grounding: a rewritten grounding.json shows in the PDF and the editor within seconds, without a reload or republish',
+      liveOk && liveEd.join() === 'ungrounded' && liveBack, JSON.stringify([liveOk, liveEd, liveBack]));
+    // exact places only (grounding.py find_cite): the file edited on disk so the record's anchor is
+    // gone and its key is cited once elsewhere -> the editor icon right after that \cite (stale);
+    // the key cited twice -> no editor icon at all. The PDF keeps its own text's icon.
+    const srcFile = path.join(args.source, args.prefix, g.file);
+    const srcText = fs.readFileSync(srcFile, 'utf8');
+    const anchorG = gdata.citations.find((c) => c.file === g.file).anchor;
+    const gone = srcText.replace(anchorG, 'in the literate style');
+    const moved = gone.replace(/\n$/, '') + '\nLiterate programming came first~\\cite{knuth84}.\n';
+    const twice = moved + 'And again~\\cite{knuth84}.\n';
+    const edWait = async (want) => {
+      await page.waitForFunction((want) => {
+        const { cm, S } = window.reviewDesk;
+        const entry = S.docs.get(S.current);
+        if (!entry || entry.doc.getValue() !== want.text) return false;
+        const marks = cm.getAllMarks().filter((m) => m.type === 'bookmark' && m.replacedWith && m.replacedWith.classList.contains('gr-mark'));
+        return want.n === marks.length && (want.n === 0 || marks[0].replacedWith.dataset.stale === want.stale);
+      }, want, { timeout: 15000 }).catch(() => {});
+      return edMark(g.file);
+    };
+    await edMark(g.file);
+    fs.writeFileSync(srcFile, moved);
+    const em1 = await edWait({ text: moved, n: 1, stale: 'true' });
+    const want1 = moved.split('\n').length - 2;   // 0-based line of the new \cite
+    const at1 = await page.evaluate(() => { const m = window.reviewDesk.cm.getAllMarks().find((x) => x.replacedWith &&
+      x.replacedWith.classList.contains('gr-mark')); return m && m.find(); });
+    check('grounding: the sentence changed on disk, its key cited once elsewhere: the editor icon sits right after that \\cite, greyed as stale',
+      em1.length === 1 && em1[0].stale === 'true' && at1 && at1.line === want1 &&
+      em1[0].before === 'Literate programming came first~\\cite{knuth84}', JSON.stringify([em1, at1, want1]));
+    fs.writeFileSync(srcFile, twice);
+    const em2 = await edWait({ text: twice, n: 0 });
+    const pdfStill = await page.evaluate((sel) => !!document.querySelector(sel), pdfIconSel(g.page, '[data-verdict="grounded"]'));
+    check('grounding: the key cited twice in the file on disk: no editor icon (never a guessed place); the PDF keeps its own',
+      em2.length === 0 && pdfStill, JSON.stringify([em2, pdfStill]));
+    fs.writeFileSync(srcFile, srcText);
+    const em3 = await edWait({ text: srcText, n: 1, stale: 'false' });
+    check('grounding: the file restored on disk: the editor icon is back after the anchor\'s \\cite, not stale',
+      em3.length === 1 && em3[0].stale === 'false' && em3[0].before.endsWith(anchorG), JSON.stringify(em3));
+    // every icon at the top right of its own label: a key cited twice on a page and on a line,
+    // a key list, a \cite at the end of a rendered line and at the start of a source line
+    // the build checked every mark against the PDF's own word boxes (citemarks.py)
+    const marksFile = JSON.parse(fs.readFileSync(path.join(args.data, 'bundles', args.project,
+      fs.readFileSync(path.join(args.data, 'bundles', args.project, 'current'), 'utf8').trim(), 'citemarks.json'), 'utf8'));
+    const mc = marksFile.check || {};
+    check(`grounding: the build placed every citation mark at a label's end in the PDF (${mc.checked} checked)`,
+      mc.checked > 0 && mc.off === 0 && mc.unusual === 0, JSON.stringify(mc));
+    const placed = await checkPlacement(page);
+    const wrong = placed.filter((r) => !r.ok);
+    check(`grounding: every typeset citation of a record has its icon at the top right of its label (${placed.length} placed, ${placed.length - wrong.length} correct)`,
+      placed.length >= (g.placed || 1) && !wrong.length,
+      wrong.map((r) => `p${r.page} ${r.file}:${r.line} ${r.key}: ${r.why} ${JSON.stringify(r.icons)}`).join(' | '));
+  }
+
+  // -- comments tab: selecting a comment goes to its anchor ----------------------
+  await page.click('.tabs button[data-tab=plan]');
+  await page.fill('#filter', plan.nodeFilter);
+  await page.click(`.plan-row[data-id="${plan.node}"]`);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.nodeFile);
+  await page.fill('#filter', '');
+  await page.fill('#detail form.composer:not(.new-angle) textarea', 'A comment on the plan node.');
+  await page.click('#detail form.composer:not(.new-angle) button[type=submit]');
+  await page.waitForSelector('#detail .thread');
+  check('plan node comment added', true);
+  await page.click('.tabs button[data-tab=comments]');
+  await page.click(`.thread-row[data-id="${mine.id}"]`);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.hitlFile);
+  await page.waitForFunction((p) => window.reviewDesk.pdf.currentPage() === p, plan.clickPage);
+  s = await state();
+  check('selecting a comment goes to its anchor in source and PDF', s.line === plan.clickLine && s.hl[0] === plan.clickPage, `${s.file}:${s.line}, p${s.pdfPage}`);
+  check('comments tab lists the threads', (await page.locator('.thread-row').count()) >= 3, `${await page.locator('.thread-row').count()} rows`);
+  check('comments tab: an unanswered @claude thread carries the queued chip, an answered one none',
+    (await page.locator(`.thread-row[data-id="${mine.id}"] .chip.request`).count()) === 0 &&
+    (await page.locator('.thread-row .chip.request.queued').count()) >= 1);
+
+  // -- hitl item comment --------------------------------------------------------
+  await page.click('.tabs button[data-tab=hitl]');
+  await page.click(`.hitl-row[data-id="${plan.hitl}"]`);
+  await page.fill('#detail form.composer textarea', 'Agreed with the recommendation.');
+  await page.click('#detail form.composer button[type=submit]');
+  await page.waitForSelector('#detail .thread');
+  await page.click('#detail .thread button.quiet');
+  await page.waitForSelector('#detail .thread.resolved');
+  check('hitl item comment added and resolved', true);
+  // a reply being typed survives posting another comment (the panel is redrawn)
+  const replying = await page.getAttribute('#detail .thread', 'data-thread');
+  await page.fill(`#detail .thread[data-thread="${replying}"] textarea`, 'A reply in progress');
+  await page.fill('#detail > form.composer textarea', 'A second comment on the item.');
+  await page.click('#detail > form.composer button[type=submit]');
+  await page.waitForFunction(() => document.querySelectorAll('#detail .thread').length === 2);
+  const drafts = await page.$$eval('#detail textarea', (els) => els.map((e) => [e.closest('[data-thread]') ? e.closest('[data-thread]').dataset.thread : '', e.value]));
+  check('text typed in another box of the detail panel survives a post and refresh',
+    drafts.every(([id, v]) => v === (id === replying ? 'A reply in progress' : '')) && drafts.some(([id]) => id === replying), JSON.stringify(drafts));
+  await page.fill(`#detail .thread[data-thread="${replying}"] textarea`, '');
+
+  // -- hitl verdicts: approve, revise with feedback, withdraw ------------------------
+  if (plan.approve) {
+    const rows = () => page.$$eval('.hitl-row', (els) => els.map((e) => e.dataset.id));
+    const before = await rows();
+    await page.click(`.hitl-row[data-id="${plan.approve}"]`);
+    await page.click('#detail .verdict-box button.approve');
+    await page.waitForFunction((id) => !document.querySelector(`.hitl-row[data-id="${id}"]`), plan.approve);
+    await page.click(`.hitl-row[data-id="${plan.revise}"]`);
+    await page.click('#detail .verdict-box button.revise');
+    await page.waitForSelector('#detail .revise-form textarea:focus');
+    await page.keyboard.press('Escape');
+    const cancelled = await page.locator('#detail .revise-form').count() === 0;
+    await page.click('#detail .verdict-box button.revise');
+    await page.fill('#detail .revise-form textarea', 'Shorten the second paragraph.');
+    await page.click('#detail .revise-form button[type=submit]');
+    await page.waitForFunction((id) => !document.querySelector(`.hitl-row[data-id="${id}"]`), plan.revise);
+    const after = await rows();
+    const vq = JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString())
+      .filter((q) => q.verdict);
+    check('Approve and Revise (Esc cancels the box; feedback sent) land in the queue as verdicts',
+      cancelled && vq.some((q) => q.verdict === 'approve' && q.anchor.item === plan.approve) &&
+      vq.some((q) => q.verdict === 'revise' && q.anchor.item === plan.revise && q.text === 'Shorten the second paragraph.'), JSON.stringify(vq.map((q) => [q.verdict, q.anchor.item, q.text])));
+    check('a settled item drops out of the list and the next one moves up',
+      before.includes(plan.approve) && before.includes(plan.revise) && !after.includes(plan.approve) && !after.includes(plan.revise) &&
+      after.length === before.length - 2, `${before.join()} -> ${after.join()}`);
+    const rq = vq.find((q) => q.verdict === 'revise');
+    const shown = execFileSync(cli, ['--data', args.data, 'queue', 'show', args.project, rq.thread]).toString();
+    check('`queue show` prints the verdict and the item with its place',
+      shown.includes('verdict: revise by ' + args.user + ': Shorten the second paragraph.') && /where: sections\/intro\.tex:1-12 \(p 1\)/.test(shown), shown.slice(-300));
+    await page.check('#show-settled');
+    const badges = await page.evaluate(([a, r]) => [a, r].map((id) => {
+      const row = document.querySelector(`.hitl-row[data-id="${id}"]`);
+      return row ? (row.querySelector('.chip.verdict') || {}).textContent : null;
+    }), [plan.approve, plan.revise]);
+    check('"show settled" lists them with their badge', badges.join() === 'Approved,Revise requested', badges.join());
+    await page.click(`.hitl-row[data-id="${plan.approve}"]`);
+    await page.click('#detail .verdict-box button[aria-label="Withdraw the verdict on this item"]');
+    await page.waitForSelector('#detail .verdict-box button.approve');
+    await page.uncheck('#show-settled');
+    const back = await rows();
+    const left = JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString()).filter((q) => q.verdict);
+    check('a withdrawn verdict puts the item back in the list and takes it out of the queue',
+      back.includes(plan.approve) && !back.includes(plan.revise) && left.length === 1 && left[0].verdict === 'revise', back.join());
+  }
+
+  // -- angles -------------------------------------------------------------------
+  execFileSync(cli, ['--data', args.data, 'angles', 'add', args.project, plan.node,
+    'Group the methods by mechanism, not by date', '--outline', '1. gradient\n2. perturbation\n3. surrogates']);
+  await page.click('.tabs button[data-tab=plan]');
+  await page.fill('#filter', plan.nodeFilter);
+  await page.click(`.plan-row[data-id="${plan.node}"]`);
+  await page.fill('#filter', '');
+  await page.waitForSelector('#detail .angle');
+  await page.fill('#detail .new-angle input', 'Tell it as a history, oldest method first');
+  await page.click('#detail .new-angle button[type=submit]');
+  await page.waitForFunction(() => document.querySelectorAll('#detail .angle').length === 2);
+  await page.click('#detail .angle:nth-of-type(2) .link');
+  await page.fill('#detail .angle input[type=text]', 'Tell it as a short history, oldest method first');
+  await page.click('#detail .angle form button[type=submit]');
+  await page.waitForFunction(() => /short history/.test(document.querySelector('#detail').textContent));
+  await page.check('#detail .angle:nth-of-type(1) input[type=radio]');
+  await page.waitForSelector('#detail .angle.chosen');
+  const choices = JSON.parse(execFileSync(cli, ['--data', args.data, 'angles', 'choices', args.project, '--json']).toString());
+  const choice = choices.find((c) => c.unit === 'plan:' + plan.node);
+  check('angles: CLI proposal shown, own angle added and edited, choice recorded with author and time',
+    choice && choice.chosen_by === args.user && choice.proposed_by === 'Claude' && !!choice.time, choice && `${choice.chosen_by} chose "${choice.statement}"`);
+  await shot('5-angles');
+
+  // -- goal trees: the writing workflows' writing/<doc>/tree.json ----------------
+  if (plan.goalDoc) {
+    const gunit = `goal:${plan.goalDoc}:${plan.goalWaiting}`;
+    // what the workflow engine runs when a unit's angles are ready
+    const post = (statement, round, rank, ref) => execFileSync(cli, ['--data', args.data, 'angles', 'add', args.project, gunit, statement,
+      '--outline', 'Axis: tone\nForegrounds: the reason\nGives up: generality', '--round', String(round), '--rank', String(rank), '--ref', ref]).toString();
+    post('Point to the page: say the details follow on the next page', 1, 1, 'r1a');
+    post('List the details: name them in one sentence', 1, 2, 'r1b');
+    post('Page break as a pause: call the page break a pause before the details', 2, 2, 'r2b');
+    post('Page for the test: say the details sit on page two so a link can be checked', 2, 1, 'r2a');
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.waitForFunction((u) => !!window.reviewDesk.S.angles[u], gunit);
+    await page.click('.tabs button[data-tab=goals]');
+    await page.waitForSelector('.goal-row');
+    const goalRows = await page.locator(`.goal-row[data-doc="${plan.goalDoc}"]`).count();
+    check('goals tab lists the goal tree with unit, role, position and status', goalRows === plan.goalCount &&
+      /paragraph s\.g2 · elaboration · body · angles-proposed/.test(await page.textContent(`.goal-row[data-id="${plan.goalWaiting}"]`)),
+      `${goalRows} rows`);
+    await page.evaluate(() => window.reviewDesk.pdf.highlight([]));
+    await page.click(`.goal-row[data-doc="${plan.goalDoc}"][data-id="${plan.goalWritten}"]`);
+    await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.goalFile);
+    await page.waitForSelector('.hl');
+    s = await state();
+    check('a goal-tree node with text opens its source below the marker and its PDF place',
+      s.file === plan.goalFile && s.line === plan.goalLine && s.hl[0] === plan.goalPage, `${s.file}:${s.line}, p${s.hl[0]}`);
+    await page.click(`.goal-row[data-doc="${plan.goalDoc}"][data-id="${plan.goalWaiting}"]`);
+    await page.waitForSelector('#detail .angles > .angle');
+    const order = await page.$$eval('#detail .angles > .angle', (els) => els.map((e) => e.dataset.ref));
+    const earlier = await page.locator('#detail details.earlier .angle').count();
+    check('goal node shows its takeaway and the current round first, ranked; earlier rounds folded',
+      (await page.textContent('#detail .takeaway')) === plan.goalTakeaway && order.join() === 'r2a,r2b' && earlier === 2 &&
+      /Round 2 · variants of r1a/.test(await page.textContent('#detail .round-head')), `${order.join()} + ${earlier} earlier`);
+    await page.check('#detail .angles > .angle[data-ref="r2b"] input[type=radio]');
+    await page.waitForSelector('#detail .angle.chosen[data-ref="r2b"]');
+    await page.fill('#detail .new-angle input', 'Skip the pointer and start with the first detail');
+    await page.click('#detail .new-angle button[type=submit]');
+    await page.waitForFunction(() => document.querySelectorAll('#detail .angles > .angle').length === 3);
+    await page.click('#detail .angle[data-ref="r2b"] button.link');
+    await page.fill('#detail .angle form input[type=text]', 'Page break as a pause: call the page break a short pause');
+    await page.click('#detail .angle form button[type=submit]');
+    await page.waitForFunction(() => /short pause/.test(document.querySelector('#detail .angles').textContent));
+    await page.fill('#detail > form.composer textarea', 'like r2a but mention the PDF link');
+    await page.click('#detail > form.composer button[type=submit]');
+    await page.waitForSelector('#detail .thread');
+    const back = JSON.parse(execFileSync(cli, ['--data', args.data, 'angles', 'status', args.project, gunit, '--json']).toString()).units[0];
+    check('goal node: choice, edit and comment read back by `angles status` as the workflow reads them',
+      back.chosen && back.ref === 'r2b' && back.round === 2 && back.chosen_by === args.user && back.proposed_by === 'Claude' &&
+      back.edited === true && /short pause/.test(back.statement) && back.comments.length === 1 &&
+      back.comments[0].text === 'like r2a but mention the PDF link', JSON.stringify(back).slice(0, 160));
+    await shot('7-goal-tree');
+    await page.click('.tabs button[data-tab=comments]');
+    const gthread = back.comments[0].id;
+    check('the goal-node comment is listed with its node', /Goal tree paper/.test(await page.textContent(`.thread-row[data-id="${gthread}"]`)));
+    // a node with no text yet: opens where it will go and says so
+    await page.click('.tabs button[data-tab=goals]');
+    await page.click(`.goal-row[data-doc="${plan.goalDoc}"][data-id="${plan.goalUnwritten}"]`);
+    await page.waitForSelector('#detail .notice');
+    await page.waitForFunction((l) => window.reviewDesk.cm.getCursor('from').line + 1 === l, plan.goalUnwrittenLine, { timeout: 5000 }).catch(() => {});
+    s = await state();
+    const notice = await page.textContent('#detail .notice');
+    check('an unwritten goal node opens its place in the file and shows a notice',
+      s.file === plan.goalFile && s.line === plan.goalUnwrittenLine && /^Not written yet \(status: goal set\); it will go in sections\/method\.tex/.test(notice),
+      `${s.file}:${s.line} "${notice}"`);
+  }
+
+  // status marks: the plan pane's status icons in the editor gutter and the PDF margin (statusmarks.js)
+  if (plan.goalDoc) {
+    await page.evaluate((f) => window.reviewDesk.openFile(f), plan.nodeFile);
+    // the editor lines (1-based) of the gutter marks, with their class and text
+    const gutterMarks = () => page.evaluate(() => {
+      const { cm } = window.reviewDesk, out = [];
+      for (let i = 0; i < cm.lineCount(); i++) {
+        const m = (cm.lineInfo(i).gutterMarkers || {})['rd-status'];
+        if (m) for (const x of m.marks) out.push({ line: i + 1, kind: x.sel.kind, id: x.sel.id, cls: m.className, text: m.textContent });
+      }
+      return out;
+    });
+    // a PDF mark and the text-layer line it should sit beside, in window coordinates
+    const pdfMark = (kind, id, pageNo, words) => page.evaluate(([kind, id, pageNo, words]) => {
+      const el = document.querySelector(`.page[data-page-number="${pageNo}"] .status-mark[data-kind="${kind}"][data-id="${id}"]`);
+      if (!el) return null;
+      const span = [...document.querySelectorAll(`.page[data-page-number="${pageNo}"] .textLayer span`)].find((s) => s.textContent.includes(words));
+      const r = el.getBoundingClientRect(), t = span ? span.getBoundingClientRect() : null;
+      const bars = [...el.closest('.page').querySelectorAll('.change-bar')].map((b) => b.getBoundingClientRect().left);
+      return { text: el.textContent, cls: el.className, label: el.getAttribute('aria-label'), left: r.left, right: r.right, top: r.top, bottom: r.bottom,
+               textLeft: t && t.left, textMid: t && (t.top + t.bottom) / 2, clearOfBars: bars.every((x) => r.right <= x) };
+    }, [kind, id, pageNo, words]);
+    const toPage = async (n) => {
+      await page.evaluate((n) => window.reviewDesk.pdf.scrollTo(n, 0), n);
+      await page.waitForSelector(`.page[data-page-number="${n}"][data-loaded]`, { timeout: 60000 });
+    };
+    await toPage(plan.nodePage);
+    await page.waitForSelector(`.status-mark[data-kind="plan"][data-id="${plan.node}"]`);
+    const nodeLine = await page.evaluate((id) => window.reviewDesk.S.plan.nodes[id].source.line, plan.node);
+    let gm = await gutterMarks();
+    const pg = gm.find((m) => m.kind === 'plan' && m.id === plan.node);
+    check('status marks: the plan node shows its status icon (done: green tick) in the editor gutter at its line',
+      pg && pg.line === nodeLine && pg.text === '✓' && /st-done/.test(pg.cls), JSON.stringify(pg));
+    const pm = await pdfMark('plan', plan.node, plan.nodePage, plan.nodeFilter);
+    check('status marks: the same icon in the PDF margin, just left of the node\'s heading and level with it, clear of the change bars',
+      pm && pm.text === '✓' && /st-done/.test(pm.cls) && pm.right < pm.textLeft && pm.textLeft - pm.right < 60 &&
+      pm.top <= pm.textMid && pm.bottom >= pm.textMid && pm.clearOfBars && /^Plan node 2\.1 Details · done/.test(pm.label), JSON.stringify(pm));
+    const gg = gm.find((m) => m.kind === 'goal' && m.id === plan.goalWritten);
+    await toPage(plan.goalPage);
+    const gp = await pdfMark('goal', plan.goalWritten, plan.goalPage, 'The method has one step');
+    check('status marks: a goal-tree node shows its icon at its marker line in the gutter and beside its first text line in the PDF',
+      gg && gg.line === plan.goalLine - 1 && gp && gp.right < gp.textLeft && gp.top <= gp.textMid && gp.bottom >= gp.textMid,
+      JSON.stringify([gg, gp]));
+    // a click selects the node and keeps the layout: hidden panes stay hidden
+    const panes = () => page.$$eval('#panes > .pane', (els) => els.filter((e) => !e.hidden).map((e) => e.dataset.pane).join());
+    await page.click('.pane-toggle[data-pane="side"]');
+    const before = await panes();
+    await toPage(plan.nodePage);
+    await page.click(`.page[data-page-number="${plan.nodePage}"] .status-mark[data-kind="plan"][data-id="${plan.node}"]`);
+    await page.waitForFunction((id) => { const s = window.reviewDesk.S.selected; return s && s.kind === 'plan' && s.id === id; }, plan.node);
+    const afterPdf = await panes();
+    await page.click('.pane-toggle[data-pane="pdf"]');
+    const noPdf = await panes();
+    await page.click(`.CodeMirror .rd-status-mark[data-kind="goal"][data-id="${plan.goalWritten}"]`);
+    await page.waitForFunction((id) => { const s = window.reviewDesk.S.selected; return s && s.kind === 'goal' && s.id === id; }, plan.goalWritten);
+    await page.waitForTimeout(200);
+    const afterGutter = await panes();
+    const focusable = await page.evaluate(() => { const b = document.querySelector('#pdf .status-mark'); return !!b && b.tagName === 'BUTTON' && b.tabIndex === 0; });
+    await page.click('.pane-toggle[data-pane="pdf"]');
+    await page.click('.pane-toggle[data-pane="side"]');
+    check('status marks: clicking a mark (PDF or gutter) selects its node and keeps the layout; the PDF marks are focusable buttons',
+      before === 'plan,editor,pdf' && afterPdf === before && noPdf === 'plan,editor' && afterGutter === noPdf && focusable,
+      `${before} | ${afterPdf} | ${noPdf} | ${afterGutter}`);
+    // the toolbar toggle hides them (remembered) and shows them again
+    await page.click('#status-marks');
+    gm = await gutterMarks();
+    const off = { pressed: await page.getAttribute('#status-marks', 'aria-pressed'), pdf: await page.locator('.status-mark').count(), gutter: gm.length,
+                  stored: await page.evaluate(() => localStorage.getItem('rd-status-marks')) };
+    await page.click('#status-marks');
+    await page.waitForSelector(`.status-mark[data-kind="plan"][data-id="${plan.node}"]`);
+    const on = { pressed: await page.getAttribute('#status-marks', 'aria-pressed'), gutter: (await gutterMarks()).length };
+    check('status marks: the toolbar toggle hides them in the gutter and the PDF (remembered) and shows them again',
+      off.pressed === 'false' && off.pdf === 0 && off.gutter === 0 && off.stored === 'off' && on.pressed === 'true' && on.gutter > 0,
+      JSON.stringify([off, on]));
+    await shot('12-status-marks');
+  }
+
+  // status edit: a right-click on a mark opens the status menu; a pick goes through the plans
+  // tool (run.sh gives the server a throwaway copy of the plan dir) and the roll-up shows at once
+  if (plan.goalDoc) {
+    const node = '01-intro-contribution', parent = '01-intro', file = 'sections/intro.tex';
+    await page.click('.tabs button[data-tab=plan]');
+    await page.evaluate((f) => window.reviewDesk.openFile(f), file);
+    await page.evaluate(() => window.reviewDesk.pdf.scrollTo(1, 0));
+    const markSel = `.page[data-page-number="1"] .status-mark[data-kind="plan"][data-id="${node}"]`;
+    await page.waitForSelector(markSel, { timeout: 60000 });
+    await page.click(markSel, { button: 'right' });
+    await page.waitForSelector('.status-menu');
+    const menu = await page.evaluate(() => ({ items: [...document.querySelectorAll('.status-menu-item')].map((b) => b.dataset.status),
+      checked: (document.querySelector('.status-menu-item[aria-checked="true"]') || {}).dataset?.status,
+      focused: document.activeElement && document.activeElement.dataset.status }));
+    await page.keyboard.press('Escape');
+    const closed = await page.evaluate((s) => !document.querySelector('.status-menu') && document.activeElement === document.querySelector(s), markSel);
+    check('status edit: a right-click on a PDF mark opens the menu of the plan statuses (current one checked and focused); Esc closes it and gives the focus back',
+      menu.items.join() === 'live,trial,done,stale,draft,backlog,redo' && menu.checked === 'trial' && menu.focused === 'trial' && closed,
+      JSON.stringify([menu, closed]));
+    // the keyboard path: Shift+F10 on the focused mark, arrows, Enter
+    await page.focus(markSel);
+    await page.keyboard.press('Shift+F10');
+    await page.waitForSelector('.status-menu');
+    await page.keyboard.press('ArrowUp');     // trial -> live
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(([n, p]) => { const s = window.reviewDesk.S.plan.nodes; return s[n].status === 'live' && s[p].status === 'live'; }, [node, parent]);
+    await page.waitForSelector(`${markSel}.st-live`);
+    const after = await page.evaluate(([n, p, s]) => {
+      const { cm } = window.reviewDesk;
+      let gutter = null;
+      for (let i = 0; i < cm.lineCount(); i++) {
+        const m = (cm.lineInfo(i).gutterMarkers || {})['rd-status'];
+        if (m && m.marks.some((x) => x.sel.id === n)) gutter = { text: m.textContent, cls: m.className };
+      }
+      const row = (id) => { const el = document.querySelector(`.plan-row[data-id="${id}"] .status`); return el && el.textContent + ' ' + el.className; };
+      return { pdf: document.querySelector(s).textContent, gutter, node: row(n), parent: row(p) };
+    }, [node, parent, markSel]);
+    const plansDir = path.join(path.dirname(args.data), path.basename(args.data) + '-plans', 'paper');
+    const onDisk = (id, dir) => (fs.readFileSync(path.join(dir, id + '.md'), 'utf8').match(/^status: (\w+)/m) || [])[1];
+    const example = path.resolve(here, '..', '..', 'examples', 'paper-plans');
+    check('status edit: picking "live" from the keyboard updates the PDF mark, the gutter mark and the plan pane, with the parent rolled up from trial to live, in the throwaway plan dir only',
+      after.pdf === '●' && after.gutter && after.gutter.text === '●' && /st-live/.test(after.gutter.cls) &&
+      /^● .*st-live/.test(after.node) && /^● .*st-live/.test(after.parent) &&
+      onDisk(node, plansDir) === 'live' && onDisk(parent, plansDir) === 'live' && onDisk(node, example) === 'trial',
+      JSON.stringify(after));
+    // the plan pane's icon and the detail panel's chip open the same menu
+    await page.click(`.plan-row[data-id="${node}"] button.status-edit`);
+    const fromPane = await page.isVisible('.status-menu');
+    await page.keyboard.press('Escape');
+    const selected = await page.evaluate(() => window.reviewDesk.S.selected);
+    check('status edit: the plan pane\'s status icon opens the menu without selecting the row',
+      fromPane && !(selected && selected.id === node && selected.kind === 'plan'), JSON.stringify(selected));
+  }
+
+  // -- edit and save ------------------------------------------------------------
+  await page.click('.tabs button[data-tab=comments]');
+  await page.click(`.thread-row[data-id="${mine.id}"]`);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.hitlFile);
+  await page.evaluate(() => { const { cm } = window.reviewDesk; cm.setCursor({ line: 0, ch: 0 }); cm.focus(); });
+  await page.keyboard.type('% review desk e2e edit');
+  await page.keyboard.press('Enter');
+  check('typing marks the file as unsaved; there is no Save button (Ctrl+S saves)',
+    (await page.textContent('#file-state')) === 'unsaved changes (Ctrl+S saves)' && !(await page.$('#save')));
+  // a save writes the file into the source working tree (run.sh's throwaway clone): no commit, no branch
+  const gitSrc = (...a) => execFileSync('git', ['-C', args.source, ...a]).toString().trim();
+  const srcFile = path.join(args.source, args.prefix || '', plan.hitlFile);
+  const refsBefore = gitSrc('for-each-ref', '--format=%(refname) %(objectname)');
+  await page.keyboard.press('Control+s');            // the editor has focus
+  await page.waitForFunction(() => /Saved .* to the working tree/.test(document.getElementById('message').textContent));
+  s = await state();
+  check('after saving, the page says the PDF is older than the source', s.stale, await page.textContent('#stale'));
+  const onDisk = fs.readFileSync(srcFile, 'utf8');
+  const st = gitSrc('status', '--porcelain', '--', path.join(args.prefix || '', plan.hitlFile));
+  check('the save is in the source working tree, uncommitted, with no new commit or branch',
+    onDisk.startsWith('% review desk e2e edit\n') && st.startsWith('M') &&
+    gitSrc('for-each-ref', '--format=%(refname) %(objectname)') === refsBefore, st);
+  // the editor shows the file as it is on disk: a change made there (an agent, another editor) shows without a reload,
+  // with the cursor kept
+  await page.evaluate(() => window.reviewDesk.cm.setCursor({ line: 1, ch: 2 }));
+  fs.writeFileSync(srcFile, onDisk + '% written on disk by an agent\n');
+  const shown = await page.waitForFunction(() => /% written on disk by an agent\n?$/.test(window.reviewDesk.cm.getValue()),
+    null, { timeout: 15000 }).then(() => true, () => false);
+  const afterDisk = await page.evaluate(() => ({ cur: window.reviewDesk.cm.getCursor(), state: document.getElementById('file-state').textContent }));
+  fs.writeFileSync(srcFile, onDisk);
+  const diskBack = await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, onDisk, { timeout: 15000 }).then(() => true, () => false);
+  check('a change made on disk shows in the open editor without a reload, not as unsaved edits, and back again',
+    shown && diskBack && afterDisk.cur.line === 1 && afterDisk.cur.ch === 2 && !/unsaved/.test(afterDisk.state), JSON.stringify([shown, diskBack, afterDisk]));
+  // a change made on disk over unsaved edits (VS Code, Claude) is never overwritten, in the editor or on disk: a notice, then 409
+  await page.evaluate(() => { const { cm } = window.reviewDesk; cm.replaceRange(' x', { line: 0, ch: cm.getLine(0).length }); });
+  fs.writeFileSync(srcFile, onDisk + '% changed on disk by another editor\n');
+  const notice = await page.waitForFunction(() => /changed on disk while you have unsaved edits/.test(document.getElementById('message').textContent),
+    null, { timeout: 15000 }).then(() => true, () => false);
+  const keptEdit = await page.evaluate(() => / x$/.test(window.reviewDesk.cm.getLine(0)) && !/changed on disk by another editor/.test(window.reviewDesk.cm.getValue()));
+  check('a change made on disk over unsaved edits keeps the edits and says so', notice && keptEdit, JSON.stringify([notice, keptEdit]));
+  expect409 = true;
+  await page.evaluate(() => { document.getElementById('message').textContent = ''; window.reviewDesk.cm.focus(); });
+  await page.keyboard.press('Control+s');
+  await page.waitForFunction(() => /changed on the server since you opened it/.test(document.getElementById('message').textContent), null, { timeout: 5000 }).catch(() => {});
+  expect409 = false;
+  const keptOnDisk = fs.readFileSync(srcFile, 'utf8');
+  check('a save over a change made on disk since opening is refused (409) and writes nothing',
+    /changed on the server since you opened it/.test(await page.textContent('#message')) &&
+    keptOnDisk === onDisk + '% changed on disk by another editor\n', await page.textContent('#message'));
+  fs.writeFileSync(srcFile, onDisk);                 // put the disk back and drop the edit: in step again
+  await page.evaluate(() => window.reviewDesk.cm.undo());
+  // forward search still lands on the same PDF place although every line moved down by one
+  const at2 = await page.evaluate(async (line) => {
+    const { cm } = window.reviewDesk;
+    cm.scrollIntoView({ line, ch: 0 }, 200);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const c = cm.charCoords({ line, ch: 3 }, 'window');
+    return { x: c.left + 2, y: (c.top + c.bottom) / 2 };
+  }, plan.clickLine);
+  await page.evaluate(() => window.reviewDesk.pdf.highlight([]));
+  await page.mouse.click(at2.x, at2.y);
+  await page.waitForFunction((l) => (window.reviewDesk.pdf.rects || []).some((r) => r.line === l), plan.clickLine);
+  s = await state();
+  check('forward search follows the edit (line moved by one, same PDF place)', s.line === plan.clickLine + 1 && s.hl[0] === plan.clickPage, `line ${s.line} -> p${s.hl[0]}`);
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.waitForTimeout(800);
+  const moved = await page.evaluate((id) => window.reviewDesk.S.threads.find((t) => t.id === id).at, mine.id);
+  check('the source comment followed its text after the edit', moved.line === plan.clickLine + 1 && moved.status === 'moved', JSON.stringify(moved));
+  await shot('6-edit-saved');
+
+  // -- header: the PDF's build facts behind an (i) button, on hover and on keyboard focus --
+  {
+    const tip = () => page.evaluate(() => { const t = document.getElementById('bundle-tip');
+      return { shown: getComputedStyle(t).display !== 'none', text: t.textContent }; });
+    const hidden = await tip();
+    await page.hover('#bundle-facts');
+    const hovered = await tip();
+    await page.mouse.move(5, 500);
+    const away = await tip();
+    await page.focus('#bundle-facts');
+    const focused = await tip();
+    const described = await page.getAttribute('#bundle-facts', 'aria-describedby');
+    await page.evaluate(() => document.activeElement.blur());
+    const info = await page.textContent('#bundle-info');
+    check('the build facts are behind the (i) button: shown on hover and on focus, not in the header text',
+      !hidden.shown && hovered.shown && !away.shown && focused.shown && described === 'bundle-tip' &&
+      /PDF built .* from [0-9a-f]{8}/.test(hovered.text) && !/PDF built/.test(info), `${JSON.stringify(hovered)} | ${info}`);
+  }
+
+  // -- compile: rebuild from the saved edits, in the background, keeping the place --
+  if (plan.compile) {
+    const before = await page.evaluate(() => ({ bundle: window.reviewDesk.S.manifest.bundle_id, page: window.reviewDesk.pdf.currentPage() }));
+    const lineBefore = (await state()).line;
+    check('the Compile button is offered', await page.isVisible('#compile'));
+    await page.click('#compile');
+    await page.waitForFunction(() => /Compiling|Compiled/.test(document.getElementById('build-status').textContent));
+    const shown = await page.textContent('#build-status');
+    check('compiling shows the running build and who started it', shown.includes(args.user), shown);
+    await page.waitForFunction((b) => window.reviewDesk.S.manifest.bundle_id !== b, before.bundle, { timeout: 180000 });
+    await page.waitForFunction(() => /up to date/.test(document.getElementById('message').textContent), null, { timeout: 60000 });
+    await page.waitForSelector('.page[data-loaded]', { timeout: 60000 });
+    s = await state();
+    const after = await page.evaluate(() => ({ page: window.reviewDesk.pdf.currentPage(), changed: window.reviewDesk.S.repo.changed }));
+    check('after Compile: new PDF loaded, the stale-PDF notice cleared, same file, line and PDF page',
+      !s.stale && after.changed.length === 0 && s.file === plan.hitlFile && s.line === lineBefore && after.page === before.page,
+      `${s.file}:${s.line}, p${after.page}, ${await page.textContent('#build-status')} | ${await page.textContent('#message')}`);
+    await page.click('#build-status');
+    check('the build log opens from the status', await page.isVisible('#build-dialog') && /Started by/.test(await page.textContent('#build-summary')));
+    await page.click('#build-close');
+    // a chapter compile that runs as a full one (compile.py reads the reason from the publish log):
+    // the last build shown as such a running build; the next poll brings the real state back
+    await page.route('**/api/p/*/status', async (route) => {
+      const res = await route.fetch(), body = await res.json();
+      const b = body.compile.build;
+      body.compile.build = Object.assign({}, b, { state: 'running', chapter: 'sections/intro.tex', elapsed: 3, started_at: Date.now() / 1000,
+        full_build: '1 citation (e2efull) new since the last full build' });
+      await route.fulfill({ response: res, json: body });
+    });
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.waitForFunction(() => /Full compile/.test(document.getElementById('build-status').textContent), null, { timeout: 5000 }).catch(() => {});
+    const full = await page.evaluate(() => { const st = document.getElementById('build-status');
+      return { text: st.textContent, title: st.title, icon: !!st.querySelector('.full-icon svg') }; });
+    await page.unroute('**/api/p/*/status');
+    await page.waitForFunction(() => !/Full compile/.test(document.getElementById('build-status').textContent), null, { timeout: 8000 }).catch(() => {});
+    check('a chapter compile running as a full one shows an hourglass, "Full compile (bib/cites changed)" and the reason on hover',
+      full.icon && full.text.startsWith('Full compile (bib/cites changed)') && full.text.includes(args.user) &&
+      full.title.includes('1 citation (e2efull) new since the last full build') &&
+      /^Compiled/.test(await page.textContent('#build-status')), `${JSON.stringify(full)} | then ${await page.textContent('#build-status')}`);
+    await page.click('#build-status');
+    await page.click('#build-close');
+    // the edit is in the new bundle: the line map is the identity again and forward search still lands
+    await page.evaluate(() => window.reviewDesk.pdf.highlight([]));
+    await page.evaluate(async (line) => {
+      const { cm } = window.reviewDesk;
+      cm.scrollIntoView({ line, ch: 0 }, 200);
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    }, plan.clickLine);
+    const at3 = await page.evaluate((line) => { const c = window.reviewDesk.cm.charCoords({ line, ch: 3 }, 'window');
+      return { x: c.left + 2, y: (c.top + c.bottom) / 2 }; }, plan.clickLine);
+    await page.mouse.click(at3.x, at3.y);
+    await page.waitForFunction((l) => (window.reviewDesk.pdf.rects || []).some((r) => r.line === l), plan.clickLine + 1);
+    check('forward search works on the compiled edit (new line numbers in the index)', (await state()).hl[0] === plan.clickPage);
+    await shot('9-compiled');
+  }
+
+  // commit: a hunk committed from the editor's change view into the source repository
+  // (a throwaway clone made by run.sh, with one uncommitted line) -> its mark goes, no publish
+  if (args.source && args.project === 'paper') {
+    const srcGit = (...a) => execFileSync('git', ['-C', args.source, ...a]).toString().trim();
+    const headBefore = srcGit('rev-parse', 'HEAD');
+    await page.evaluate((f) => window.reviewDesk.openFile(f), plan.otherFile);
+    await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.otherFile);
+    const at = await page.evaluate(() => {
+      const { cm } = window.reviewDesk; let n = -1;
+      cm.eachLine((l) => { if (l.text.includes('e2e: a line to commit')) n = cm.getLineNumber(l); });
+      return n;
+    });
+    const markAt = (line) => page.evaluate((l) => ((window.reviewDesk.cm.lineInfo(l).gutterMarkers || {})['rd-diff'] || {}).className || '', line);
+    await page.waitForFunction((l) => ((window.reviewDesk.cm.lineInfo(l).gutterMarkers || {})['rd-diff'] || {}).className, at, { timeout: 5000 }).catch(() => {});
+    const before = await markAt(at);
+    await page.evaluate((l) => window.reviewDesk.diff.gutter.toggleAt(l), at);
+    await page.click('.CodeMirror .rd-diff-view .rd-commit-hunk');
+    const prefill = await page.inputValue('.CodeMirror .rd-commit-message');
+    await page.keyboard.press('Escape');
+    const escaped = await page.evaluate(() => !document.querySelector('.CodeMirror .rd-commit-message') && !!document.querySelector('.CodeMirror .rd-diff-view'));
+    check('Commit opens a message field prefilled with file and line; Esc cancels it and keeps the change open',
+      /added/.test(before) && prefill === `Review desk: ${plan.otherFile}:${at + 1}` && escaped, `${before} | ${prefill} | ${escaped}`);
+    await page.click('.CodeMirror .rd-diff-view .rd-commit-hunk');
+    await page.fill('.CodeMirror .rd-commit-message', 'E2E: commit the appended line');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => /Committed [0-9a-f]{7}/.test((document.querySelector('.CodeMirror .rd-commit-status') || {}).textContent || ''),
+      null, { timeout: 10000 }).catch(() => {});
+    const said = await page.evaluate(() => (document.querySelector('.CodeMirror .rd-commit-status') || {}).textContent || '');
+    await page.waitForFunction((l) => !((window.reviewDesk.cm.lineInfo(l).gutterMarkers || {})['rd-diff']), at, { timeout: 8000 }).catch(() => {});
+    const after = await markAt(at);
+    const head = srcGit('rev-parse', 'HEAD');
+    check('the hunk is committed in the source repository with the edited message, and its mark goes without a publish',
+      head !== headBefore && said === `Committed ${head.slice(0, 7)}` && !after &&
+      srcGit('log', '-1', '--format=%s') === 'E2E: commit the appended line' &&
+      srcGit('show', '--name-only', '--format=', 'HEAD') === `examples/paper/${plan.otherFile}` &&
+      !srcGit('status', '--porcelain', '--', `examples/paper/${plan.otherFile}`), `${said} | mark ${after || 'gone'} | ${head.slice(0, 7)}`);
+  }
+
+  // -- a comment whose text is deleted (orphaned) has no dot in the gutter ------------
+  const saveNow = async () => {
+    await page.evaluate(() => { document.getElementById('message').textContent = ''; window.reviewDesk.cm.focus(); });
+    await page.keyboard.press('Control+s');
+    await page.waitForFunction(() => /Saved .* to the working tree/.test(document.getElementById('message').textContent));
+  };
+  await page.evaluate((f) => window.reviewDesk.openFile(f), plan.otherFile);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.otherFile);
+  await page.evaluate(() => { const { cm } = window.reviewDesk; cm.replaceRange('% qq zz 4711 orphan me\n', { line: 0, ch: 0 }); cm.setSelection({ line: 0, ch: 0 }, { line: 0, ch: 5 }); });
+  await saveNow();
+  // diff gutter: a saved edit of a file that is no place of the selected item shows against HEAD
+  await page.waitForFunction(() => ((window.reviewDesk.cm.lineInfo(0).gutterMarkers || {})['rd-diff'] || {}).className,
+    null, { timeout: 5000 }).catch(() => {});
+  const headMark = await page.evaluate(() => {
+    const { cm, diff } = window.reviewDesk;
+    const m = (cm.lineInfo(0).gutterMarkers || {})['rd-diff'];
+    return m && { cls: m.className, base: diff.gutter.base };
+  });
+  await page.evaluate(() => window.reviewDesk.diff.gutter.toggleAt(0));
+  const headView = await page.evaluate(() => (document.querySelector('.CodeMirror .rd-diff-view') || {}).textContent || '');
+  await page.keyboard.press('Escape');
+  check('a saved edit shows as an added line against HEAD (green mark; the change names HEAD)',
+    !!headMark && /added/.test(headMark.cls) && headMark.base.startsWith('HEAD') && headView.includes('% qq zz 4711 orphan me'),
+    JSON.stringify(headMark));
+  if (args.source && args.project === 'paper') {
+    // a commit made outside the desk moves HEAD: the live poll refetches the change bars
+    const g = (...a) => execFileSync('git', ['-C', args.source, ...a]).toString().trim();
+    g('add', '--', `examples/paper/${plan.otherFile}`);
+    g('-c', 'user.name=E2E', '-c', 'user.email=e2e@example.invalid', 'commit', '-q', '-m', 'E2E: commit outside the desk');
+    const gone = await page.waitForFunction(() => !((window.reviewDesk.cm.lineInfo(0).gutterMarkers || {})['rd-diff']),
+      null, { timeout: 12000 }).then(() => true, () => false);
+    check('a commit made outside the desk clears its change marks within seconds, without a reload', gone);
+  }
+  await commentOnLine();   // selection comment
+  await page.fill('#detail textarea', 'Orphan check comment');
+  await page.click('#detail form.composer button[type=submit]');
+  await page.waitForSelector('#detail .thread');
+  const orphanDot = () => page.evaluate(() => { const t = window.reviewDesk.S.threads.find((x) => x.messages[0].text === 'Orphan check comment');
+    return t ? document.querySelectorAll(`.CodeMirror .rd-cmt[data-thread="${t.id}"]`).length && 1 : 0; });
+  const dotBefore = await orphanDot();
+  await page.evaluate(() => { const { cm } = window.reviewDesk; cm.replaceRange('', { line: 0, ch: 0 }, { line: 1, ch: 0 }); });
+  await saveNow();
+  await page.waitForFunction(() => !window.reviewDesk.S.threads.some((t) => t.messages[0].text === 'Orphan check comment'),
+    null, { timeout: 5000 }).catch(() => {});
+  const orphan = JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString())
+    .find((t) => t.messages[0].text === 'Orphan check comment');
+  check('a comment whose text was deleted is removed with it (kept in the store as removed, shown nowhere)',
+    dotBefore === 1 && orphan && orphan.status === 'removed' && orphan.removed_reason === 'its text was deleted' &&
+    await orphanDot() === 0 && await page.evaluate(() => !window.reviewDesk.S.threads.some((t) => t.messages[0].text === 'Orphan check comment')),
+    `${dotBefore} dot before, ${JSON.stringify(orphan && [orphan.status, orphan.removed_reason])}`);
+
+  // -- a reload comes back where the reader was: PDF page, open file and line --------
+  await page.click('.tabs button[data-tab=plan]');    // the tabs come back too; the checks below use the plan tab
+  const placeBefore = await page.evaluate(async (f) => {
+    const { pdf, openFile } = window.reviewDesk;
+    pdf.scrollTo(pdf.pages.length);
+    await openFile(f.file, { line: f.line });
+    return { page: pdf.currentPage() };
+  }, { file: plan.hitlFile, line: plan.hitlLine });
+  await page.reload();
+  await page.waitForSelector('.page[data-loaded]', { timeout: 60000 });
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.hitlFile, { timeout: 10000 }).catch(() => {});
+  await page.waitForFunction((n) => window.reviewDesk.pdf.currentPage() === n, placeBefore.page, { timeout: 10000 }).catch(() => {});
+  s = await state();
+  check('a reload restores the PDF page and the open file and line', placeBefore.page > 1 && s.pdfPage === placeBefore.page &&
+    s.file === plan.hitlFile && s.line === plan.hitlLine, `p${s.pdfPage} (was p${placeBefore.page}), ${s.file}:${s.line}`);
+
+  // -- reload keeps the session and the state ------------------------------------
+  await page.reload();
+  await page.waitForSelector('.plan-row');
+  check('a reload keeps the session', await page.isHidden('#login') && (await page.textContent('#user-name')) === args.user);
+
+  // -- dark theme: toggle, contrast, survives a reload, follows the system ---------
+  const look = () => page.evaluate(() => {
+    const css = (el, p) => getComputedStyle(el)[p];
+    const muted = document.querySelector('#bundle-info') || document.body;
+    return { theme: document.documentElement.dataset.theme || 'system', label: document.getElementById('theme').textContent,
+             bg: css(document.body, 'backgroundColor'), text: css(document.body, 'color'), panel: css(document.getElementById('left'), 'backgroundColor'),
+             muted: css(muted, 'color'), editor: css(document.querySelector('.CodeMirror'), 'backgroundColor'),
+             canvas: css(document.getElementById('pdf'), 'backgroundColor'),
+             page: css(document.querySelector('.page') || document.body, 'backgroundColor') };
+  });
+  const contrast = (a, b) => {
+    const lum = (c) => { const v = c.match(/\d+(\.\d+)?/g).slice(0, 3).map((x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; });
+      return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; };
+    const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05);
+  };
+  await page.waitForSelector('.page[data-loaded]', { timeout: 60000 });
+  const light = await look();
+  check('light theme by default is the original look', light.theme === 'system' && light.bg === 'rgb(246, 246, 244)' && light.editor === 'rgb(255, 255, 255)', light.bg);
+  await page.click('#theme');   // system -> light
+  await page.click('#theme');   // light -> dark
+  const dark = await look();
+  const ratios = [contrast(dark.text, dark.panel), contrast(dark.muted, dark.panel)];
+  check('the theme toggle switches to dark: background, editor and PDF canvas change, the page stays white',
+    dark.theme === 'dark' && dark.label === 'Theme: dark' && dark.bg !== light.bg && dark.editor !== light.editor &&
+    dark.canvas !== light.canvas && dark.page === 'rgb(255, 255, 255)', `${light.bg} -> ${dark.bg} ${JSON.stringify([light, dark])}`);
+  check('dark theme: body and muted text meet WCAG AA (4.5:1)', ratios.every((r) => r >= 4.5), ratios.map((r) => r.toFixed(2)).join(', '));
+  await page.reload();
+  await page.waitForSelector('.plan-row');
+  await page.waitForSelector('.page[data-loaded]', { timeout: 60000 });
+  const again = await look();
+  check('the dark choice survives a reload', again.theme === 'dark' && again.bg === dark.bg && again.label === 'Theme: dark', again.bg);
+  await page.fill('#filter', plan.nodeFilter);
+  await page.click(`.plan-row[data-id="${plan.node}"]`);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.nodeFile);
+  await page.waitForSelector('.hl');
+  await page.waitForSelector(`.page[data-page-number="${plan.nodePage}"][data-loaded]`, { timeout: 60000 });
+  await page.fill('#filter', '');
+  check('dark theme: the SyncTeX highlight is shown on the page', await hlVisible());
+  await shot('8-dark');
+  await page.click('#theme');   // dark -> system
+  await page.emulateMedia({ colorScheme: 'dark' });
+  const sysDark = await look();
+  await page.emulateMedia({ colorScheme: 'light' });
+  const sysLight = await look();
+  check('"system" follows prefers-color-scheme', sysDark.theme === 'system' && sysDark.bg === dark.bg && sysLight.bg === light.bg,
+    `${sysDark.bg} / ${sysLight.bg}`);
+  // show exactly the panes `want` with the toolbar toggles
+  const setPanes = async (pg, want) => {
+    for (const k of ['files', 'plan', 'editor', 'pdf', 'side']) {
+      const on = (await pg.getAttribute(`.pane-toggle[data-pane="${k}"]`, 'aria-pressed')) === 'true';
+      if (on !== want.includes(k)) await pg.click(`.pane-toggle[data-pane="${k}"]`);
+    }
+  };
+  // -- layout: pane toggles, close buttons, dividers, memory, linked panes --
+  const lay = () => page.evaluate(() => {
+    const ids = { files: 'files-pane', plan: 'left', editor: 'mid', pdf: 'right', side: 'side' };
+    const out = { shown: [], w: {}, pressed: {}, row: document.getElementById('panes').getBoundingClientRect().width };
+    for (const [k, id] of Object.entries(ids)) {
+      const el = document.getElementById(id), r = el.getBoundingClientRect();
+      if (!el.hidden && r.width > 0) out.shown.push(k);
+      out.w[k] = Math.round(r.width);
+      out.pressed[k] = document.querySelector(`.pane-toggle[data-pane="${k}"]`).getAttribute('aria-pressed') === 'true';
+    }
+    out.dividers = document.querySelectorAll('#panes > .vsplit').length;
+    out.sum = out.shown.reduce((sum, k) => sum + out.w[k], 0) + out.dividers * 5;
+    return out;
+  });
+  let L = await lay();
+  check('layout toolbar: a toggle per pane, pressed for the shown panes; the file explorer starts hidden',
+    L.shown.join() === 'plan,editor,pdf,side' && Object.entries(L.pressed).every(([k, v]) => v === L.shown.includes(k)) && L.dividers === 3,
+    L.shown.join());
+  const toggleNotes = [];
+  for (const k of ['plan', 'editor', 'pdf', 'side']) {
+    const before = await lay();
+    await page.click(`.pane-toggle[data-pane="${k}"]`);
+    const hid = await lay();
+    const ok1 = !hid.shown.includes(k) && !hid.pressed[k] && hid.shown.every((o) => hid.w[o] > before.w[o]) && Math.abs(hid.sum - hid.row) <= 2;
+    await page.click(`.pane-toggle[data-pane="${k}"]`);
+    const back = await lay();
+    const ok2 = back.shown.includes(k) && back.pressed[k] && Math.abs(back.w[k] - before.w[k]) <= 2;
+    if (!(ok1 && ok2)) toggleNotes.push(`${k}: ${JSON.stringify(hid.w)} / ${JSON.stringify(back.w)}`);
+  }
+  check('each pane hides and shows from the toolbar; the others take the freed space and give it back', !toggleNotes.length, toggleNotes.join(' | '));
+  await page.waitForTimeout(300);     // the PDF fits its width again after the last toggle
+  const pdfAt = await page.evaluate(() => { const { pdf } = window.reviewDesk; pdf.scrollTo(pdf.count, 20); return pdf.place(); });
+  await page.click('.pane-toggle[data-pane="pdf"]');
+  const pdfHidden = await page.evaluate(() => window.reviewDesk.pdf.place());
+  await page.click('.pane-toggle[data-pane="pdf"]');
+  await page.waitForTimeout(300);
+  const pdfBack = await page.evaluate(() => window.reviewDesk.pdf.place());
+  check('the PDF keeps its place while its pane is hidden', pdfAt.page > 1 && pdfHidden.page === pdfAt.page &&
+    pdfBack.page === pdfAt.page && Math.abs(pdfBack.offset - pdfAt.offset) < 2 && pdfBack.zoom === pdfAt.zoom, `${JSON.stringify(pdfAt)} -> ${JSON.stringify(pdfBack)}`);
+
+  // file explorer
+  await page.click('.pane-toggle[data-pane="files"]');
+  await page.waitForSelector('#file-tree .tree-file');
+  const tree = await page.evaluate(() => ({ files: [...document.querySelectorAll('#file-tree .tree-file')].map((b) => b.dataset.path),
+    marked: [...document.querySelectorAll('#file-tree [aria-current="true"]')].map((b) => b.dataset.path), total: window.reviewDesk.S.files.size }));
+  s = await state();
+  check('the file explorer lists the bundle\'s sources and marks the open file', tree.files.length === tree.total && tree.marked.join() === s.file,
+    `${tree.files.join(', ')}; marked ${tree.marked.join()}`);
+  await page.click(`#file-tree .tree-file[data-path="${plan.otherFile}"]`);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.otherFile);
+  const marked = await page.$$eval('#file-tree [aria-current="true"]', (els) => els.map((e) => e.dataset.path));
+  check('clicking a file in the explorer opens it in the editor and moves the mark', marked.join() === plan.otherFile, marked.join());
+  await page.focus('#file-tree .tree-dir');
+  await page.keyboard.press('Enter');
+  const folded = await page.evaluate(() => ({ open: document.querySelector('#file-tree .tree-dir').parentElement.open,
+    focus: document.activeElement.dataset.dir || null }));
+  await page.keyboard.press('Enter');
+  const unfolded = await page.evaluate(() => document.querySelector('#file-tree .tree-dir').parentElement.open);
+  check('a folder folds and unfolds from the keyboard and keeps the focus', folded.open === false && unfolded && !!folded.focus, JSON.stringify(folded));
+  await page.focus('.pane-toggle[data-pane="files"]');
+  await page.keyboard.press('Space');
+  L = await lay();
+  const ring = await page.evaluate(() => { const el = document.activeElement, cs = getComputedStyle(el);
+    return { pane: el.dataset.pane, outline: cs.outlineStyle, width: parseFloat(cs.outlineWidth) }; });
+  check('pane toggles work from the keyboard (aria-pressed follows) and show a focus ring',
+    !L.shown.includes('files') && !L.pressed.files && ring.pane === 'files' && ring.outline === 'solid' && ring.width >= 2, JSON.stringify(ring));
+
+  // close buttons
+  check('every pane header has a close button', (await page.locator('.pane .pane-close').count()) === 5);
+  await page.click('.pane-close[data-pane="side"]');
+  L = await lay();
+  const afterClose = await page.evaluate(() => ({ focus: document.activeElement.matches('.pane-toggle[data-pane="side"]'),
+    detail: document.getElementById('detail').parentElement.id }));
+  check('a close button hides its pane; focus goes to the pane\'s toggle; the detail panel moves under the plan tree',
+    !L.shown.includes('side') && !L.pressed.side && afterClose.focus && afterClose.detail === 'left' && Math.abs(L.sum - L.row) <= 2,
+    JSON.stringify(afterClose));
+  await page.click('.pane-close[data-pane="editor"]');
+  L = await lay();
+  check('the editor\'s close button hides it like the others', !L.shown.includes('editor') && L.shown.join() === 'plan,pdf');
+
+  // a toggle brings a pane back, and the shown panes fill the row
+  await page.click('.pane-toggle[data-pane="editor"]');
+  L = await lay();
+  check('a pane toggle shows the pane again and the shown panes fill the row',
+    L.shown.join() === 'plan,editor,pdf' && Math.abs(L.sum - L.row) <= 2, `${L.shown.join()} ${L.sum} vs ${L.row}`);
+
+  // dividers
+  L = await lay();
+  const bar = page.locator('#panes > .vsplit[data-left="editor"][data-right="pdf"]');
+  const bb = await bar.boundingBox();
+  await page.mouse.move(bb.x + bb.width / 2, bb.y + 300);
+  await page.mouse.down();
+  await page.mouse.move(bb.x + bb.width / 2 + 60, bb.y + 300, { steps: 4 });
+  await page.mouse.move(bb.x + bb.width / 2 + 120, bb.y + 300, { steps: 4 });
+  await page.mouse.up();
+  const dragged = await lay();
+  check('dragging a divider resizes the two panes beside it, and only them',
+    Math.abs(dragged.w.editor - L.w.editor - 120) <= 3 && Math.abs(L.w.pdf - dragged.w.pdf - 120) <= 3 && Math.abs(dragged.w.plan - L.w.plan) <= 1,
+    `editor ${L.w.editor} -> ${dragged.w.editor}, pdf ${L.w.pdf} -> ${dragged.w.pdf}`);
+  await bar.focus();
+  await page.keyboard.press('ArrowLeft');
+  const keyed = await lay();
+  check('a focused divider moves with the arrow keys', Math.abs(dragged.w.editor - keyed.w.editor - 24) <= 3 &&
+    (await bar.getAttribute('role')) === 'separator', `editor ${dragged.w.editor} -> ${keyed.w.editor}`);
+
+  // memory
+  const saved = await lay();
+  await page.reload();
+  await page.waitForSelector('.plan-row');
+  await page.waitForSelector('.page[data-loaded]', { timeout: 60000 });
+  const reloaded = await lay();
+  check('the layout survives a reload: panes and sizes',
+    reloaded.shown.join() === saved.shown.join() && saved.shown.join() === 'plan,editor,pdf' &&
+    ['plan', 'editor', 'pdf'].every((k) => Math.abs(reloaded.w[k] - saved.w[k]) <= 2),
+    `${reloaded.shown.join()} ${JSON.stringify(reloaded.w)} vs ${JSON.stringify(saved.w)}`);
+
+  // linked selection reopens the panes it needs
+  await page.click('.pane-close[data-pane="pdf"]');
+  await page.click('.pane-close[data-pane="editor"]');
+  await page.evaluate(() => window.reviewDesk.pdf.highlight([]));
+  await page.fill('#filter', plan.nodeFilter);
+  await page.click(`.plan-row[data-id="${plan.node}"]`);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.nodeFile);
+  await page.waitForFunction((p) => window.reviewDesk.pdf.currentPage() === p, plan.nodePage);
+  s = await state();
+  L = await lay();
+  check('a plan node reopens the hidden PDF pane at its synced place', L.shown.includes('pdf') && L.pressed.pdf &&
+    s.hl[0] === plan.nodePage && s.pdfPage === plan.nodePage && await hlVisible(), `${L.shown.join()}; p${s.pdfPage}, highlight p${s.hl[0]}`);
+  check('going to a plan node leaves a hidden editor hidden (the layout is the reviewer\'s)', !L.shown.includes('editor'), L.shown.join());
+  await page.fill('#filter', '');
+  await setPanes(page, ['pdf']);
+  await page.waitForTimeout(300);     // the wider PDF pane fits its width first (ResizeObserver)
+  const spot = await page.evaluate(({ file, line }) => {
+    const { S, pdf } = window.reviewDesk;
+    const r = S.sync.forward(file, line)[0];
+    pdf.scrollTo(r.page, r.y);
+    const p = pdf.pages[r.page - 1].el.getBoundingClientRect();
+    return { x: p.left + (r.x + Math.min(r.w, 40) / 2) * pdf.scale, y: p.top + (r.y + r.h / 2) * pdf.scale };
+  }, { file: plan.hitlFile, line: plan.clickLine });
+  await page.mouse.dblclick(spot.x, spot.y);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.hitlFile);
+  s = await state();
+  L = await lay();
+  check('a double-click in the PDF reopens the hidden editor at the source line', L.shown.join() === 'editor,pdf' &&
+    Math.abs(s.line - plan.clickLine - 1) <= 1, `${L.shown.join()}; ${s.file}:${s.line}`);
+  await commentOnLine();   // selection comment
+  L = await lay();
+  check('commenting on lines reopens the comments panel for the composer', L.shown.includes('side') &&
+    await page.evaluate(() => document.activeElement === document.querySelector('#detail textarea')));
+
+  // narrow screens
+  await setPanes(page, ['plan', 'editor', 'pdf']);
+  await page.setViewportSize({ width: 600, height: 900 });
+  const narrow = await page.evaluate(() => {
+    const r = (id) => document.getElementById(id).getBoundingClientRect();
+    const a = r('left'), b = r('mid'), c = r('right');
+    return { stacked: a.bottom <= b.top + 1 && b.bottom <= c.top + 1, full: Math.abs(b.width - document.getElementById('panes').clientWidth) <= 2,
+             dividers: [...document.querySelectorAll('#panes > .vsplit')].filter((d) => d.getBoundingClientRect().width > 0).length,
+             sideways: document.getElementById('layoutbar').scrollWidth > document.getElementById('layoutbar').clientWidth ||
+               document.getElementById('top').scrollWidth > document.getElementById('top').clientWidth };
+  });
+  check('narrow screens: the panes stack at full width, no dividers, toolbars wrap', narrow.stacked && narrow.full && narrow.dividers === 0 && !narrow.sideways,
+    JSON.stringify(narrow));
+  await page.setViewportSize({ width: 1680, height: 1000 });
+
+  // dark theme: the toolbar takes the dark tokens and stays readable
+  await page.emulateMedia({ colorScheme: 'dark' });
+  const tb = await page.evaluate(() => {
+    const c = (el) => ({ fg: getComputedStyle(el).color, bg: getComputedStyle(el).backgroundColor });
+    return { on: c(document.querySelector('.pane-toggle[aria-pressed="true"]')), off: c(document.querySelector('.pane-toggle[aria-pressed="false"]')),
+             bar: getComputedStyle(document.getElementById('layoutbar')).backgroundColor,
+             panel: getComputedStyle(document.getElementById('mid')).backgroundColor };
+  });
+  await page.emulateMedia({ colorScheme: 'light' });
+  check('dark theme: the layout toolbar uses the dark colours; pressed and unpressed toggles meet 4.5:1',
+    tb.bar === tb.panel && tb.bar === dark.panel && contrast(tb.on.fg, tb.on.bg) >= 4.5 && contrast(tb.off.fg, tb.off.bg) >= 4.5,
+    `${contrast(tb.on.fg, tb.on.bg).toFixed(2)}, ${contrast(tb.off.fg, tb.off.bg).toFixed(2)}`);
+
+  // without localStorage (blocked site data): default layout, everything still works
+  const ctx2 = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+  await ctx2.addCookies(await context.cookies());
+  await ctx2.addInitScript(() => {
+    Object.defineProperty(window, 'localStorage', { configurable: true, get() { throw new DOMException('blocked', 'SecurityError'); } });
+  });
+  const p2 = await ctx2.newPage();
+  const errors2 = [];
+  p2.on('pageerror', (e) => errors2.push(String(e)));
+  await p2.goto(args.base + '/?project=' + args.project);
+  await p2.waitForSelector('.plan-row');
+  await p2.waitForSelector('.page[data-loaded]', { timeout: 60000 });
+  const shown2 = await p2.$$eval('#panes > .pane', (els) => els.filter((e) => !e.hidden).map((e) => e.dataset.pane).join());
+  const start2 = await p2.evaluate(() => ({ page: window.reviewDesk.pdf.currentPage(), file: window.reviewDesk.S.current }));
+  await setPanes(p2, ['pdf']);
+  const only2 = await p2.evaluate(() => document.getElementById('mid').hidden && !document.getElementById('right').hidden);
+  check('with localStorage blocked the page loads the default layout at the start of the PDF, and the pane toggles still work',
+    shown2 === 'plan,editor,pdf,side' && start2.page === 1 && !start2.file && only2 && !errors2.length,
+    `${shown2}; p${start2.page} ${start2.file}; ${errors2.join(' | ')}`);
+  await ctx2.close();
+
+  // -- a comment stays on its text through an edit on disk (the same words elsewhere never attract it) and goes when it is deleted --
+  {
+    const file = plan.hitlFile, srcPath = path.join(args.source, args.prefix || '', file);
+    const original = fs.readFileSync(srcPath, 'utf8');
+    const twin = 'twin words for the anchor check';
+    const withTwins = original + `% first ${twin}\n% second ${twin}\n`;
+    const line = withTwins.split('\n').length - 2;           // 1-based line of "% first ..."
+    await page.evaluate(async (f) => { const { S, openFile } = window.reviewDesk; await openFile(f, {});
+      const e = S.docs.get(f); if (e && e.dirty) e.doc.setValue(e.saved); }, file);
+    fs.writeFileSync(srcPath, withTwins);
+    await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, withTwins, { timeout: 15000 });
+    await page.evaluate(([l, n]) => { const { cm } = window.reviewDesk; cm.focus();
+      cm.setSelection({ line: l - 1, ch: 8 }, { line: l - 1, ch: 8 + n }); }, [line, twin.length]);
+    await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 });
+    await page.click('.sel-comment');
+    await page.fill('#detail textarea', 'Twin check: keep this on the first line.');
+    await page.click('#detail form.composer button[type=submit]');
+    await page.waitForSelector('#detail .thread');
+    const listed = () => JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString())
+      .find((t) => t.messages[0].text.startsWith('Twin check'));
+    const made = listed();
+    // an edit on disk inside the commented words: the comment stays on them, never on the same words on the next line
+    const reworded = `twin words, edited, for the anchor check`;
+    const edited = withTwins.replace(`% first ${twin}`, `% first ${reworded}`);
+    fs.writeFileSync(srcPath, edited);
+    await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, edited, { timeout: 15000 });
+    const id = made && made.id;
+    const marksOf = (i) => page.evaluate((i) => {
+      const els = [...document.querySelectorAll(`.CodeMirror .rd-cmt[data-thread="${i}"]`)];
+      const t = window.reviewDesk.S.threads.find((x) => x.id === i);
+      return { text: els.map((e) => e.textContent).join(''), at: t && t.at }; }, i);
+    await page.waitForFunction(([i, w]) => [...document.querySelectorAll(`.CodeMirror .rd-cmt[data-thread="${i}"]`)]
+      .map((e) => e.textContent).join('') === w, [id, reworded], { timeout: 15000 }).catch(() => {});
+    const kept = await marksOf(id);
+    const keptStored = listed();
+    check('a comment stays on its text when an edit on disk changes words inside it, and never jumps to the same text on the next line',
+      !!made && made.anchor.line === line && made.anchor.quote === twin && /^[0-9a-f]{40}$/.test(made.anchor.base || '') &&
+      kept.text === reworded && kept.at && kept.at.line === line && keptStored.status === 'open' && keptStored.anchor.quote === reworded,
+      JSON.stringify({ made: made && made.anchor.line, kept, stored: keptStored && [keptStored.status, keptStored.anchor.quote] }));
+    // all of its text deleted: the comment goes with it
+    const deleted = edited.replace(`% first ${reworded}`, '% first');
+    fs.writeFileSync(srcPath, deleted);
+    await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, deleted, { timeout: 15000 });
+    await page.waitForFunction((i) => !window.reviewDesk.S.threads.some((t) => t.id === i), id, { timeout: 15000 }).catch(() => {});
+    const got = await page.evaluate((i) => ({ listed: window.reviewDesk.S.threads.some((t) => t.id === i),
+      marks: document.querySelectorAll(`.CodeMirror [data-thread="${i}"]`).length,
+      pins: document.querySelectorAll(`.pin[data-thread="${i}"]`).length,
+      rows: document.querySelectorAll(`.thread-row[data-id="${i}"]`).length }), id);
+    const after = listed();
+    check('a comment goes with its text when an edit on disk deletes all of it',
+      !got.listed && got.marks === 0 && got.pins === 0 && got.rows === 0 &&
+      after.status === 'removed' && after.removed_reason === 'its text was deleted' && !!after.removed_at,
+      JSON.stringify({ got, after: after && [after.status, after.removed_reason] }));
+    // a comment from an editor copy that is not the saved file is refused (409), not guessed
+    await page.evaluate(([l]) => { const { cm } = window.reviewDesk; cm.replaceRange('x', { line: 0, ch: 0 }); cm.focus();
+      cm.setSelection({ line: l - 1, ch: 2 }, { line: l - 1, ch: 8 }); }, [line + 1]);
+    await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 });
+    await page.click('.sel-comment');
+    await page.fill('#detail textarea', 'Stale copy check.');
+    expect409 = true;
+    await page.click('#detail form.composer button[type=submit]');
+    await page.waitForFunction(() => /not the saved file/.test(document.getElementById('message').textContent), null, { timeout: 5000 }).catch(() => {});
+    expect409 = false;
+    check('a comment made on unsaved edits is refused with a message to save or reload',
+      /not the saved file/.test(await page.textContent('#message')) &&
+      !JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString())
+        .some((t) => t.messages[0].text.startsWith('Stale copy')), await page.textContent('#message'));
+    await page.evaluate((f) => { const e = window.reviewDesk.S.docs.get(f); e.doc.setValue(e.saved); }, file);
+    fs.writeFileSync(srcPath, original);
+    await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, original, { timeout: 15000 });
+  }
+
+  // the session ends (401): logging in again keeps the project and the unsaved edits
+  await page.evaluate(() => { const { cm } = window.reviewDesk; cm.replaceRange('% unsaved\n', { line: 0, ch: 0 }); });
+  const dirtyFile = (await state()).file;
+  expect401 = true;
+  await context.clearCookies();
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.waitForSelector('#login:not([hidden])');
+  await page.fill('#login-name', args.user);
+  await page.click('#login-form button[type=submit]');
+  await page.waitForSelector('#login', { state: 'hidden' });
+  await page.waitForTimeout(500);
+  expect401 = false;
+  const kept = await page.evaluate(() => { const { S, cm } = window.reviewDesk; const e = S.docs.get(S.current);
+    const out = { file: S.current, first: cm.getLine(0), dirty: !!(e && e.dirty) };
+    if (e) e.doc.setValue(e.saved);
+    return out; });
+  check('logging in again after the session ended keeps the open file and its unsaved edit', kept.file === dirtyFile && kept.first === '% unsaved' && kept.dirty,
+    JSON.stringify(kept));
+
+  // screenshot: the file explorer beside the review layout
+  await setPanes(page, ['plan', 'editor', 'pdf']);
+  await page.click('.pane-toggle[data-pane="files"]');
+  await page.click('.pane-toggle[data-pane="side"]');
+  await page.fill('#filter', plan.nodeFilter);
+  await page.click(`.plan-row[data-id="${plan.node}"]`);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.nodeFile);
+  await page.waitForSelector(`.page[data-page-number="${plan.nodePage}"][data-loaded]`, { timeout: 60000 });
+  await page.fill('#filter', '');
+  await shot('10-layout');
+  check('no errors in the browser console', errors.length === 0, errors.slice(0, 3).join(' | '));
+} catch (e) {
+  check('run completed', false, String(e.stack || e).split('\n').filter((l) => /Error|run.mjs/.test(l)).join(' @ '));
+  try { await shot('failure'); } catch (e2) { /* no page */ }
+  if (errors.length) results.push('console: ' + errors.slice(0, 5).join(' | '));
+}
+await browser.close();
+console.log(results.join('\n'));
+console.log(failed ? `${failed} check(s) FAILED` : `all ${results.length} checks passed (${args.browser})`);
+process.exit(failed ? 1 : 0);
