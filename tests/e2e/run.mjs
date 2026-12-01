@@ -438,11 +438,15 @@ try {
   }, [cmtSel, quoted.trim()]);
   check('comment marks: the commented text has a light blue highlight (no gutter circle)',
     hl.n >= 1 && hl.blue && hl.text.trim() === hl.quote && hl.dots === 0, JSON.stringify(hl));
+  const cmtPopShown = () => page.evaluate(() => !document.getElementById('cmt-pop').hidden);
   await page.hover(cmtSel);
-  await page.waitForSelector('#cmt-pop:not([hidden])', { timeout: 3000 }).catch(() => {});
+  const cmtEarly = await page.waitForTimeout(1000).then(cmtPopShown);
+  await page.waitForTimeout(1300);
+  const cmtLate = await cmtPopShown();
   const cpop = await page.textContent('#cmt-pop').catch(() => '');
-  check('comment marks: hovering the highlight shows the thread\'s messages', cpop.includes('Is this sentence needed here?') &&
-    cpop.includes('Test answer posted by the CLI'), cpop.slice(0, 160));
+  check('comment marks: holding the pointer on the highlight shows the thread\'s messages after 2 s, not at 1 s',
+    !cmtEarly && cmtLate && cpop.includes('Is this sentence needed here?') && cpop.includes('Test answer posted by the CLI'),
+    JSON.stringify({ cmtEarly, cmtLate, text: cpop.slice(0, 160) }));
   await page.evaluate(() => { window.reviewDesk.S.selected = null; window.reviewDesk.cm.setCursor({ line: 0, ch: 0 }); });
   await page.click(cmtSel);
   await page.waitForFunction((id) => (window.reviewDesk.S.selected || {}).id === id, mine.id, { timeout: 3000 }).catch(() => {});
@@ -462,7 +466,7 @@ try {
     res && res.hl === 0 && res.color === greyWant && res.shown && res.sameGlyph && !res.statusIcon, JSON.stringify([res, greyWant]));
   await page.evaluate(() => { window.reviewDesk.S.selected = null; window.reviewDesk.cm.setCursor({ line: 0, ch: 0 }); });
   await page.hover(iconSel);
-  await page.waitForSelector('#cmt-pop:not([hidden])', { timeout: 3000 }).catch(() => {});
+  await page.waitForSelector('#cmt-pop:not([hidden])', { timeout: 4000 }).catch(() => {});   // after the 2 s hover delay
   const rpop = await page.textContent('#cmt-pop').catch(() => '');
   await page.click(iconSel);
   await page.waitForFunction((id) => (window.reviewDesk.S.selected || {}).id === id, mine.id, { timeout: 3000 }).catch(() => {});
@@ -495,6 +499,25 @@ try {
   const off = await page.$eval(pinSel, (el) => !el.classList.contains('active') && getComputedStyle(el).color).catch(() => null);
   check('a click on a comment pin selects it (accent); a click elsewhere on the PDF turns it back to grey',
     on === true && off === greyWant, JSON.stringify({ on, off, greyWant }));
+  // a comment pin shows its comment in the popover after 2 s of hover (no native title), at once on keyboard focus
+  await page.mouse.move(2, 2);
+  await page.waitForTimeout(400);
+  await page.hover(pinSel);
+  const pinEarly = await page.waitForTimeout(1000).then(cmtPopShown);
+  await page.waitForTimeout(1300);
+  const pinLate = await cmtPopShown();
+  const pinPop = await page.textContent('#cmt-pop').catch(() => '');
+  const pinTitle = await page.$eval(pinSel, (el) => el.title).catch(() => null);
+  await page.mouse.move(2, 2);
+  await page.waitForFunction(() => document.getElementById('cmt-pop').hidden, null, { timeout: 2000 }).catch(() => {});
+  check('a comment pin shows its comment after 2 s of hover, not at 1 s, without a native title',
+    !pinEarly && pinLate && pinPop.includes('Is this sentence needed here?') && pinTitle === '', JSON.stringify({ pinEarly, pinLate, pinTitle, text: pinPop.slice(0, 120) }));
+  await page.$eval(pinSel, (el) => el.blur());
+  await page.keyboard.press('Shift');   // after a key press a programmatic focus is keyboard focus (:focus-visible)
+  await page.focus(pinSel);
+  const focusShown = await page.waitForTimeout(150).then(cmtPopShown);
+  await page.$eval(pinSel, (el) => el.blur());
+  check('keyboard focus on a comment pin shows its comment at once', focusShown, JSON.stringify({ focusShown }));
   await page.click(`#detail .thread[data-thread="${mine.id}"] button:has-text("Reopen")`);
   await page.waitForSelector(cmtSel, { timeout: 5000 }).catch(() => {});
   await page.mouse.move(2, 2);
@@ -713,17 +736,20 @@ try {
     await page.mouse.move(2, 2);
     await page.waitForSelector('#gr-pop', { state: 'hidden', timeout: 3000 }).catch(() => {});
     await toPageG(g.stalePage);
-    await page.waitForSelector(pdfIconSel(g.stalePage, '.gr-stale'), { timeout: 5000 }).catch(() => {});
+    const staleSel = pdfIconSel(g.stalePage, '.gr-unchecked[data-stale="true"]');
+    await page.waitForSelector(staleSel, { timeout: 5000 }).catch(() => {});
     const st = await page.evaluate((sel) => {
       const el = document.querySelector(sel);
       if (!el) return null;
-      const probe = document.createElement('span'); probe.style.color = 'var(--gr-stale)'; document.body.append(probe);
+      const probe = document.createElement('span'); probe.style.color = 'var(--gr-none)'; document.body.append(probe);
       const want = getComputedStyle(probe).color; probe.remove();
       el.focus();
-      return { grey: getComputedStyle(el).color === want, verdict: el.dataset.verdict, pop: document.getElementById('gr-pop').textContent };
-    }, pdfIconSel(g.stalePage, '.gr-stale'));
-    check('grounding: a stale record is greyed and its popover (on focus) says the claim changed',
-      st && st.grey && st.verdict === 'partial' && /Claim changed since the check/.test(st.pop), JSON.stringify(st));
+      return { grey: getComputedStyle(el).color === want, state: el.dataset.state, svg: !!el.querySelector('svg path[fill="none"]'),
+        pop: document.getElementById('gr-pop').textContent };
+    }, staleSel);
+    check('grounding: a record whose text changed shows a hollow grey "not checked" shield; its popover (on focus) gives the earlier verdict and quote',
+      st && st.grey && st.svg && st.state === 'unchecked' && /^Not checked/.test(st.pop) && /Not checked since the text changed/.test(st.pop) &&
+      /Earlier: Partly grounded/.test(st.pop) && /Earlier quote:/.test(st.pop) && /Ground this citation/.test(st.pop), JSON.stringify(st));
     await page.evaluate(() => document.activeElement.blur());
     const edMark = async (file) => {
       await page.evaluate((f) => window.reviewDesk.openFile(f), file);
@@ -731,14 +757,14 @@ try {
       return page.evaluate(() => {
         const { cm } = window.reviewDesk;
         return cm.getAllMarks().filter((m) => m.type === 'bookmark' && m.replacedWith && m.replacedWith.classList.contains('gr-mark'))
-          .map((m) => { const at = m.find(); return { verdict: m.replacedWith.dataset.verdict, stale: m.replacedWith.dataset.stale,
+          .map((m) => { const at = m.find(); return { verdict: m.replacedWith.dataset.verdict, stale: m.replacedWith.dataset.stale, state: m.replacedWith.dataset.state,
             before: cm.getRange({ line: at.line, ch: 0 }, at), shown: !!m.replacedWith.offsetParent, svg: !!m.replacedWith.querySelector('svg') }; });
       });
     };
     const em = await edMark(g.file), es = await edMark(g.staleFile);
-    check('grounding: the editor shows the same icons right after the \\cite (the stale one greyed)',
+    check('grounding: the editor shows the same icons right after the \\cite (the changed one not checked)',
       em.length === 1 && em[0].verdict === 'grounded' && em[0].before.endsWith('\\cite{knuth84}') && em[0].shown && em[0].svg &&
-      es.length === 1 && es[0].stale === 'true', JSON.stringify([em, es]));
+      es.length === 1 && es[0].state === 'unchecked' && es[0].stale === 'true', JSON.stringify([em, es]));
     await page.click('#grounding-toggle');
     const off = await page.evaluate(() => ({ n: document.querySelectorAll('.gr-pdf, .CodeMirror .gr-mark').length,
       pressed: document.getElementById('grounding-toggle').getAttribute('aria-pressed'), kept: localStorage.getItem('rd-grounding') }));
@@ -761,8 +787,9 @@ try {
     check('grounding: a rewritten grounding.json shows in the PDF and the editor within seconds, without a reload or republish',
       liveOk && liveEd.join() === 'ungrounded' && liveBack, JSON.stringify([liveOk, liveEd, liveBack]));
     // exact places only (grounding.py find_cite): the file edited on disk so the record's anchor is
-    // gone and its key is cited once elsewhere -> the editor icon right after that \cite (stale);
-    // the key cited twice -> no editor icon at all. The PDF keeps its own text's icon.
+    // gone and its key is cited once elsewhere -> right after that \cite a "not checked" icon with
+    // the earlier verdict; the key cited twice -> the record has no place: both \cites "not checked",
+    // without an earlier verdict. The PDF keeps its own text's icon.
     const srcFile = path.join(args.source, args.prefix, g.file);
     const srcText = fs.readFileSync(srcFile, 'utf8');
     const anchorG = gdata.citations.find((c) => c.file === g.file).anchor;
@@ -785,23 +812,23 @@ try {
     const want1 = moved.split('\n').length - 2;   // 0-based line of the new \cite
     const at1 = await page.evaluate(() => { const m = window.reviewDesk.cm.getAllMarks().find((x) => x.replacedWith &&
       x.replacedWith.classList.contains('gr-mark')); return m && m.find(); });
-    check('grounding: the sentence changed on disk, its key cited once elsewhere: the editor icon sits right after that \\cite, greyed as stale',
-      em1.length === 1 && em1[0].stale === 'true' && at1 && at1.line === want1 &&
+    check('grounding: the sentence changed on disk, its key cited once elsewhere: right after that \\cite a "not checked" icon with the earlier verdict',
+      em1.length === 1 && em1[0].state === 'unchecked' && em1[0].stale === 'true' && at1 && at1.line === want1 &&
       em1[0].before === 'Literate programming came first~\\cite{knuth84}', JSON.stringify([em1, at1, want1]));
     fs.writeFileSync(srcFile, twice);
-    const em2 = await edWait({ text: twice, n: 0 });
+    const em2 = await edWait({ text: twice, n: 2, stale: 'false' });
     const pdfStill = await page.evaluate((sel) => !!document.querySelector(sel), pdfIconSel(g.page, '[data-verdict="grounded"]'));
-    check('grounding: the key cited twice in the file on disk: no editor icon (never a guessed place); the PDF keeps its own',
-      em2.length === 0 && pdfStill, JSON.stringify([em2, pdfStill]));
+    check('grounding: the key cited twice in the file on disk: no verdict anywhere in the editor (never a guessed place), both \\cites not checked; the PDF keeps its own',
+      em2.length === 2 && em2.every((m) => m.state === 'unchecked' && m.stale === 'false') && pdfStill, JSON.stringify([em2, pdfStill]));
     fs.writeFileSync(srcFile, srcText);
     const em3 = await edWait({ text: srcText, n: 1, stale: 'false' });
-    check('grounding: the file restored on disk: the editor icon is back after the anchor\'s \\cite, not stale',
-      em3.length === 1 && em3[0].stale === 'false' && em3[0].before.endsWith(anchorG), JSON.stringify(em3));
+    check('grounding: the file restored on disk: the verdict icon is back after the anchor\'s \\cite',
+      em3.length === 1 && em3[0].state === 'checked' && em3[0].verdict === 'grounded' && em3[0].before.endsWith(anchorG), JSON.stringify(em3));
     // every icon at the top right of its own label: a key cited twice on a page and on a line,
     // a key list, a \cite at the end of a rendered line and at the start of a source line
     const placed = await checkPlacement(page);
     const wrong = placed.filter((r) => !r.ok);
-    check(`grounding: every typeset citation of a record has its icon at the top right of its label (${placed.length} placed, ${placed.length - wrong.length} correct)`,
+    check(`grounding: every typeset citation with an icon has it at the top right of its label (${placed.length} placed, ${placed.length - wrong.length} correct)`,
       placed.length >= (g.placed || 1) && !wrong.length,
       wrong.map((r) => `p${r.page} ${r.file}:${r.line} ${r.key}: ${r.why} ${JSON.stringify(r.icons)}`).join(' | '));
     // the example's one real record (its paper ships in cited_papers/): a green shield in the PDF and the editor
@@ -860,6 +887,74 @@ try {
         await fetch(`/api/p/${project}/comments/${id}/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ message }) });
       }, [args.project, redoThread, stored.messages[0].id]);
+    }
+    // a citation with no record: a hollow "not checked" shield in the PDF and the editor; its popover
+    // (after 2 s of hover) asks Claude to ground it. A placeholder \cite{todo...}: a dashed shield whose
+    // popover asks for suggestions first.
+    if (g.unchecked) {
+      const u = g.unchecked;
+      const queue = () => JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString());
+      const items = await page.evaluate(() => window.reviewDesk.grounding.unchecked.pdf);
+      const ui = items.find((i) => i.file === u.file && i.key === u.key && i.state === 'unchecked' && !i.previous && i.at.length);
+      const ti = items.find((i) => i.file === u.file && i.key === u.todo && i.state === 'placeholder' && i.at.length);
+      const uSel = ui && pdfIconSel(ui.at[0].page, `.gr-unchecked[data-id="${ui.ident}"]`);
+      const tSel = ti && pdfIconSel(ti.at[0].page, `.gr-placeholder[data-id="${ti.ident}"]`);
+      if (ui) await toPageG(ui.at[0].page);
+      if (ti) await toPageG(ti.at[0].page);
+      const inPdf = !!uSel && !!tSel && await page.waitForSelector(uSel, { timeout: 5000 }).then(() => true, () => false) &&
+        await page.waitForSelector(tSel, { timeout: 5000 }).then(() => true, () => false);
+      const ed = await edMark(u.file);
+      const edU = ed.filter((m) => m.state === 'unchecked' && m.before.endsWith(`\\cite{${u.key}}`) && m.svg);
+      const edT = ed.filter((m) => m.state === 'placeholder' && m.before.endsWith(`\\cite{${u.todo}}`) && m.svg);
+      check('grounding: a citation without a record shows the "not checked" icon and a \\cite{todo...} the placeholder icon, in the PDF and the editor',
+        inPdf && edU.length === 1 && edT.length === 1, JSON.stringify([!!ui, !!ti, inPdf, ed]));
+      if (ui) {
+        await toPageG(ui.at[0].page);
+        await page.evaluate((sel) => document.querySelector(sel).scrollIntoView({ block: 'center' }), uSel);
+        await page.mouse.move(2, 2);
+        await page.waitForSelector('#gr-pop', { state: 'hidden', timeout: 3000 }).catch(() => {});
+        await page.hover(uSel);
+        await page.waitForTimeout(1000);
+        const early = await page.isVisible('#gr-pop');
+        await page.waitForTimeout(1300);
+        const late = await page.isVisible('#gr-pop');
+        const upop = await page.textContent('#gr-pop');
+        check('grounding: a not-checked icon\'s popover appears only after 2 s of hover, with "Ground this citation"',
+          !early && late && /^Not checked/.test(upop) && /has not been grounded yet/.test(upop) &&
+          (await page.textContent('#gr-pop button.gr-ask')).trim() === 'Ground this citation', JSON.stringify([early, late, upop]));
+        await page.click('#gr-pop button.gr-ask');
+        await page.waitForSelector('#detail .thread', { timeout: 5000 }).catch(() => {});
+        const gq = queue().filter((q) => q.text === `Ground \\cite{${u.key}} here: check it against the sentence as it reads now, with the citation-grounding skill.`);
+        const gThread = gq.length === 1 && gq[0].thread;
+        await page.evaluate((sel) => document.querySelector(sel).focus(), uSel);
+        const gPending = await page.textContent('#gr-pop button.gr-ask').catch(() => '');
+        await page.click('#gr-pop button.gr-ask');
+        const gq2 = queue().filter((q) => q.thread === gThread);
+        check('grounding: "Ground this citation" queues one Claude chat on exactly that \\cite; while pending the button opens it instead',
+          gq.length === 1 && gq[0].anchor.file === u.file && gq[0].anchor.quote === `\\cite{${u.key}}` && /queued: open thread/.test(gPending) &&
+          gq2.length === 1 && await page.isVisible(`#detail .thread[data-thread="${gThread}"]`),
+          JSON.stringify([gq.map((q) => [q.anchor.file, q.anchor.quote]), gPending, gq2.length]));
+        await page.evaluate(() => document.activeElement && document.activeElement.blur());
+        if (ti) {
+          await page.evaluate((sel) => document.querySelector(sel).focus(), tSel);
+          const tpop = await page.textContent('#gr-pop');
+          const tBtn = await page.textContent('#gr-pop button.gr-ask').catch(() => '');
+          await page.click('#gr-pop button.gr-ask');
+          await page.waitForTimeout(300);
+          const sq = queue().filter((q) => /^Suggest citations for this sentence \(citation-grounding skill/.test(q.text || ''));
+          check('grounding: a placeholder\'s popover offers "Suggest citations", which queues a Claude chat on its \\cite asking for candidates first',
+            /^Placeholder/.test(tpop) && tBtn.trim() === 'Suggest citations' && sq.length === 1 && sq[0].anchor.quote === `\\cite{${u.todo}}`,
+            JSON.stringify([tpop, tBtn, sq.map((q) => q.anchor.quote)]));
+          await page.evaluate(() => document.activeElement && document.activeElement.blur());
+        }
+        // leave the later checks the comments they expect
+        await page.evaluate(async (project) => {
+          for (const t of window.reviewDesk.S.threads.filter((x) => x.claude_chat && x.grounding && x.messages.length === 1)) {
+            await fetch(`/api/p/${project}/comments/${t.id}/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ message: t.messages[0].id }) });
+          }
+        }, args.project);
+      }
     }
   }
 

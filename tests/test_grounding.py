@@ -209,6 +209,63 @@ class FindCiteTest(unittest.TestCase):
         self.assertEqual(self.place(REPORTED[0], later)[0], "b")
 
 
+class UncheckedTest(unittest.TestCase):
+    """Every live citation of the skill's commands shows its state: one item per key
+    that no record grounds as the text reads now (grounding.unchecked)."""
+
+    VARIANTS = ("Plain~\\cite{a1}, p~\\citep[see][p.~2]{b2}, t~\\citet{c3}, \\citealp{d4}, \\citealt*{e5},\n"
+                "\\parencite{f6}, \\textcite{g7}, \\autocite[p.~1]{h8} and \\footcite{i9}.\n"
+                "Not ours: \\nocite{n1} \\citeauthor{n2} \\mycite{n3}.\n")
+
+    def test_every_variant_and_every_key_of_a_list(self):
+        keys = [d["key"] for d in grounding.detect(self.VARIANTS)]
+        self.assertEqual(keys, ["a1", "b2", "c3", "d4", "e5", "f6", "g7", "h8", "i9"])
+        found = grounding.detect("Two~\\cite{x, y,z} here.\n")
+        self.assertEqual([(d["key"], d["cite"]["key_index"], d["cite"]["keys"]) for d in found],
+                         [("x", 0, ["x", "y", "z"]), ("y", 1, ["x", "y", "z"]), ("z", 2, ["x", "y", "z"])])
+        self.assertEqual({d["ch"] for d in found}, {len("Two~\\cite{x, y,z}")})
+
+    def test_commented_out_and_verbatim_cites_are_skipped(self):
+        text = "% old~\\cite{gone}\nLive~\\cite{kept} % and~\\cite{gone2}\n\\begin{verbatim}\n\\cite{v}\n\\end{verbatim}\n"
+        self.assertEqual([d["key"] for d in grounding.detect(text)], ["kept"])
+
+    def test_no_record_is_not_checked_and_todo_is_a_placeholder(self):
+        text = "A~\\cite{lap19} and~\\citep{todo-find,TODO2}.\n"
+        items = grounding.unchecked("s.tex", text, "sha1", [], "nth")
+        self.assertEqual([(i["key"], i["state"], i["line"], i["cite"]["nth"]) for i in items],
+                         [("lap19", "unchecked", 1, 0), ("todo-find", "placeholder", 1, 1), ("TODO2", "placeholder", 1, 1)])
+        self.assertEqual((items[0]["ident"], items[0]["sha"], "previous" in items[0]), ("s.tex:1:0:lap19", "sha1", False))
+
+    def test_fresh_record_hides_it_stale_one_becomes_previous(self):
+        files = {"sec/intro.tex": INTRO}
+        path = write(tempfile.mkdtemp(dir=self.tmp), [record(), record(id="y", key="a1", line=3, anchor="Two at once~\\citep[p.~3]{a1}",
+                                                                claim="Something else entirely.")])
+        data = grounding.load(path, files, files.get)
+        pdf = grounding.unchecked_pdf(data, list(files), files.get)
+        # lap19 on line 2: grounded as it reads (rule a, not stale): no item; a1: the claim changed
+        by = {(i["line"], i["key"]): i for i in pdf}
+        self.assertNotIn((2, "lap19"), by)
+        self.assertEqual(sorted(by), [(3, "a1"), (3, "b2"), (3, "lap19")])
+        prev = by[(3, "a1")]["previous"]
+        self.assertEqual((prev["id"], prev["verdict"], prev["quote"], prev["stale_reason"]),
+                         ("y", "grounded", "q", "claim changed since the check"))
+        self.assertNotIn("previous", by[(3, "b2")])
+        # the editor's side: the file on disk changed, the record placed by rule b: not checked, the record earlier
+        disk = INTRO.replace("Faults are found by their content", "Faults show up").replace("{b2,lap19}", "{b2}")
+        data["citations"] = [dict(c, editor=grounding.editor_place(c, disk, "s2")) for c in data["citations"]]
+        ed = {(i["line"], i["key"]): i for i in grounding.unchecked_editor(data, {"sec/intro.tex": (disk, "s2")})}
+        self.assertEqual(ed[(2, "lap19")]["previous"]["id"], "x")
+        self.assertEqual((ed[(2, "lap19")]["state"], ed[(2, "lap19")]["sha"], ed[(2, "lap19")]["ch"]),
+                         ("unchecked", "s2", len("Faults show up~\\cite{lap19}")))
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+
 class PublishTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -239,6 +296,15 @@ class PublishTest(unittest.TestCase):
         helpers.publish(self.project, self.data)
         data, manifest = self.published()
         self.assertEqual((data["citations"], manifest["grounding"]), ([], {"citations": 0, "stale": 0}))
+
+    def test_publish_lists_unchecked_citations_without_a_grounding_file(self):
+        helpers.write(os.path.join(self.top, "tex", "sec", "intro.tex"), INTRO)
+        git(self.top, "commit", "-qam", "cite")
+        helpers.publish(self.project, self.data)
+        data, _ = self.published()
+        self.assertEqual([(i["file"], i["line"], i["key"], i["state"]) for i in data["unchecked"]["pdf"]],
+                         [("sec/intro.tex", 2, "lap19", "unchecked"), ("sec/intro.tex", 3, "a1", "unchecked"),
+                          ("sec/intro.tex", 3, "b2", "unchecked"), ("sec/intro.tex", 3, "lap19", "unchecked")])
 
 
 class GoalRequestsTest(unittest.TestCase):

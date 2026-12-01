@@ -132,11 +132,13 @@ class App:
     def grounding_editor(self, project, stamp, data, files):
         """The editor's side: each record placed by the same rules in its file as it
         is on disk now (the text the editor shows), never mapped from the PDF's
-        sources. The stamp also changes when one of those files does."""
+        sources, and the citations of the .tex files on disk that no record grounds
+        as they read now (grounding.unchecked_editor). The stamp also changes when
+        one of those files does."""
         source = self.source(project)
-        if not source or not data["citations"]:
+        if not source:
             return stamp, data
-        names = sorted({c["file"] for c in data["citations"]} & set(files))
+        names = sorted({c["file"] for c in data["citations"]} & set(files) | {f for f in files if f.endswith(".tex")})
         disk = {name: source.read(name) for name in names}
         stamp = "{}:{}".format(stamp, repo.blob_sha("\n".join(
             "{} {}".format(name, disk[name][1]) for name in names).encode()))
@@ -148,7 +150,10 @@ class App:
                  if data_sha[0] is not None}
         cites = [dict(c, editor=grounding_mod.editor_place(c, texts.get(c["file"]), disk.get(c["file"], (None, None))[1]))
                  for c in data["citations"]]
-        out = (stamp, dict(data, citations=cites))
+        out = dict(data, citations=cites)
+        out["unchecked"] = dict(data.get("unchecked") or {"pdf": []}, editor=grounding_mod.unchecked_editor(
+            out, {name: (texts[name], disk[name][1]) for name in texts if name.endswith(".tex")}))
+        out = (stamp, out)
         with self.grounding_lock:
             self.grounding_live[project] = out
         return out
@@ -630,14 +635,51 @@ class Handler(BaseHTTPRequestHandler):
         return made
 
     def redo_grounding(self, project, directory, manifest, user):
-        """{"id": record id, "sha": the blob id of the file the page placed the record
-        in}: a Claude chat anchored on exactly that record's \\cite in the file on
-        disk (its `editor` place: the live \\cite on its line ending at its column),
-        asking for a new grounding check. A record with no place, or a file that
-        changed since the page placed it: 409, nothing guessed. While a request of an
-        earlier redo of the record is pending, that thread instead.
-        -> {"thread", "created"}"""
+        """Ask Claude about one citation: a Claude chat anchored on exactly its \\cite
+        in the file on disk. The body names the citation either
+          {"id": record id, "sha"}: a record's \\cite (its `editor` place), asking for
+            a new grounding check; or
+          {"file", "line", "nth", "key", "sha"}: the `nth` \\cite of the line holding
+            `key` (an unchecked item's place), asking to ground it, or for a
+            placeholder key (todo...), to suggest citations first;
+        `sha` the blob id of the text the page found it in, which must be the file on
+        disk now. No exact place, or a file changed since: 409, nothing guessed.
+        While a request of an earlier chat on the same citation is pending, that
+        thread instead. -> {"thread", "created"}"""
         body = self.read_json()
+        if body.get("id") is not None or "file" not in body:
+            return self.redo_record(project, directory, manifest, user, body)
+        try:
+            path, line, nth, key = str(body["file"]), int(body["line"]), int(body["nth"]), str(body["key"])
+        except (KeyError, TypeError, ValueError):
+            raise HttpError(400, "file, line, nth and key are required")
+        text, sha, _ = self.app.file_text(project, manifest, directory, path)
+        if str(body.get("sha") or "") != sha:
+            raise HttpError(409, "{} on disk is not the text this citation was found in: reload it (or rebuild) "
+                                 "and try again from the editor".format(path))
+        found = [d for d in grounding_mod.detect(text) if d["line"] == line and d["cite"]["nth"] == nth and d["key"] == key]
+        if len(found) != 1:
+            raise HttpError(409, "no \\cite of {} at {}:{} (citation {} of the line)".format(key, path, line, nth))
+        if grounding_mod.is_placeholder(key):
+            request = ("Suggest citations for this sentence (citation-grounding skill, add step: find candidates "
+                       "and ground them). List the candidates here and do not change the text until I choose one.")
+        else:
+            request = ("Ground \\cite{{{}}} here: check it against the sentence as it reads now, "
+                       "with the citation-grounding skill.").format(key)
+        made = self.cite_anchor(text, path, found[0])
+        st = store.Store(self.app.data_dir, project)
+        st.put_blob(text)
+        thread, created = st.redo_grounding(user.name, made, request, grounding_mod.ident(path, line, nth, key))
+        return self.send_json({"thread": thread, "created": created})
+
+    def cite_anchor(self, text, path, cite):
+        """The stored anchor of exactly one \\cite (start, end, line of live_cites/detect)."""
+        start, end = cite["start"], cite["end"]
+        line_start = text.rfind("\n", 0, start) + 1
+        return anchor.make(text, path, cite["line"], cite["line"], text[start:end], start - line_start)
+
+    def redo_record(self, project, directory, manifest, user, body):
+        """grounding/redo for a record ({"id", "sha"}): see redo_grounding."""
         record_id = str(body.get("id") or "")
         if not record_id:
             raise HttpError(400, "the record id is required")
@@ -655,9 +697,7 @@ class Handler(BaseHTTPRequestHandler):
         cites = [c for c in grounding_mod.live_cites(text) if c["line"] == place["line"] and c["ch"] == place["ch"]]
         if len(cites) != 1:
             raise HttpError(409, "no \\cite ends at {}:{} column {}".format(record["file"], place["line"], place["ch"]))
-        start, end = cites[0]["start"], cites[0]["end"]
-        line_start = text.rfind("\n", 0, start) + 1
-        made = anchor.make(text, record["file"], place["line"], place["line"], text[start:end], start - line_start)
+        made = self.cite_anchor(text, record["file"], cites[0])
         st = store.Store(self.app.data_dir, project)
         st.put_blob(text)
         request = ("Redo the grounding check of \\cite{{{}}} here (record {}): ground it again against the "

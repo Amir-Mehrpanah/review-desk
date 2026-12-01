@@ -1,15 +1,15 @@
 /* Citation grounding icons in the PDF and the editor, and their popover (js/grounding.js).
    Colours are tokens, with the same three theme blocks as app.css. */
 :root {
-  --gr-ok: #1d8a4a; --gr-partial: #d99a00; --gr-bad: #c62828; --gr-stale: #9a9a94;
+  --gr-ok: #1d8a4a; --gr-partial: #d99a00; --gr-bad: #c62828; --gr-stale: #9a9a94; --gr-none: #85857e;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --gr-ok: #4cc27c; --gr-partial: #f2c037; --gr-bad: #ff6b62; --gr-stale: #77776f;
+    --gr-ok: #4cc27c; --gr-partial: #f2c037; --gr-bad: #ff6b62; --gr-stale: #77776f; --gr-none: #a3a39b;
   }
 }
 :root[data-theme="dark"] {
-  --gr-ok: #4cc27c; --gr-partial: #f2c037; --gr-bad: #ff6b62; --gr-stale: #77776f;
+  --gr-ok: #4cc27c; --gr-partial: #f2c037; --gr-bad: #ff6b62; --gr-stale: #77776f; --gr-none: #a3a39b;
 }
 
 .gr-mark { display: inline-block; width: 13px; height: 13px; padding: 0; border: 0; background: none; cursor: help;
@@ -18,6 +18,7 @@
 .gr-grounded { color: var(--gr-ok); }
 .gr-partial { color: var(--gr-partial); }
 .gr-ungrounded, .gr-unavailable { color: var(--gr-bad); }
+.gr-unchecked, .gr-placeholder { color: var(--gr-none); }   /* not checked: hollow shield; placeholder: dashed, "?" */
 .gr-mark.gr-stale { color: var(--gr-stale); opacity: .75; }
 .gr-mark:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: 2px; }
 #pdf .gr-pdf { position: absolute; z-index: 6; margin: 0; filter: drop-shadow(0 0 1px #fff); }
@@ -31,6 +32,8 @@
 .gr-badge.gr-grounded { background: var(--gr-ok); color: var(--panel); }
 .gr-badge.gr-partial { background: var(--gr-partial); color: #1d1d1b; }
 .gr-badge.gr-ungrounded, .gr-badge.gr-unavailable { background: var(--gr-bad); color: var(--panel); }
+.gr-badge.gr-unchecked, .gr-badge.gr-placeholder { background: none; color: var(--text-2); border: 1px solid var(--gr-none); }
+.gr-earlier { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .gr-badge.gr-stale { background: var(--gr-stale); color: var(--panel); }
 .gr-stale-note { color: var(--warn); font-weight: 600; }
 .gr-accepted { font-weight: 600; }

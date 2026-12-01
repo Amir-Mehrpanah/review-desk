@@ -10,14 +10,20 @@
 // - Editor: a CodeMirror bookmark widget at the record's `editor` place (the server's,
 //   in the file on disk), right after its \cite. Nothing is searched for here.
 // Both places follow grounding.py's find_cite rules; a record with no place has no icon.
-// Green shield grounded, yellow warning partial, red danger ungrounded or unavailable;
-// a stale record (its claim changed since the check) is greyed. Holding the pointer on an
-// icon for DELAY ms (like citehover.js), keyboard focus or a click opens a popover with
-// verdict, claim, quote and page, explanation and date; it stays while the pointer or
-// focus is in it. Its "Redo check" button asks Claude to ground the citation again
-// (app.redo: a Claude chat on exactly the record's \cite in the file on disk, opened in
-// the comments pane); while such a request is pending the button opens that thread. A
-// toolbar toggle hides the icons; the choice is kept per browser (`rd-grounding`).
+// Green shield grounded, yellow warning partial, red danger ungrounded or unavailable,
+// drawn only where the record grounds the text as it reads now (rule a, claim unchanged).
+// Every other citation of the skill's commands (the server's `unchecked` lists, one item
+// per key, at the same exact places: "pdf" in the bundle's sources with `at`, "editor" in
+// the file on disk) gets a hollow grey shield, "not checked": no record, or the text
+// changed since the check (the earlier verdict shown as earlier); a placeholder key
+// (\cite{todo...}) a dashed shield with "?". Holding the pointer on an icon for DELAY ms
+// (like citehover.js) or keyboard focus opens a popover with verdict, claim, quote and
+// page, explanation and date; it stays while the pointer or focus is in it. Its button
+// asks Claude (app.redo: a Claude chat on exactly that \cite in the file on disk, opened
+// in the comments pane): "Redo check" for a record, "Ground this citation" for a not
+// checked one, "Suggest citations" for a placeholder; while such a request is pending
+// the button opens that thread. A toolbar toggle hides the icons; the choice is kept per
+// browser (`rd-grounding`).
 import { h } from './dom.js';
 
 const KEY = 'rd-grounding';
@@ -27,7 +33,15 @@ const VERDICT = {
   grounded: { label: 'Grounded', icon: 'shield' }, partial: { label: 'Partly grounded', icon: 'warning' },
   ungrounded: { label: 'Not grounded', icon: 'danger' }, unavailable: { label: 'Unavailable', icon: 'danger' },
 };
+const STATE = {
+  unchecked: { label: 'Not checked', icon: 'unchecked' }, placeholder: { label: 'Placeholder', icon: 'placeholder' },
+};
+const SHIELD = 'M12 2.9 4.9 5.6v5.5c0 4.6 3 8.5 7.1 9.8 4.1-1.3 7.1-5.2 7.1-9.8V5.6z';
 const PATHS = {
+  unchecked: `<path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" d="${SHIELD}"/>`,
+  placeholder: `<path fill="none" stroke="currentColor" stroke-width="2.2" stroke-dasharray="3.2 2.2" stroke-linejoin="round" d="${SHIELD}"/>` +
+               '<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M9.9 9.7a2.2 2.2 0 1 1 3.1 2c-.6.3-1 .8-1 1.4v.4M12 16.3v.1"/>',
+
   shield: '<path fill="currentColor" d="M12 2 4 5v6c0 5.2 3.4 9.6 8 11 4.6-1.4 8-5.8 8-11V5z"/>' +
           '<path fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="m8.2 12.2 2.6 2.6 5-5.4"/>',
   warning: '<path fill="currentColor" d="M12 2.5 1.5 21h21z"/>' +
@@ -44,6 +58,7 @@ export class Grounding {
   constructor(app) {
     this.app = app;
     this.cites = [];
+    this.unchecked = { pdf: [], editor: [] };
     this.marks = [];            // the editor's bookmarks
     this.pageSeq = new Map();   // per page, the latest drawPage (it awaits the page's links)
     this.on = true;
@@ -75,6 +90,7 @@ export class Grounding {
     if (seq !== this.seq) return;           // a later load is on its way
     this.stamp = data && data.stamp;
     this.cites = (data && data.citations) || [];
+    this.unchecked = { pdf: [], editor: [], ...((data && data.unchecked) || {}) };
     this.draw();
   }
 
@@ -88,11 +104,15 @@ export class Grounding {
 
   draw() { this.drawEditor(); this.drawPdf(); }
 
+  // c: a record (its verdict), or an unchecked item (c.state unchecked | placeholder)
   icon(c, tag, extra = {}) {
-    const v = VERDICT[c.verdict] || VERDICT.unavailable;
-    const el = h(tag, { class: `gr-mark gr-${c.verdict}${c.stale ? ' gr-stale' : ''}`, tabindex: '0',
-      'aria-label': `Citation ${c.key}: ${v.label.toLowerCase()}${c.accepted ? ' (accepted by ' + c.accepted.by + ')' : ''}${c.stale ? ` (${c.stale_reason || 'claim changed since the check'})` : ''}`,
-      dataset: { id: c.id || '', key: c.key, verdict: c.verdict, stale: c.stale ? 'true' : 'false' }, ...extra });
+    const v = STATE[c.state] || VERDICT[c.verdict] || VERDICT.unavailable;
+    const label = c.state === 'placeholder' ? 'placeholder: suggest citations first'
+      : c.state ? `not checked${c.previous ? ' since the text changed' : ''}`
+      : `${v.label.toLowerCase()}${c.accepted ? ' (accepted by ' + c.accepted.by + ')' : ''}`;
+    const el = h(tag, { class: `gr-mark gr-${c.state || c.verdict}`, tabindex: '0', 'aria-label': `Citation ${c.key}: ${label}`,
+      dataset: { id: c.state ? c.ident : (c.id || ''), key: c.key, state: c.state || 'checked', verdict: c.state ? '' : c.verdict,
+        stale: c.state && c.previous ? 'true' : 'false' }, ...extra });
     if (tag === 'button') el.type = 'button';
     el.innerHTML = svg(v.icon);
     el.addEventListener('mouseenter', () => {
@@ -118,9 +138,38 @@ export class Grounding {
   showPop(c, el) {
     clearTimeout(this.hideTimer);
     clearTimeout(this.showTimer);
+    this.pop.replaceChildren(...(c.state ? this.uncheckedBody(c) : this.recordBody(c)));
+    this.popFor = el;
+    this.pop.hidden = false;
+    for (const other of document.querySelectorAll('[aria-describedby="gr-pop"]')) other.removeAttribute('aria-describedby');
+    el.setAttribute('aria-describedby', 'gr-pop');
+    const r = el.getBoundingClientRect(), w = this.pop.offsetWidth, ht = this.pop.offsetHeight;
+    this.pop.style.left = Math.max(4, Math.min(r.left, window.innerWidth - w - 4)) + 'px';
+    this.pop.style.top = (r.bottom + ht + 6 < window.innerHeight ? r.bottom + 4 : Math.max(4, r.top - ht - 4)) + 'px';
+  }
+
+  // a not-checked citation (with the earlier check, if the text changed since) or a placeholder
+  uncheckedBody(c) {
+    const p = c.previous;
+    const head = h('div', { class: 'gr-head' }, h('span', { class: `gr-badge gr-${c.state}` }, STATE[c.state].label), ' ', h('code', {}, c.key));
+    if (c.state === 'placeholder') {
+      return [head, h('p', {}, 'A placeholder citation. Claude suggests candidates first; you choose one in the chat, then it is grounded.'),
+        this.askButton(c)];
+    }
+    const pv = p && (VERDICT[p.verdict] || VERDICT.unavailable);
+    return [head,
+      p ? h('p', { class: 'gr-stale-note' }, 'Not checked since the text changed') : h('p', {}, 'This citation has not been grounded yet.'),
+      p ? h('p', { class: 'gr-earlier' }, h('b', {}, 'Earlier: '), h('span', { class: `gr-badge gr-${p.verdict}` }, pv.label),
+        p.checked ? h('span', { class: 'muted' }, ` (checked ${p.checked})`) : null) : null,
+      p && p.quote ? h('p', { class: 'muted small' }, 'Earlier quote:') : null,
+      p && p.quote ? h('blockquote', { class: 'gr-quote' }, p.quote, p.page ? h('span', { class: 'muted' }, ` (p. ${p.page})`) : null) : null,
+      this.askButton(c)].filter(Boolean);
+  }
+
+  recordBody(c) {
     const v = VERDICT[c.verdict] || VERDICT.unavailable;
     const quote = c.quote ? h('blockquote', { class: 'gr-quote' }, c.quote, c.page ? h('span', { class: 'muted' }, ` (p. ${c.page})`) : null) : null;
-    this.pop.replaceChildren(...[
+    return [
       h('div', { class: 'gr-head' }, h('span', { class: `gr-badge gr-${c.verdict}${c.stale ? ' gr-stale' : ''}` }, v.label), ' ',
         h('code', {}, c.key)),
       c.stale ? h('p', { class: 'gr-stale-note' }, c.stale_reason === 'claim changed since the check' || !c.stale_reason
@@ -132,21 +181,38 @@ export class Grounding {
         (c.assessed ? ` (the check judged it ${VERDICT[c.assessed] ? VERDICT[c.assessed].label.toLowerCase() : c.assessed})` : '') + '.') : null,
       c.explanation ? h('p', {}, c.explanation) : null,
       c.checked ? h('p', { class: 'muted small' }, `Checked ${c.checked}`) : null,
-      this.redoButton(c)].filter(Boolean));
-    this.popFor = el;
-    this.pop.hidden = false;
-    for (const other of document.querySelectorAll('[aria-describedby="gr-pop"]')) other.removeAttribute('aria-describedby');
-    el.setAttribute('aria-describedby', 'gr-pop');
-    const r = el.getBoundingClientRect(), w = this.pop.offsetWidth, ht = this.pop.offsetHeight;
-    this.pop.style.left = Math.max(4, Math.min(r.left, window.innerWidth - w - 4)) + 'px';
-    this.pop.style.top = (r.bottom + ht + 6 < window.innerHeight ? r.bottom + 4 : Math.max(4, r.top - ht - 4)) + 'px';
+      this.redoButton(c)].filter(Boolean);
   }
 
-  // An open Claude chat of an earlier redo of record `c` whose request is queued or being
-  // worked on (the comments as last fetched), else null.
+  // An open Claude chat asked about `c` (a record: its id; an unchecked item: its ident)
+  // whose request is queued or being worked on (the comments as last fetched), else null.
   pendingRedo(c) {
-    return (this.app.S.threads || []).find((t) => c.id && t.grounding === c.id && t.claude_chat &&
+    const handle = c.state ? c.ident : c.id;
+    return (this.app.S.threads || []).find((t) => handle && t.grounding === handle && t.claude_chat &&
       t.status === 'open' && t.request) || null;
+  }
+
+  // "Ground this citation" / "Suggest citations" for an unchecked item: a Claude chat on
+  // exactly its \cite (the server checks that the file on disk is the text it was found in)
+  askButton(c) {
+    const pending = this.pendingRedo(c);
+    const suggest = c.state === 'placeholder';
+    const label = pending ? `${suggest ? 'Suggestions' : 'Grounding'} ${pending.request.state === 'working' ? 'in progress' : 'queued'}: open thread`
+      : suggest ? 'Suggest citations' : 'Ground this citation';
+    const b = h('button', { type: 'button', class: 'gr-redo gr-ask' + (pending ? ' pending' : ''),
+      title: pending ? 'Claude is already asked about this citation; open its thread'
+        : suggest ? 'Ask Claude to suggest citations for this sentence; the chat opens in the comments pane'
+          : 'Ask Claude to ground this citation; the request opens as a chat in the comments pane' });
+    b.innerHTML = svg(suggest ? 'placeholder' : 'unchecked').replace('width="100%" height="100%"', 'width="14" height="14"');
+    b.append(' ' + label);
+    b.addEventListener('click', async () => {
+      if (pending) { this.hidePop(); this.app.openThread(pending.id); return; }
+      b.disabled = true;
+      const out = await this.app.redo({ file: c.file, line: c.line, nth: c.cite.nth, key: c.key, sha: c.sha },
+        suggest ? `suggest citations for \\cite{${c.key}}` : `ground \\cite{${c.key}}`);
+      if (out) this.hidePop(); else b.disabled = false;
+    });
+    return b;
   }
 
   // "Redo check": a Claude chat on the record's \cite asking for a new check; disabled
@@ -167,7 +233,7 @@ export class Grounding {
     b.addEventListener('click', async () => {
       if (pending) { this.hidePop(); this.app.openThread(pending.id); return; }
       b.disabled = true;
-      const out = await this.app.redo(c);
+      const out = await this.app.redo({ id: c.id, sha: c.editor && c.editor.sha }, `redo the grounding check of \\cite{${c.key}}`);
       if (out) this.hidePop(); else b.disabled = false;
     });
     return b;
@@ -193,7 +259,9 @@ export class Grounding {
   // ---- editor ----
   // Exactly where the server placed the record in the file on disk (`editor`: line, ch
   // of the end of its \cite), and only while the editor holds exactly that file (the same
-  // blob, no unsaved edits); no place (rule c) or another text: no icon.
+  // blob, no unsaved edits); no place (rule c) or another text: no icon. A record shows its
+  // verdict only where it grounds the text as it reads now (rule a, not stale); the
+  // unchecked items of the file on disk (the earlier records among them) show "not checked".
   drawEditor() {
     const { cm, S } = this.app;
     for (const m of this.marks) m.clear();
@@ -203,9 +271,12 @@ export class Grounding {
     if (!entry || entry.dirty || cm.getDoc() !== entry.doc) return;
     for (const c of this.cites) {
       const e = c.editor;
-      if (c.file !== S.current || !e || e.line == null || e.sha !== entry.sha) continue;
-      const shown = { ...c, stale: e.stale, stale_reason: e.stale_reason };
-      this.marks.push(cm.setBookmark({ line: e.line - 1, ch: e.ch }, { widget: this.icon(shown, 'span', { role: 'img' }), insertLeft: true }));
+      if (c.file !== S.current || !e || e.line == null || e.sha !== entry.sha || e.rule !== 'a' || e.stale) continue;
+      this.marks.push(cm.setBookmark({ line: e.line - 1, ch: e.ch }, { widget: this.icon(c, 'span', { role: 'img' }), insertLeft: true }));
+    }
+    for (const u of this.unchecked.editor || []) {
+      if (u.file !== S.current || u.sha !== entry.sha) continue;
+      this.marks.push(cm.setBookmark({ line: u.line - 1, ch: u.ch }, { widget: this.icon(u, 'span', { role: 'img' }), insertLeft: true }));
     }
   }
 
@@ -214,6 +285,15 @@ export class Grounding {
     for (const old of this.app.pdf.el.querySelectorAll('.gr-pdf')) old.remove();
     if (!this.on) return;
     for (let n = 1; n <= this.app.pdf.count; n++) this.drawPage(n);
+  }
+
+  // What the PDF shows: [item, at] for every typeset position of a record that grounds its
+  // text as the build read it (rule a, not stale) and of every unchecked item of the bundle.
+  pdfItems() {
+    const out = [];
+    for (const c of this.cites) if (c.rule === 'a' && !c.stale) for (const at of c.at || []) out.push([c, at]);
+    for (const u of this.unchecked.pdf || []) for (const at of u.at || []) out.push([u, at]);
+    return out;
   }
 
   // page n's view box [x0, y0, x1, y1] in PDF points, cached per document
@@ -232,7 +312,7 @@ export class Grounding {
     const seq = (this.pageSeq.get(n) || 0) + 1;
     this.pageSeq.set(n, seq);
     const onPage = [];
-    if (this.on) for (const c of this.cites) for (const at of c.at || []) if (at.page === n) onPage.push([c, at]);
+    if (this.on) for (const [c, at] of this.pdfItems()) if (at.page === n) onPage.push([c, at]);
     const view = onPage.length ? await this.viewOf(n) : null;
     if (this.pageSeq.get(n) !== seq) return;      // a later draw of this page
     for (const old of pageEl.querySelectorAll('.gr-pdf')) old.remove();

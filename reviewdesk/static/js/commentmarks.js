@@ -1,8 +1,10 @@
 // Comment marks in the editor: the text an open source comment is anchored to gets a
 // light blue background (CodeMirror markText); a resolved one gets no highlight but a
 // small grey comment glyph (the selection-comment icon, selcomment.js) at the end of its
-// text (a bookmark). Hovering either shows the thread's messages in a small popover; a
-// click opens the thread in the sidebar.
+// text (a bookmark). Holding the pointer on either for DELAY ms shows the thread's messages
+// in a small popover; a click opens the thread in the sidebar. A comment pin in the PDF
+// shows its label in the same popover after the same hold, at once on keyboard focus.
+// The pointer can move into the popover without it closing.
 // The range is the one the server mapped the anchor to in the saved file (t.at: line, ch,
 // end_line, end_ch): the edges of its text followed through each edit. Nothing is
 // searched for; a comment all of whose text was deleted is removed with it (the
@@ -12,9 +14,10 @@ import { ICON } from './selcomment.js';
 
 const BRIEF = 200;     // characters of a message in the popover
 const SHOWN = 3;       // messages in the popover
+const DELAY = 2000;    // ms of hover before the popover shows (as citehover.js, grounding.js)
 
 // Resolved threads keep their grey glyph whatever the comments tab's "open only" filter.
-// app: {cm, S, open(id)}
+// app: {cm, S, open(id), pdf}
 export class CommentMarks {
   constructor(app) {
     this.app = app;
@@ -26,9 +29,21 @@ export class CommentMarks {
     const wrap = app.cm.getWrapperElement();
     wrap.addEventListener('mouseover', (ev) => {
       const el = ev.target.closest('.rd-cmt, .rd-cmt-icon');
-      if (el) this.show(el); else this.hideSoon();
+      if (el) this.enter(el); else this.leave();
     });
-    wrap.addEventListener('mouseleave', () => this.hideSoon());
+    wrap.addEventListener('mouseleave', () => this.leave());
+    // comment pins in the PDF (pdfview.js drawPins): the label in the popover
+    if (app.pdf) {
+      const el = app.pdf.el;
+      el.addEventListener('mouseover', (ev) => { const pin = ev.target.closest && ev.target.closest('.pin'); if (pin) this.enter(pin); });
+      el.addEventListener('mouseout', (ev) => {
+        const pin = ev.target.closest && ev.target.closest('.pin');
+        if (pin && !pin.contains(ev.relatedTarget)) this.leave();
+      });
+      el.addEventListener('focusin', (ev) => { const pin = ev.target.closest('.pin'); if (pin && pin.matches(':focus-visible')) { this.el = pin; this.show(pin); } });
+      el.addEventListener('focusout', (ev) => { if (ev.target.closest('.pin')) this.hide(); });
+      el.addEventListener('scroll', () => { if (!this.pop.hidden && this.el && this.el.classList.contains('pin')) this.hide(); }, true);
+    }
     // a plain click (no selection made) on highlighted text opens its thread
     wrap.addEventListener('click', (ev) => {
       const el = ev.target.closest('.rd-cmt, .rd-cmt-icon');
@@ -68,8 +83,27 @@ export class CommentMarks {
     }
   }
 
+  // the pointer entered a mark or pin: the popover after DELAY ms, if it is still there
+  // (the spans of one thread's mark count as one)
+  enter(el) {
+    clearTimeout(this.hideTimer);
+    const same = this.el && this.el.dataset.thread === el.dataset.thread;
+    this.el = el;
+    if (same && (this.timer || !this.pop.hidden)) return;
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = 0;
+      let at = this.el;   // a redraw may have replaced the hovered element
+      if (at && !at.isConnected) at = document.querySelector(`.pin[data-thread="${at.dataset.thread}"]:hover`);
+      if (at && at.matches(':hover')) this.show(at);
+    }, DELAY);
+  }
+
+  leave() { clearTimeout(this.timer); this.timer = 0; this.hideSoon(); }
+
   show(el) {
     clearTimeout(this.hideTimer);
+    if (el.classList.contains('pin')) return this.place(el, el.dataset.label || 'Comment', 'pin:' + el.dataset.thread);
     const t = (this.app.S.threads || []).find((x) => x.id === el.dataset.thread);
     if (!t) return;
     if (this.pop.hidden || this.pop.dataset.thread !== t.id) {
@@ -81,6 +115,16 @@ export class CommentMarks {
         h('p', { class: 'muted small' }, (t.status === 'resolved' ? 'Resolved · ' : '') + 'click to open the thread')].filter(Boolean));
       this.pop.hidden = false;
     }
+    this.place(el);
+  }
+
+  // pin: a label to show; key: what it shows (unchanged: only moved)
+  place(el, label, key) {
+    if (label != null && (this.pop.hidden || this.pop.dataset.thread !== key)) {
+      this.pop.dataset.thread = key;
+      this.pop.replaceChildren(h('p', {}, label));
+      this.pop.hidden = false;
+    }
     const r = el.getBoundingClientRect(), w = this.pop.offsetWidth, ht = this.pop.offsetHeight;
     this.pop.style.left = Math.max(4, Math.min(r.left, window.innerWidth - w - 4)) + 'px';
     this.pop.style.top = (r.bottom + ht + 6 < window.innerHeight ? r.bottom + 4 : Math.max(4, r.top - ht - 4)) + 'px';
@@ -88,5 +132,5 @@ export class CommentMarks {
 
   hideSoon() { clearTimeout(this.hideTimer); this.hideTimer = setTimeout(() => this.hide(), 250); }
 
-  hide() { clearTimeout(this.hideTimer); this.pop.hidden = true; }
+  hide() { clearTimeout(this.timer); clearTimeout(this.hideTimer); this.timer = 0; this.el = null; this.pop.hidden = true; }
 }

@@ -1,11 +1,19 @@
 /* The comment icon above a text selection in the editor or the PDF (js/selcomment.js). */
 .sel-comment { position: fixed; z-index: 40; width: 26px; height: 26px; padding: 0; display: flex; align-items: center;
                justify-content: center; border: 0; border-radius: 50%; background: transparent; box-shadow: none;
-               color: var(--accent); cursor: pointer;   /* the icon on a clear, softly blurred circle: its click area */
-               -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); animation: sel-in 250ms ease-out; }
-@keyframes sel-in { from { opacity: 0; -webkit-backdrop-filter: blur(0); backdrop-filter: blur(0); }
-                    to { opacity: 1; -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); } }
-@media (prefers-reduced-motion: reduce) { .sel-comment { animation: none; } }
+               color: var(--accent); cursor: pointer; }   /* the icon on a clear, softly blurred circle: its click area */
+/* The blur sits on a feathered layer behind the icon: it fades from nothing to the blur, and its rim fades out,
+   so no edge of the circle shows at any point. The button itself stays opaque, so the layer blurs the page. */
+.sel-comment::before { content: ""; position: absolute; inset: -3px; z-index: -1; border-radius: 50%; pointer-events: none;
+                       -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px);
+                       -webkit-mask-image: radial-gradient(circle closest-side, #000 55%, transparent 100%);
+                       mask-image: radial-gradient(circle closest-side, #000 55%, transparent 100%);
+                       animation: sel-blur-in 300ms ease-out both; }
+@keyframes sel-blur-in { from { opacity: 0; -webkit-backdrop-filter: blur(0); backdrop-filter: blur(0); }
+                         to { opacity: 1; -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); } }
+.sel-comment svg { animation: sel-icon-in 300ms ease-out both; }
+@keyframes sel-icon-in { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .sel-comment::before, .sel-comment svg { animation: none; } }
 .sel-comment svg { width: 18px; height: 18px; filter: drop-shadow(0 0 1.5px var(--panel)); }
 .sel-comment:hover:not(:disabled) { border: 0; background: transparent; color: var(--text); }
 .sel-comment:hover svg { transform: scale(1.12); }

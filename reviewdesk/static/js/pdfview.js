@@ -195,7 +195,8 @@ export class PdfView {
       el.className = 'pin' + (pin.resolved ? ' resolved' : '') + (pin.active ? ' active' : '');
       el.style.left = (pin.x * this.scale) + 'px';
       el.style.top = (pin.y * this.scale) + 'px';
-      el.title = pin.label || 'Comment';
+      el.dataset.label = pin.label || 'Comment';   // shown on a held hover or focus (commentmarks.js)
+      el.setAttribute('aria-label', el.dataset.label);
       el.innerHTML = ICON;   // the comment glyph: blue, grey once resolved
       el.dataset.thread = pin.id;
       el.addEventListener('click', (ev) => { ev.stopPropagation(); if (this.on.pin) this.on.pin(pin.id); });

@@ -423,6 +423,45 @@ class LiveGroundingTest(unittest.TestCase):
         self.assertEqual((status, third["created"]), (200, True))
         self.assertNotEqual(third["thread"]["id"], t["id"])
 
+    def test_an_unchecked_cite_is_listed_and_ground_anchors_on_it_once(self):
+        """A \\cite without a record: listed as not checked (the PDF's side from the
+        bundle, the editor's from the file on disk); "Ground this citation" makes one
+        Claude chat on exactly that \\cite; a placeholder asks for suggestions."""
+        intro = os.path.join(self.project["latex_root"], "sec", "intro.tex")
+        text = helpers.INTRO.replace("Second paragraph.", "Owls~\\cite{zz} fly, and \\citep[p.~2]{todo-x,k} too.")
+        with open(intro, "w") as handle:
+            handle.write(text)
+        data = self.client.call("/api/p/demo/grounding")[1]
+        self.assertEqual(data["unchecked"]["pdf"], [])   # the bundle's text has no \cite
+        ed = data["unchecked"]["editor"]
+        self.assertEqual([(i["key"], i["state"], i["line"], i["cite"]["nth"]) for i in ed],
+                         [("zz", "unchecked", 5, 0), ("todo-x", "placeholder", 5, 1), ("k", "unchecked", 5, 1)])
+        zz = ed[0]
+        body = {"file": zz["file"], "line": zz["line"], "nth": zz["cite"]["nth"], "key": "zz", "sha": zz["sha"]}
+        status, out, _ = self.client.call("/api/p/demo/grounding/redo", body)
+        self.assertEqual((status, out["created"]), (200, True), out)
+        t = out["thread"]
+        start = text.index("\\cite{zz}")
+        self.assertEqual((t["claude_chat"], t["grounding"], t["author"]), (True, "sec/intro.tex:5:0:zz", "Ann Lee"))
+        self.assertEqual((t["anchor"]["line"], t["anchor"]["start"], t["anchor"]["end"], t["anchor"]["quote"]),
+                         (5, start, start + len("\\cite{zz}"), "\\cite{zz}"))
+        self.assertEqual(t["messages"][0]["text"], "Ground \\cite{zz} here: check it against the sentence as it reads "
+                                                   "now, with the citation-grounding skill.")
+        st = store.Store(self.data, "demo")
+        again = self.client.call("/api/p/demo/grounding/redo", body)[1]
+        self.assertEqual((again["created"], again["thread"]["id"], len(st.queue())), (False, t["id"], 1))
+        # the placeholder: suggestions first, on the whole \citep
+        ph = ed[1]
+        status, out, _ = self.client.call("/api/p/demo/grounding/redo", {"file": ph["file"], "line": 5, "nth": 1,
+                                                                          "key": "todo-x", "sha": ph["sha"]})
+        self.assertEqual((status, out["thread"]["anchor"]["quote"]), (200, "\\citep[p.~2]{todo-x,k}"))
+        self.assertTrue(out["thread"]["messages"][0]["text"].startswith("Suggest citations for this sentence"))
+        self.assertEqual(len(st.queue()), 2)
+        # another text than the one it was found in, or no such \cite: 409, nothing queued
+        self.assertEqual(self.client.call("/api/p/demo/grounding/redo", dict(body, sha="0" * 40))[0], 409)
+        self.assertEqual(self.client.call("/api/p/demo/grounding/redo", dict(body, nth=1))[0], 409)
+        self.assertEqual(len(st.queue()), 2)
+
     def test_redo_of_a_record_with_no_place_is_refused(self):
         self.write("grounded")   # the fixture's anchor holds no \cite of the key: rule c
         c = self.client.call("/api/p/demo/grounding")[1]["citations"][0]

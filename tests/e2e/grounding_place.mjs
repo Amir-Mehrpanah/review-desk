@@ -1,7 +1,8 @@
 // Where every citation grounding icon sits in the PDF (used by run.mjs; also runs alone
 // against any server:
 //   node grounding_place.mjs --base URL --project NAME --exe BROWSER --playwright DIR).
-// The truth is the build's: each record's `at` is where TeX put the end of its label
+// The truth is the build's: each drawn item's `at` (a record's or an unchecked
+// citation's, Grounding.pdfItems) is where TeX put the end of its label
 // (citemarks.py), and publish checks every mark against the PDF's word boxes (the
 // bundle's citemarks.json `check`; run.mjs asserts it). Here: every typeset position of
 // every record has exactly its icon there, its left 1 px past the label's end (one icon
@@ -13,8 +14,8 @@ import { fileURLToPath } from 'node:url';
 
 // The pages with typeset citations of records, each rendered in turn.
 export async function checkPlacement(page) {
-  await page.waitForFunction(() => window.reviewDesk.grounding && window.reviewDesk.grounding.cites.length, null, { timeout: 30000 });
-  const pages = await page.evaluate(() => [...new Set(window.reviewDesk.grounding.cites.flatMap((c) => (c.at || []).map((a) => a.page)))].sort((a, b) => a - b));
+  await page.waitForFunction(() => window.reviewDesk.grounding && window.reviewDesk.grounding.pdfItems().length, null, { timeout: 30000 });
+  const pages = await page.evaluate(() => [...new Set(window.reviewDesk.grounding.pdfItems().map(([, a]) => a.page))].sort((a, b) => a - b));
   const out = [];
   for (const n of pages) {
     await page.evaluate((n) => window.reviewDesk.pdf.scrollTo(n, 0), n);
@@ -34,10 +35,12 @@ async function inPage(n) {
   const origin = pageEl.querySelector('.canvasWrapper').getBoundingClientRect();
   const icons = [...pageEl.querySelectorAll('.gr-pdf')];
   const res = [];
-  for (const c of g.cites) {
-    for (const at of (c.at || []).filter((a) => a.page === n)) {
+  for (const [c, at] of g.pdfItems()) {
+    if (at.page !== n) continue;
+    {
       const slot = c.cite ? c.cite.key_index : 0;
-      const mine = icons.filter((el) => el.dataset.id === (c.id || '') && el.dataset.key === c.key).map((el) => el.getBoundingClientRect());
+      const id = c.state ? c.ident : (c.id || '');
+      const mine = icons.filter((el) => el.dataset.id === id && el.dataset.key === c.key).map((el) => el.getBoundingClientRect());
       const want = { left: origin.left + (at.x - view[0]) * pdf.scale + 1, bottom: origin.top + (view[3] - at.y - 0.35 * at.size) * pdf.scale };
       const ok = mine.some((ib) => Math.abs(ib.left - slot * (ib.width + 1) - want.left) <= 1 && Math.abs(ib.bottom - want.bottom) <= 1);
       res.push({ page: n, key: c.key, file: c.file, line: c.line, ok,

@@ -29,7 +29,17 @@ grounding.json:
                           \\cite (citemarks.py): PDF points from the page's
                           bottom left, the label's right end on its baseline;
                           empty when the build has no mark for it or the record
-                          is not placed}]}
+                          is not placed}],
+     "unchecked": {"pdf": [item + {"at"}], "editor": [item]}}
+
+`unchecked` (unchecked()): every live citation of the skill's commands (SKILL_CITE,
+as the citation-grounding skill's collect.py lists them), one item per key, that no
+record grounds as the text reads now (a record placed by rule a whose claim is
+unchanged): {"state" unchecked | placeholder (a key starting todo/TODO), "ident"
+(file:line:nth:key, the request's handle), "file", "key", "line", "ch", "cite",
+"sha" (the blob id of the text it was found in), "previous" (the earlier record
+placed there by rule b or stale: its verdict, quote, ...)}. "pdf" is found in the
+bundle's sources (with `at` from citemarks), "editor" in the files on disk (server).
 
 A missing file gives {"citations": []}; a broken one raises GroundingError.
 """
@@ -43,6 +53,10 @@ from . import repo
 FILE = os.path.join("cited_papers", "grounding.json")
 VERDICTS = ("grounded", "partial", "ungrounded", "unavailable")
 CITE = re.compile(r"\\[A-Za-z]*cite[A-Za-z]*\*?(?:\s*\[[^\]]*\]){0,2}\s*\{([^}]*)\}")
+# the citation commands the citation-grounding skill collects (its collect.py's CITE)
+SKILL_CITE = re.compile(
+    r"\\(?:cite|citep|citet|citealp|citealt|parencite|textcite|autocite|footcite)\*?"
+    r"\s*(?:\[[^\]]*\]\s*){0,2}\{([^}]*)\}")
 FIELDS = ("id", "key", "claim", "claim_sha256", "verdict", "quote", "page", "explanation", "checked",
           "accepted", "assessed")   # accepted, assessed: the user marked it supported (the check said `assessed`)
 
@@ -53,6 +67,92 @@ class GroundingError(Exception):
 
 def empty():
     return {"version": 1, "path": None, "papers": {}, "citations": []}
+
+
+def is_placeholder(key):
+    """A placeholder key (\\cite{todo...}): the skill suggests citations for it first."""
+    return str(key).lower().startswith("todo")
+
+
+def ident(name, line, nth, key):
+    """The handle of one (\\cite, key) at an exact place: a pending request's key."""
+    return "{}:{}:{}:{}".format(name, line, nth, key)
+
+
+def detect(text):
+    """Every live citation of the skill's commands in `text` (live_cites: not in a
+    comment or a verbatim-like environment), one entry per key -> [{"key", "line",
+    "ch", "start", "end", "cite": {nth, count, key_index, keys}}]."""
+    out = []
+    for c in live_cites(text):
+        if not SKILL_CITE.fullmatch(text[c["start"]:c["end"]]):
+            continue
+        for i, key in enumerate(c["keys"]):
+            out.append({"key": key, "line": c["line"], "ch": c["ch"], "start": c["start"], "end": c["end"],
+                        "cite": {"nth": c["nth"], "count": c["count"], "key_index": i, "keys": c["keys"]}})
+    return out
+
+
+def fresh(place):
+    """A record's place (find_cite's fields) that shows its verdict: rule a, claim unchanged."""
+    return bool(place) and place.get("rule") == "a" and not place.get("stale")
+
+
+PREVIOUS = ("id", "verdict", "quote", "page", "claim", "explanation", "checked", "accepted", "assessed", "paper_status")
+
+
+def unchecked(name, text, sha, placed, by):
+    """The citations of file `name` (its `text`, blob id `sha`) that no record grounds
+    as the text reads now. `placed`: [(record, place)] for this file, place with
+    rule, stale, line and `by` ("nth" or "ch") to say which \\cite of the line.
+    -> [item] (see the module docstring); a record placed there but not fresh
+    becomes the item's `previous`."""
+    out = []
+    for d in detect(text):
+        slot = d["cite"]["nth"] if by == "nth" else d["ch"]
+        here = [(r, p) for r, p in placed if r.get("key") == d["key"] and p and p.get("line") == d["line"]
+                and p.get(by) == slot]
+        if any(fresh(p) for r, p in here):
+            continue
+        item = {"state": "placeholder" if is_placeholder(d["key"]) else "unchecked",
+                "ident": ident(name, d["line"], d["cite"]["nth"], d["key"]), "file": name, "key": d["key"],
+                "line": d["line"], "ch": d["ch"], "cite": d["cite"], "sha": sha}
+        if here:
+            r, p = here[0]
+            item["previous"] = dict({k: r[k] for k in PREVIOUS if r.get(k) is not None},
+                                    stale_reason=p.get("stale_reason") or "the sentence changed since the check")
+        out.append(item)
+    return out
+
+
+def unchecked_pdf(data, files, read_source, marks=None):
+    """unchecked() over the bundle's .tex sources, the records as `data` placed them
+    there, each item with `at` from citemarks. -> the "pdf" list."""
+    where = citemarks_index(marks)
+    out = []
+    for name in sorted(f for f in files if f.endswith(".tex")):
+        text = read_source(name)
+        if text is None:
+            continue
+        placed = [(c, {"rule": c.get("rule"), "stale": c.get("stale"), "line": c.get("line"),
+                       "stale_reason": c.get("stale_reason"), "nth": (c.get("cite") or {}).get("nth")})
+                  for c in data["citations"] if c.get("file") == name]
+        for item in unchecked(name, text, repo.blob_sha(text.encode("utf-8")), placed, "nth"):
+            item["at"] = [{k: m[k] for k in ("page", "x", "y", "size")}
+                          for m in where.get((name, item["line"], item["cite"]["nth"]), [])]
+            out.append(item)
+    return out
+
+
+def unchecked_editor(data, texts):
+    """unchecked() over the files on disk, `texts`: {name: (text, sha)}, the records
+    as their `editor` places put them there. -> the "editor" list."""
+    out = []
+    for name in sorted(texts):
+        text, sha = texts[name]
+        placed = [(c, c.get("editor")) for c in data["citations"] if c.get("file") == name]
+        out.extend(unchecked(name, text, sha, placed, "ch"))
+    return out
 
 
 def find_file(roots):
@@ -268,11 +368,13 @@ def roots(project):
 
 def place(path, project, files, read_source, marks=None, read_editor=None):
     """load() the records at `path` (the project's grounding.json, or None)
-    with its project root. Raises GroundingError on a broken file."""
-    if not path:
-        return empty()
-    return load(path, files, read_source, project_root=os.path.dirname(os.path.dirname(path)),
-                latex_root=project["latex_root"], marks=marks, read_editor=read_editor)
+    with its project root, and the bundle's unchecked citations (unchecked_pdf).
+    Raises GroundingError on a broken file."""
+    data = empty() if not path else load(
+        path, files, read_source, project_root=os.path.dirname(os.path.dirname(path)),
+        latex_root=project["latex_root"], marks=marks, read_editor=read_editor)
+    data["unchecked"] = {"pdf": unchecked_pdf(data, files, read_source, marks), "editor": []}
+    return data
 
 
 def read(project, files, read_source, say=lambda text: None, marks=None):
@@ -280,14 +382,15 @@ def read(project, files, read_source, say=lambda text: None, marks=None):
     first of roots(project) that has cited_papers/grounding.json. A broken
     file is a warning."""
     path = find_file(roots(project))
-    if not path:
-        return empty()
     try:
         data = place(path, project, files, read_source, marks)
     except GroundingError as error:
         say("warning: grounding records skipped: {}".format(error))
-        return empty()
+        data = empty()
+        data["unchecked"] = {"pdf": unchecked_pdf(data, files, read_source, marks), "editor": []}
+        return data
     n = count(data)
-    say("grounding: {} citation records, {} stale, {} without a typeset position".format(
-        n["citations"], n["stale"], sum(1 for c in data["citations"] if not c.get("at"))))
+    if path:
+        say("grounding: {} citation records, {} stale, {} without a typeset position".format(
+            n["citations"], n["stale"], sum(1 for c in data["citations"] if not c.get("at"))))
     return data
