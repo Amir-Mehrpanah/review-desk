@@ -501,12 +501,20 @@ try {
     (await page.textContent('#detail .request-chip.working')).includes('reading the plan') &&
     (await page.locator('#detail .request-chip.working .spinner').count()) === 1);
 
-  // -- answer from the CLI as Claude; the page shows it --------------------------
+  // -- answer from the CLI as Claude while a reply is being typed; leaving the box, the page shows it --
+  const replyBox = `#detail .thread[data-thread="${mine.id}"] textarea`;
+  await page.click(replyBox);
+  await page.keyboard.type('half a reply');
   execFileSync(cli, ['--data', args.data, 'queue', 'answer', args.project, mine.id, 'Test answer posted by the CLI as Claude.']);
+  await page.waitForFunction(() => !window.reviewDesk.S.threads.some((t) => t.request), null, { timeout: 15000 }).catch(() => {});
+  const typing = [await page.inputValue(replyBox).catch(() => ''), await page.evaluate(() => document.activeElement.tagName)];
+  await page.evaluate(() => document.activeElement.blur());
   await page.waitForSelector('#detail .msg.claude', { timeout: 30000 });
-  check('the CLI answer appears in the thread as Claude (picked up by the poll), and the request chip is gone',
+  check('the CLI answer appears in the thread as Claude, and the request chip is gone, once the reply box being typed in is left (its draft kept)',
     (await page.textContent('#detail .msg.claude .msg-head b')) === 'Claude' &&
-    (await page.locator('#detail .request-chip').count()) === 0);
+    (await page.locator('#detail .request-chip').count()) === 0 &&
+    typing[0] === 'half a reply' && typing[1] === 'TEXTAREA' && await page.inputValue(replyBox) === 'half a reply', JSON.stringify(typing));
+  await page.fill(replyBox, '');
   await shot('4-source-comment-claude');
 
   // -- comment marks in the editor: light blue highlight, hover popover, click opens; resolved: grey comment glyph --
@@ -1108,6 +1116,35 @@ try {
             /^Placeholder/.test(tpop) && tBtn.trim() === 'Suggest citations' && sq.length === 1 && sq[0].anchor.quote === `\\cite{${u.todo}}`,
             JSON.stringify([tpop, tBtn, sq.map((q) => q.anchor.quote)]));
           await page.evaluate(() => document.activeElement && document.activeElement.blur());
+          // the popover held open by the pointer while the request is claimed and answered: its
+          // button follows the comments the page polls (no "in progress" once it is answered)
+          if (sq.length === 1) {
+            const sThread = sq[0].thread;
+            await page.mouse.move(2, 2);
+            await page.waitForSelector('#gr-pop', { state: 'hidden', timeout: 3000 }).catch(() => {});
+            await page.evaluate((sel) => document.querySelector(sel).scrollIntoView({ block: 'center' }), tSel);
+            await page.hover(tSel);
+            await page.waitForSelector('#gr-pop', { state: 'visible', timeout: 4000 }).catch(() => {});
+            await page.hover('#gr-pop .gr-head');
+            const btn = () => page.textContent('#gr-pop button.gr-ask').then((x) => x.trim(), () => '');
+            execFileSync(cli, ['--data', args.data, 'queue', 'claim', args.project, sThread, 'finding candidates']);
+            await page.waitForFunction(() => /in progress/.test((document.querySelector('#gr-pop button.gr-ask') || {}).textContent || ''),
+              null, { timeout: 10000 }).catch(() => {});
+            const working = await btn();
+            execFileSync(cli, ['--data', args.data, 'queue', 'answer', args.project, sThread, 'Candidates: none in the e2e bib.']);
+            await page.waitForFunction(() => !/in progress|queued/.test((document.querySelector('#gr-pop button.gr-ask') || {}).textContent || ''),
+              null, { timeout: 10000 }).catch(() => {});
+            const finished = await btn();
+            check('grounding: an open popover\'s button follows its request: "Suggestions in progress" while claimed, "Suggest citations" once answered',
+              working === 'Suggestions in progress: open thread' && finished === 'Suggest citations' && await page.isVisible('#gr-pop'),
+              JSON.stringify([working, finished]));
+            await page.mouse.move(2, 2);
+            await page.evaluate(async ([project, id]) => {   // the chat and its answer go (leave the later checks the comments they expect)
+              const t = window.reviewDesk.S.threads.find((x) => x.id === id);
+              if (t) await fetch(`/api/p/${project}/comments/${id}/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ message: t.messages[0].id }) });
+            }, [args.project, sThread]);
+          }
         }
         // leave the later checks the comments they expect
         await page.evaluate(async (project) => {

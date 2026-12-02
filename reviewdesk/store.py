@@ -16,7 +16,8 @@ Everything is a plain JSON file under <data>/review/<project>/:
 
 A pending request is "queued" until Claude claims it (`claim`): the entry then
 carries state "working", the claim time and a short note, until the answer
-moves it to done/.
+moves it to done/ with its final state ("answered"; or "withdrawn", "removed",
+"deleted" when it leaves unanswered).
 
 A thread with `claude_chat: true` (opened with "Ask Claude") queues every
 reviewer message in it, with or without an @claude mention.
@@ -355,9 +356,7 @@ class Store:
             if entry and entry.get("state") == "working":
                 raise Busy("Claude is already working on it")
             if entry:
-                entry["deleted"] = util.now()
-                util.write_json(os.path.join(self._queue_dir("done"), name), entry)
-                os.unlink(pending)
+                self._to_done(name, entry, "deleted")
             gone = {message_id} | answers_to(thread, message_id)
             if all(m["id"] in gone for m in thread["messages"]):
                 thread.update(status="removed", removed_at=util.now(), removed_reason="deleted by its author")
@@ -411,9 +410,7 @@ class Store:
                 entry = util.read_json(os.path.join(pending, name)) or {}
                 if not entry.get("verdict"):
                     continue
-                entry["withdrawn"] = util.now()
-                util.write_json(os.path.join(self._queue_dir("done"), name), entry)
-                os.unlink(os.path.join(pending, name))
+                self._to_done(name, entry, "withdrawn")
 
     def _queue_drop(self, thread_id):
         """A removed thread (its text is gone): its pending requests leave the queue (to done/, marked)."""
@@ -423,9 +420,7 @@ class Store:
         for name in sorted(os.listdir(pending)):
             if name.startswith(thread_id + "--") and name.endswith(".json"):
                 entry = util.read_json(os.path.join(pending, name)) or {}
-                entry["removed"] = util.now()
-                util.write_json(os.path.join(self._queue_dir("done"), name), entry)
-                os.unlink(os.path.join(pending, name))
+                self._to_done(name, entry, "removed")
 
     def _queue_done(self, thread_id, answer_id):
         pending = self._queue_dir("pending")
@@ -434,10 +429,16 @@ class Store:
         for name in sorted(os.listdir(pending)):
             if name.startswith(thread_id + "--") and name.endswith(".json"):
                 entry = util.read_json(os.path.join(pending, name)) or {}
-                entry["answered"] = util.now()
                 entry["answer"] = answer_id
-                util.write_json(os.path.join(self._queue_dir("done"), name), entry)
-                os.unlink(os.path.join(pending, name))
+                self._to_done(name, entry, "answered")
+
+    def _to_done(self, name, entry, how):
+        """Pending entry `name` leaves the queue: to done/, its `state` the final one
+        (answered, withdrawn, removed or deleted; no longer "working") and `how` its time."""
+        entry[how] = util.now()
+        entry["state"] = how
+        util.write_json(os.path.join(self._queue_dir("done"), name), entry)
+        os.unlink(os.path.join(self._queue_dir("pending"), name))
 
     def claim(self, thread_id, note="", by=CLAUDE):
         """Mark the thread's pending requests as being worked on. -> the entries"""

@@ -821,11 +821,14 @@ function compose(sel) {
 }
 
 // ---- detail panel -----------------------------------------------------------
+// A text box of the detail panel in use (its caret) or a delete waiting for its
+// confirmation: a redraw now would disturb it. A draft in a box not in use is kept by
+// the redraw itself (draftKey).
 function busyTyping() {
-  if ($('detail').querySelector('.msg-confirm')) return true;   // a delete waiting for its confirmation
-  return [...$('detail').querySelectorAll('textarea, input[type=text]')].some((el) => el.value.trim()) ||
-    $('detail').contains(document.activeElement) && /TEXTAREA|INPUT/.test(document.activeElement.tagName);
+  if ($('detail').querySelector('.msg-confirm')) return true;
+  return $('detail').contains(document.activeElement) && /TEXTAREA|INPUT/.test(document.activeElement.tagName);
 }
+let detailBehind = false;   // a redraw of the detail panel skipped (busyTyping): done when that ends
 
 // a text box of the detail panel, by the selection drawn, label and thread: what is
 // typed in it survives a redraw of the same selection (another box posted, a refresh)
@@ -835,7 +838,8 @@ function draftKey(el) {
 }
 
 function drawDetail(force) {
-  if (!force && busyTyping()) return;
+  if (!force && busyTyping()) { detailBehind = true; return; }
+  detailBehind = false;
   const box = $('detail');
   const scroll = force ? 0 : box.scrollTop;
   const boxes = () => box.querySelectorAll('textarea, input[type=text]');
@@ -1165,7 +1169,8 @@ async function refreshReview(force) {
   const fromBuild = status.compile && status.compile.build && status.compile.build.bundle === status.bundle;
   if (status.bundle !== S.manifest.bundle_id && !(fromBuild && watched)) newBundle(status.bundle);
   updateStale();
-  if (changed || force) { drawList(); drawDetail(force); drawCommentMarks(); updatePins(); }
+  if (changed || force) { drawList(); drawDetail(force); drawCommentMarks(); updatePins(); if (groundingMarks) groundingMarks.refreshPop(); }
+  else if (detailBehind) drawDetail();   // a redraw skipped while typing, with comments that did not change since
   if (statusMarks) statusMarks.update();   // status marks: a new plan after a republish
 }
 
@@ -1610,6 +1615,11 @@ function wire() {
   window.addEventListener('pagehide', storePlace);
   window.addEventListener('beforeunload', (ev) => { if (dirtyFiles().length) { ev.preventDefault(); ev.returnValue = ''; } });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && S.project) refreshReview().catch(() => {}); });
+  // typing ended (focus left the detail panel; a click inside it, such as Reply, redraws by itself):
+  // the redraw skipped meanwhile happens now (the next poll would do it too)
+  $('detail').addEventListener('focusout', (ev) => {
+    if (detailBehind && !$('detail').contains(ev.relatedTarget)) setTimeout(() => { if (detailBehind) drawDetail(); }, 0);
+  });
   // every 20 s; every 4 s while an @claude request is queued or being worked on
   let lastRefresh = Date.now();
   setInterval(() => {

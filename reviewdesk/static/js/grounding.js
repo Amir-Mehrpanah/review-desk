@@ -138,7 +138,8 @@ export class Grounding {
   showPop(c, el) {
     clearTimeout(this.hideTimer);
     clearTimeout(this.showTimer);
-    this.pop.replaceChildren(...(c.state ? this.uncheckedBody(c) : this.recordBody(c)));
+    this.pop.replaceChildren(...this.popBody(c));
+    this.popItem = c;
     this.popFor = el;
     this.pop.hidden = false;
     for (const other of document.querySelectorAll('[aria-describedby="gr-pop"]')) other.removeAttribute('aria-describedby');
@@ -146,6 +147,22 @@ export class Grounding {
     const r = el.getBoundingClientRect(), w = this.pop.offsetWidth, ht = this.pop.offsetHeight;
     this.pop.style.left = Math.max(4, Math.min(r.left, window.innerWidth - w - 4)) + 'px';
     this.pop.style.top = (r.bottom + ht + 6 < window.innerHeight ? r.bottom + 4 : Math.max(4, r.top - ht - 4)) + 'px';
+  }
+
+  popBody(c) { return c.state ? this.uncheckedBody(c) : this.recordBody(c); }
+
+  // The comments were fetched again (app: refreshReview): an open popover is drawn anew,
+  // so its button says whether a request is pending now (queued, in progress, or none
+  // once answered), not when the popover opened. Focus in it stays on its button.
+  refreshPop() {
+    if (this.pop.hidden || !this.popItem) return;
+    const focused = this.pop.contains(document.activeElement);
+    this.pop.replaceChildren(...this.popBody(this.popItem));
+    if (focused) {
+      const b = this.pop.querySelector('button:not([disabled])');
+      if (b) b.focus();
+      clearTimeout(this.hideTimer);
+    }
   }
 
   // a not-checked citation (with the earlier check, if the text changed since) or a placeholder

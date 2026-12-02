@@ -174,6 +174,7 @@ class CommentsTest(unittest.TestCase):
         t = self.store.delete_message(t["id"], "Ann", asked)
         self.assertEqual(self.store.queue(), [])
         self.assertTrue(self.store.queue("done")[0]["deleted"])
+        self.assertEqual(self.store.queue("done")[0]["state"], "deleted")
         self.assertEqual((t["status"], [m["text"] for m in self.store.thread(t["id"])["messages"]]), ("open", ["first"]))
 
     def test_an_answer_records_the_message_it_answers(self):
@@ -265,7 +266,7 @@ class CommentsTest(unittest.TestCase):
                                                           "note": "running citation grounding"}})
         self.store.reply(t["id"], store.CLAUDE, "Done.")
         self.assertEqual((self.store.queue(), self.store.requests()), ([], {}))
-        self.assertEqual(self.store.queue("done")[0]["state"], "working")
+        self.assertEqual(self.store.queue("done")[0]["state"], "answered")   # not "working" once it is done
 
     def test_claim_needs_a_pending_request(self):
         t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "no mention")

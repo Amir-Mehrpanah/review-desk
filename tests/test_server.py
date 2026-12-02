@@ -532,10 +532,21 @@ class LiveGroundingTest(unittest.TestCase):
         self.assertEqual((status, out["thread"]["anchor"]["quote"]), (200, "\\citep[p.~2]{todo-x,k}"))
         self.assertTrue(out["thread"]["messages"][0]["text"].startswith("Suggest citations for this sentence"))
         self.assertEqual(len(st.queue()), 2)
+        # claimed, then answered: the chat lists no request any more (the page shows nothing
+        # in progress) and its done entry has its final state, not "working"
+        suggest = out["thread"]["id"]
+        st.claim(suggest, "finding candidates")
+        listed = {x["id"]: x for x in self.client.call("/api/p/demo/comments")[1]}
+        self.assertEqual(listed[suggest]["request"]["state"], "working")
+        st.reply(suggest, store.CLAUDE, "Three candidates: a, b, c.")
+        listed = {x["id"]: x for x in self.client.call("/api/p/demo/comments")[1]}
+        self.assertNotIn("request", listed[suggest])
+        self.assertEqual([e["state"] for e in st.queue("done") if e["thread"] == suggest], ["answered"])
+        self.assertEqual(len(st.queue()), 1)
         # another text than the one it was found in, or no such \cite: 409, nothing queued
         self.assertEqual(self.client.call("/api/p/demo/grounding/redo", dict(body, sha="0" * 40))[0], 409)
         self.assertEqual(self.client.call("/api/p/demo/grounding/redo", dict(body, nth=1))[0], 409)
-        self.assertEqual(len(st.queue()), 2)
+        self.assertEqual(len(st.queue()), 1)
 
     def test_redo_of_a_record_with_no_place_is_refused(self):
         self.write("grounded")   # the fixture's anchor holds no \cite of the key: rule c
