@@ -74,12 +74,50 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(spans, [(5, 7, ["c1-mot-p1"]),          # a comment line does not end a paragraph
                                  (9, 9, []),
                                  (14, 14, ["c1-scope-p1", "c1-scope-p2"]),
-                                 (18, 19, []),                   # a marker inside a paragraph is above no paragraph
+                                 (18, 18, []),                   # a marker inside a paragraph is above no paragraph
                                  (22, 24, ["c1-twice"])])        # nor is one above a prose line inside a paragraph
         self.assertEqual([(m["id"], m["line"], m["paragraph"]) for m in markers],
                          [("c1-mot-p1", 4, 0), ("c1-scope-p1", 12, 2), ("c1-scope-p2", 13, 2), ("c1-stray", 16, None),
                           ("c1-twice", 19, None), ("c1-twice", 21, 4), ("c1-ghost", 23, None)])
         self.assertEqual(paragraphs[0]["words"], "First paragraph, still the first.")   # no comment text
+
+    def test_only_prose_lines_make_a_paragraph(self):
+        text = "\n".join([
+            "% plan: a",                                        # 1
+            "Prose before a display",                           # 2
+            "\\begin{equation}",                                # 3
+            "  x = y",                                          # 4
+            "\\end{equation}",                                  # 5
+            "\\[ z \\]",                                         # 6
+            "and after it, one paragraph.",                     # 7
+            "\\begin{figure}",                                  # 8
+            "  \\centering A \\caption{Caption text.}",          # 9
+            "\\end{figure}",                                    # 10
+            "",                                                 # 11
+            "\\begin{table}\\begin{tabular}{l}cell\\end{tabular}\\end{table}",   # 12
+            "",                                                 # 13
+            "\\input{ch/other}",                                # 14
+            "\\begin{verbatim}",                                # 15
+            "verbatim text",                                    # 16
+            "\\end{verbatim}",                                  # 17
+            "\\begin{tikzpicture}\\node {n};\\end{tikzpicture}",  # 18
+            "",                                                 # 19
+            "\\begin{figure}",                                  # 20
+            "% plan: b",                                        # 21
+            "Text inside a float.",                             # 22
+            "\\end{figure}",                                    # 23
+            "",                                                 # 24
+            "\\begin{itemize}",                                 # 25
+            "  \\item An item is prose.",                       # 26
+            "\\end{itemize}",                                   # 27
+            ""])
+        paragraphs, markers = planmarks.scan(text)
+        self.assertEqual([(p["line"], p["end_line"], [m["id"] for m in p["markers"]], p["words"]) for p in paragraphs],
+                         [(2, 7, ["a"], "Prose before a display and after it, one"),
+                          (26, 26, [], "\\item An item is prose.")])
+        self.assertEqual([(m["id"], m["paragraph"]) for m in markers], [("a", 0), ("b", None)])
+        # a main file's preamble is no prose
+        self.assertEqual(planmarks.scan("\\documentclass{book}\nPre.\n\\begin{document}\nText.\n\\end{document}\n", True)[0][0]["line"], 4)
 
     def test_crlf_lines(self):
         paragraphs, markers = planmarks.scan("% plan: a\r\nText\r\n\r\nMore\r\n")
@@ -106,6 +144,16 @@ class PlaceTest(unittest.TestCase):
         # a node without `place: marker` and no marker goes on to the heading and inherited rules
         self.assertEqual(tree()["nodes"]["c1-scope"]["source"]["how"], "heading")
 
+    def test_marker_siblings_in_text_order(self):
+        files = dict(FILES, **{"x.tex": "\\section{Scope}\n% plan: s-p3\nFirst.\n\n% plan: s-p1\nSecond.\n\n"
+                                         "% plan: s-p2\nThird.\n"})
+        kids = resolve(node("s", "Scope", source={"file": "x.tex", "label": None}),
+                       node("s-p1", "p1", "s", place="marker"), node("s-sub", "Sub", "s"),     # in order: order
+                       node("s-p2", "p2", "s", place="marker"), node("s-p3", "p3", "s", place="marker"),
+                       files=files)["nodes"]["s"]["children"]
+        # the marker nodes take the places they hold by order:, in their markers' order; the other keeps its place
+        self.assertEqual(kids, ["s-p3", "s-sub", "s-p1", "s-p2"])
+
     def test_conflicts_are_no_place(self):
         nodes = tree()["nodes"]
         for node_id, reason in (("c1-scope-p1", "two nodes on one paragraph: c1-scope-p1, c1-scope-p2 above ch/intro.tex:14"),
@@ -122,7 +170,7 @@ class CheckTest(unittest.TestCase):
         out = planmarks.check(placed, sorted(FILES), FILES.get, "main.tex")
         self.assertEqual(out["files"], ["ch/intro.tex"])                # plain.tex holds no marker: not checked
         self.assertEqual([(u["file"], u["line"], u["end_line"], u["parent"]) for u in out["unplanned"]],
-                         [("ch/intro.tex", 9, 9, "c1-mot"), ("ch/intro.tex", 18, 19, "c1-scope")])
+                         [("ch/intro.tex", 9, 9, "c1-mot"), ("ch/intro.tex", 18, 18, "c1-scope")])
         self.assertEqual(out["unplanned"][0]["words"], "Second paragraph has no marker.")
         self.assertEqual(sorted((c["line"], tuple(c["nodes"]), c["reason"]) for c in out["conflicts"]), [
             (14, ("c1-scope-p1", "c1-scope-p2"), "two nodes on one paragraph"),
@@ -146,11 +194,11 @@ class CheckTest(unittest.TestCase):
                          [("ch/more.tex", 4, "c1-mot")])
 
     def test_no_section_node_is_said(self):
-        files = {"main.tex": "% plan: a\nText.\n\nMore.\n"}
+        files = {"main.tex": "\\begin{document}\n% plan: a\nText.\n\nMore.\n\\end{document}\n"}
         placed = plantree.resolve_sources(tree_of(node("a", "a", place="marker")), files.get, files=["main.tex"], main="main.tex")
         u = planmarks.check(placed, ["main.tex"], files.get, "main.tex")["unplanned"][0]
         self.assertEqual((u["line"], u["parent"], u["reason"]),
-                         (4, None, "no plan node is placed at a heading whose section holds it"))
+                         (5, None, "no plan node is placed at a heading whose section holds it"))
 
 
 class WriteTest(unittest.TestCase):

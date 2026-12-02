@@ -59,23 +59,19 @@ function anchorLabel(a) {
     const item = S.hitl.items.find((i) => i.id === a.item);
     return `To decide ${item && item.plain ? item.text.slice(0, 40) : a.item}`;
   }
-  if (a.type === 'goal') {
-    const n = goalNode(a.doc, a.node);
-    return `Goal tree ${a.doc}: ${n && n.heading ? n.heading : a.node}`;
-  }
   return '?';
 }
 
 // ---- state -----------------------------------------------------------------
 const S = {
   user: null, project: null, manifest: null, repo: null,
-  plan: { roots: [], nodes: {} }, hitl: { sections: [], items: [] }, goals: { docs: [] },
+  plan: { roots: [], nodes: {} }, hitl: { sections: [], items: [] },
   sync: new SyncIndex({ files: [], pages: [] }),
   labels: new LabelIndex(null),     // the \label commands' exact places (sync.js)
   threads: [], angles: {},
   planCheck: null,                   // plan markers: the paragraph changes on disk now (refreshPlanCheck)
-  planTab: 'plan', sideTab: 'hitl',  // the tabs of the plan pane and of the side panel
-  selected: null,                    // {kind: plan|goal|hitl|thread|source|pdf, ...}
+  sideTab: 'hitl',                   // the tab of the side panel
+  selected: null,                    // {kind: plan|hitl|thread|source|pdf, ...}
   collapsed: new Set(), docs: new Map(), current: null, files: new Set(),
   defaultModel: null, models: [],    // settings: the reviewer's default model (server-side) and the project's model names
 };
@@ -181,11 +177,11 @@ async function syncFromDisk(path, diskSha) {
 
 // Open a file in the editor, optionally at lines: at.line (and at.end) are lines of
 // the editor's text; at.pub (and at.pubEnd) are lines of the published file
-// (SyncTeX, plan, hitl, goal markers), converted once the file is loaded.
+// (SyncTeX, plan, hitl), converted once the file is loaded.
 // Returns the editor line placed at, true when opened without one, false on failure.
 async function openFile(path, at = {}) {
   if (!S.files.has(path)) { say(`${path} is not among the project's source files`, true); return false; }
-  // Opening a file shows the editor; at.keep (going to a plan, hitl, goal or comment item)
+  // Opening a file shows the editor; at.keep (going to a plan, hitl or comment item)
   // loads it without changing the layout, so a hidden editor stays hidden.
   if (layout && !placing && !at.keep) layout.show('editor');
   let entry = S.docs.get(path);
@@ -449,12 +445,12 @@ function commentChip(list) {
   const n = openCount(list);
   return n ? h('span', { class: 'chip note', title: 'Open comments' }, n) : null;
 }
-const isSelected = (sel) => !!S.selected && ['kind', 'id', 'doc'].every((k) => S.selected[k] === sel[k]);
+const isSelected = (sel) => !!S.selected && ['kind', 'id'].every((k) => S.selected[k] === sel[k]);
 
-// The plan pane (plan and goal trees) and the side panel (items to decide and comments).
+// The plan pane (the plan tree) and the side panel (items to decide and comments).
 function drawList() {
   for (const b of document.querySelectorAll('.tabs button[data-tab]')) {
-    const on = b.dataset.tab === S.planTab || b.dataset.tab === S.sideTab;
+    const on = b.dataset.tab === 'plan' || b.dataset.tab === S.sideTab;
     b.classList.toggle('active', on);
     b.setAttribute('aria-selected', String(on));
   }
@@ -466,19 +462,17 @@ function drawList() {
     fn(list, filterBox.value.trim().toLowerCase());
     list.scrollTop = scroll;
   };
-  draw($('list'), $('filter'), S.planTab === 'plan' ? drawPlan : drawGoals);
+  draw($('list'), $('filter'), drawPlan);
   draw($('side-list'), $('side-filter'), S.sideTab === 'hitl' ? hitl.drawList : drawComments);
   $('count-plan').textContent = Object.keys(S.plan.nodes).length || '';
-  $('count-goals').textContent = S.goals.docs.reduce((sum, d) => sum + Object.keys(d.nodes).length, 0) || '';
   $('count-hitl').textContent = hitl.openCount() || '';
   $('count-comments').textContent = openCount(S.threads) || '';
 }
 
-// One tree (the plan or a goal tree): the nodes that match the filter and their
-// ancestors, indented by depth and foldable (the folds are kept per project).
-// False when the filter leaves none of it.
-// t: {nodes, roots, kind, doc, cls, head, text(n), cells(n), key(id), unit(id), anchor(id),
-//     extra(id, depth): rows shown after the node's children}
+// The plan tree: the nodes that match the filter and their ancestors, indented by
+// depth and foldable (the folds are kept per project). False when the filter leaves none of it.
+// t: {nodes, roots, kind, cls, head, text(n), cells(n), key(id), unit(id), anchor(id),
+//     extra(id, depth): rows shown after the node's children, kids(n): the children in the order shown (optional)}
 function drawTree(list, filter, t) {
   const keep = new Set();
   if (filter) {
@@ -492,12 +486,12 @@ function drawTree(list, filter, t) {
   const walk = (id, depth) => {
     const n = t.nodes[id];
     if (!n || (filter && !keep.has(id))) return;
-    const key = t.key(id), kids = n.children || [];
-    const sel = t.doc ? { kind: t.kind, doc: t.doc, id } : { kind: t.kind, id };
+    const key = t.key(id), kids = t.kids ? t.kids(n) : n.children || [];
+    const sel = { kind: t.kind, id };
     const closed = !filter && S.collapsed.has(key);
     list.append(h('div', {
       class: `row ${t.cls}` + (isSelected(sel) ? ' selected' : ''),
-      style: `padding-left:${6 + depth * 14}px`, dataset: t.doc ? { doc: t.doc, id } : { id }, title: key,
+      style: `padding-left:${6 + depth * 14}px`, dataset: { id }, title: key,
       onclick: () => select(sel),
     },
       h('span', { class: 'twist' + (kids.length ? '' : ' none'), onclick: (ev) => { ev.stopPropagation(); toggleFold(key); } },
@@ -535,13 +529,14 @@ function drawPlan(list, filter) {
   }
   drawTree(list, filter, {
     nodes: S.plan.nodes, roots: S.plan.roots, kind: 'plan', cls: 'plan-row',
-    text: (n) => n.title + ' ' + n.id + ' ' + n.note + ' ' + n.status,
+    text: (n) => n.title + ' ' + n.id + ' ' + n.note + ' ' + n.status + (goalOf(n) ? ' ' + goalText(goalOf(n).goal) + ' ' + (goalOf(n).goal.status || '') : ''),
     cells: (n) => [statusEditButton({ kind: 'plan', id: n.id },   // status edit
         h('span', { class: 'status st-' + (n.status || 'none'), title: n.status }, STATUS_MARK[n.status] || '?')),
       h('span', { class: 'row-main' }, h('span', { class: 'row-title' }, n.title),
-        h('span', { class: 'row-note' }, n.note ? `${n.status} · ${n.note}` : n.status)), placeChip(n)],
+        h('span', { class: 'row-note' }, n.note ? `${n.status} · ${n.note}` : n.status)), placeChip(n), goalChip(n)],
     key: (id) => id, unit: (id) => 'plan:' + id, anchor: (id) => ({ type: 'plan', node: id }),
     extra: (id, depth) => check.unplanned.filter((u) => u.parent === id && match(u)).map((u) => unplannedRow(u, depth)),
+    kids: (n) => planKids(n, check),
   });
   if (!list.children.length) list.append(h('p', { class: 'muted pad' }, filter ? 'No plan node matches.' : 'This project has no plan tree.'));
 }
@@ -553,7 +548,7 @@ function drawPlan(list, filter) {
 // nodes whose marker was removed ("Remove node"), and two nodes on one paragraph
 // (shown, no fix). A marker node's place comes from this check: lines of the file on
 // disk now. Nothing is written without a click.
-const EMPTY_CHECK = { unplanned: [], conflicts: [], removed: [], files: [], nodes: {}, shas: {} };
+const EMPTY_CHECK = { unplanned: [], conflicts: [], removed: [], files: [], nodes: {}, shas: {}, order: {} };
 // one check at a time: calls while one runs make one more run after it (the promise of that run)
 let planCheckRun = null, planCheckAgain = null;
 function refreshPlanCheck() {
@@ -568,12 +563,26 @@ function refreshPlanCheck() {
   }).catch(() => {}).finally(() => { planCheckRun = null; });
   return planCheckRun;
 }
+// a plan node's children as shown: paragraph nodes in their markers' order in the file on disk now (the
+// check's order), the bundle's children not in it after them
+function planKids(n, check) {
+  const order = (check.order || {})[n.id];
+  if (!order) return n.children || [];
+  const kids = order.filter((k) => S.plan.nodes[k] && (n.children || []).includes(k));
+  return kids.concat((n.children || []).filter((k) => !kids.includes(k)));
+}
 const markerish = (src) => !!src && (src.how === 'marker' || !!src.conflict || !!src.removed);
 // a plan node's place: the check's (lines on disk now, live) for a node placed by a marker, else the bundle's
 function planPlace(n) {
   const live = n && S.planCheck && S.planCheck.nodes[n.id];
   if (live && (markerish(live) || markerish(n.source))) return { ...live, live: true };
   return n && n.source;
+}
+// a node with goal data: its writing-loop status
+function goalChip(n) {
+  if (n.goal && n.goal.error) return h('span', { class: 'chip warn', title: n.goal.error }, 'goal data unreadable');
+  const g = goalOf(n);
+  return g ? h('span', { class: 'chip goal-chip', title: 'Writing-loop status (its goal data)' }, g.goal.status || 'goal') : null;
 }
 function placeChip(n) {
   const src = planPlace(n);
@@ -602,7 +611,7 @@ async function addNode(u) {
   }
 }
 async function removeNode(id) {
-  if (!confirm(`Remove plan node ${id}? Its marker is gone from the source; its plan file is deleted.`)) return;
+  if (!confirm(`Remove plan node ${id}? Its marker is gone from the source; its plan file (and its goal data) is deleted.`)) return;
   try {
     const r = await api(`/api/p/${S.project}/plannode`, { action: 'remove', node: id });
     if (S.selected && S.selected.kind === 'plan' && S.selected.id === id) S.selected = null;
@@ -621,45 +630,49 @@ async function afterPlanNode(r) {
   render();
 }
 
-// ---- goal trees (the writing workflows' writing/<doc>/tree.json) ----------------
+// ---- goal data: a plan node's writing-loop goal, rounds and sentences (goaldata.py) ----
+// the writing-loop statuses (goaldata.STATUSES), each with its mark and colour
 const GOAL_STATUS = {
   'goal-set': ['○', 'st-draft'], 'angles-proposed': ['?', 'st-trial'], 'variants-requested': ['?', 'st-trial'],
   'angle-chosen': ['◐', 'st-live'], 'plan-checked': ['◐', 'st-live'], decomposed: ['◐', 'st-live'],
-  scaffolded: ['◐', 'st-live'], written: ['●', 'st-live'], checked: ['●', 'st-live'], done: ['✓', 'st-done'],
+  scaffolded: ['◐', 'st-live'], written: ['●', 'st-live'], done: ['✓', 'st-done'],
   cap: ['!', 'st-trial'], replan: ['↻', 'st-trial'], 'scaffold-failed': ['✗', 'st-stale'],
   'critic-failed': ['✗', 'st-stale'], 'check-failed': ['✗', 'st-stale'],   // status edit
 };
-const goalUnit = (doc, id) => `goal:${doc}:${id}`;
+// a plan node's goal data (its <id>.goal.json, read at publish), or null; {error} when the file is not format v1
+const goalOf = (n) => (n && n.goal && !n.goal.error ? n.goal : null);
+function goalText(g) { return (g.takeaway && g.takeaway.text) || g.goal || ''; }
 
 // ---- status edit: change a node's status from the page --------------------------------
-// The plan pane's and goal pane's status icons, the detail panel's status chip and a
-// right-click on a status mark (statusmarks.js) open a menu of statuses; the pick goes to
-// the server (the plans tool, with its roll-up, or the store tool), then the plan and goal
-// trees are fetched again. The server's lists: statusedit.PLAN_STATUSES, goals.STATUSES.
+// The plan pane's status icons, the detail panel's status chips and a right-click on a
+// status mark (statusmarks.js) open a menu of statuses; the pick goes to the server (the
+// plans tool, with its roll-up, for a plan status {kind: 'plan'}; the node's goal data for
+// its writing-loop status {kind: 'goal'}), then the plan is fetched again. The server's
+// lists: statusedit.PLAN_STATUSES, goaldata.STATUSES.
 const PLAN_STATUSES = ['live', 'trial', 'done', 'stale', 'draft', 'backlog', 'redo'];
 const GOAL_STATUSES = ['goal-set', 'angles-proposed', 'variants-requested', 'angle-chosen', 'plan-checked', 'decomposed',
   'scaffolded', 'written', 'done', 'cap', 'replan', 'scaffold-failed', 'critic-failed', 'check-failed'];
-const editNode = (sel) => (sel.kind === 'plan' ? S.plan.nodes[sel.id] : goalNode(sel.doc, sel.id));
+const editNode = (sel) => (sel.kind === 'plan' ? S.plan.nodes[sel.id] : (goalOf(S.plan.nodes[sel.id]) || {}).goal);
 function openStatusMenu(sel, anchor) {
   const n = editNode(sel);
   if (!n) return;
   const items = sel.kind === 'plan' ? PLAN_STATUSES.map((v) => ({ value: v, mark: STATUS_MARK[v], cls: 'st-' + v }))
     : GOAL_STATUSES.map((v) => ({ value: v, mark: GOAL_STATUS[v][0], cls: GOAL_STATUS[v][1] }));
-  statusMenu(anchor, { label: `Status of ${sel.kind === 'plan' ? n.title : `${sel.doc}:${n.id}`}`, items, current: n.status,
+  const title = (S.plan.nodes[sel.id] || {}).title || sel.id;
+  statusMenu(anchor, { label: sel.kind === 'plan' ? `Status of ${title}` : `Writing-loop status of ${title}`, items, current: n.status,
                        pick: (status) => setStatus(sel, status) });
 }
 // a status icon that opens the menu (a click on it does not select the row)
 function statusEditButton(sel, inner, cls = '') {
   return h('button', { type: 'button', class: 'status-edit ' + cls, 'aria-haspopup': 'menu', title: 'Change the status',
-    'aria-label': `Change the status (${(editNode(sel) || {}).status || 'none'})`, dataset: { statusEdit: sel.id },
+    'aria-label': `Change the status (${(editNode(sel) || {}).status || 'none'})`, dataset: { statusEdit: sel.id, statusKind: sel.kind },
     onclick: (ev) => { ev.stopPropagation(); openStatusMenu(sel, ev.currentTarget); } }, inner);
 }
 async function setStatus(sel, status) {
   try {
-    const r = await api(`/api/p/${S.project}/status`, { kind: sel.kind, node: sel.id, doc: sel.doc, status });
-    const [info, plan, goals] = await Promise.all([api(`/api/p/${S.project}/manifest`), api(`/api/p/${S.project}/plan`),
-                                                   api(`/api/p/${S.project}/goals`)]);
-    S.manifest = info.manifest; S.repo = info.repo; S.plan = plan; S.goals = goals;
+    const r = await api(`/api/p/${S.project}/status`, { kind: sel.kind, node: sel.id, status });
+    const [info, plan] = await Promise.all([api(`/api/p/${S.project}/manifest`), api(`/api/p/${S.project}/plan`)]);
+    S.manifest = info.manifest; S.repo = info.repo; S.plan = plan;
     render();
     say(r.changed.map((c) => `${c.id}: ${c.was || 'none'} → ${c.status}`).join(' · ') +
         (r.bundle ? '' : ' (the plan pane updates when the running build ends)'));
@@ -668,13 +681,9 @@ async function setStatus(sel, status) {
   }
 }
 
-function goalDoc(doc) { return S.goals.docs.find((d) => d.doc === doc); }
-function goalNode(doc, id) { const d = goalDoc(doc); return d ? d.nodes[id] : null; }
-function goalText(n) { return (n.takeaway && n.takeaway.text) || n.goal || ''; }
-function goalFacts(n) { return [`${n.unit} ${n.id}`, n.role, n.position, n.status].filter(Boolean).join(' · '); }
-function statusMark(n) {
-  const [mark, cls] = GOAL_STATUS[n.status] || ['?', 'st-none'];
-  return h('span', { class: 'status ' + cls, title: n.status }, mark);
+function statusMark(g) {   // a writing-loop status's mark
+  const [mark, cls] = GOAL_STATUS[g.status] || ['?', 'st-none'];
+  return h('span', { class: 'status ' + cls, title: g.status }, mark);
 }
 
 function anglesChip(unit) {
@@ -682,38 +691,6 @@ function anglesChip(unit) {
   if (!angles || !angles.proposals.length) return null;
   return h('span', { class: 'chip' + (angles.choice ? ' ok' : ''), title: angles.choice ? 'An angle is chosen' : 'Angles proposed, none chosen' },
     (angles.choice ? '✓ ' : '') + angles.proposals.length + ' angle' + (angles.proposals.length > 1 ? 's' : ''));
-}
-
-function drawGoals(list, filter) {
-  for (const d of S.goals.docs) {
-    const nodes = d.nodes, ctx = d.context || {};
-    const drawn = drawTree(list, filter, {
-      nodes, roots: d.roots, kind: 'goal', doc: d.doc, cls: 'goal-row',
-      head: h('div', { class: 'section-head', title: d.path || '' }, d.doc,
-        ctx.genre ? h('span', { class: 'muted small' }, ' · ' + ctx.genre) : null),
-      text: (n) => n.id + ' ' + (n.heading || '') + ' ' + goalText(n) + ' ' + goalFacts(n),
-      cells: (n) => [statusEditButton({ kind: 'goal', doc: d.doc, id: n.id }, statusMark(n)), h('span', { class: 'row-main' },   // status edit
-        h('span', { class: 'row-title clamp' }, (n.heading ? n.heading + ' — ' : '') + goalText(n)),
-        h('span', { class: 'row-note' }, goalFacts(n)))],
-      key: (id) => goalUnit(d.doc, id), unit: (id) => goalUnit(d.doc, id), anchor: (id) => ({ type: 'goal', doc: d.doc, node: id }),
-    });
-    if (!drawn) continue;
-    // angles posted for nodes that are not in the published tree yet (publish --plan-only brings them in)
-    const prefix = goalUnit(d.doc, '');
-    for (const unit of Object.keys(S.angles).filter((u) => u.startsWith(prefix) && !nodes[u.slice(prefix.length)])) {
-      const id = unit.slice(prefix.length);
-      if (filter && !id.toLowerCase().includes(filter)) continue;
-      list.append(h('div', { class: 'row goal-row', dataset: { doc: d.doc, id }, title: unit,
-        onclick: () => select({ kind: 'goal', doc: d.doc, id }) },
-        h('span', { class: 'twist none' }), h('span', { class: 'status st-trial' }, '?'),
-        h('span', { class: 'row-main' }, h('span', { class: 'row-title' }, id),
-          h('span', { class: 'row-note' }, 'not in the published tree yet')), anglesChip(unit)));
-    }
-  }
-  if (!list.children.length) {
-    list.append(h('p', { class: 'muted pad' }, filter ? 'No goal-tree node matches.'
-      : 'No goal tree: a writing workflow keeps one per document in writing/<doc>/tree.json.'));
-  }
 }
 
 function drawComments(list, filter) {
@@ -758,8 +735,7 @@ async function select(sel, opts = {}) {
   render();
   if (opts.stay) return;
   const t = sel.kind === 'thread' ? S.threads.find((x) => x.id === sel.id)
-    : { anchor: { plan: { type: 'plan', node: sel.id }, goal: { type: 'goal', doc: sel.doc, node: sel.id },
-                  hitl: { type: 'hitl', item: sel.id } }[sel.kind] };
+    : { anchor: { plan: { type: 'plan', node: sel.id }, hitl: { type: 'hitl', item: sel.id } }[sel.kind] };
   try {
     if (t && t.anchor) await goAnchor(t, opts.keep ? { stay: true } : {});   // status marks
   } catch (e) {
@@ -767,41 +743,7 @@ async function select(sel, opts = {}) {
   }
 }
 
-// A goal-tree node opens its file at its marker line `% wf:<doc>:<node>`; when
-// text follows the marker, the PDF goes to that text. A node not written yet
-// opens where its text will go (its marker, else `planned`: after its anchor,
-// under the parent's heading, or the end of the file); the detail panel says so.
-// go: options for goSource (status marks: {stay: true} keeps a hidden PDF hidden)
-async function goGoal(n, go = {}) {
-  if (!n) return;
-  const src = n.source;
-  if (src && src.text) {
-    await goSource(src.file, src.line + 1, { keep: true, ...go });
-    return;
-  }
-  const place = src ? { file: src.file, line: src.line } : n.planned;
-  if (!place || !place.file || !place.line || !S.files.has(place.file) ||
-      !await goSource(place.file, place.line, { quiet: true, keep: true, ...go })) pdf.highlight([]);
-}
-
-function unwrittenNotice(doc, n) {
-  const status = (n.status || 'not started').replace(/-/g, ' ');
-  const src = n.source, plan = n.planned;
-  const file = src ? src.file : plan && plan.file;
-  let where = 'no file is planned for it yet';
-  if (file) {
-    const parent = n.parent && goalNode(doc, n.parent);
-    const how = src ? `, at its marker (line ${src.line})`
-      : plan.how === 'after' ? `, after the paragraph its anchor names (line ${plan.line})`
-      : plan.how === 'heading' ? `, under “${parent && parent.heading}” (line ${plan.line})`
-      : plan.how === 'end' ? ', at the end of the file'
-      : ' (not among the sources)';
-    where = `it will go in ${file}${how}`;
-  }
-  return h('p', { class: 'notice', role: 'note' }, `Not written yet (status: ${status}); ${where}.`);
-}
-
-async function goAnchor(t, go = {}) {   // go: status marks, passed on for plan and goal nodes
+async function goAnchor(t, go = {}) {   // go: status marks, passed on for plan nodes
   const a = t.anchor;
   if (a.type === 'source') {
     const at = t.at || a;
@@ -817,8 +759,6 @@ async function goAnchor(t, go = {}) {   // go: status marks, passed on for plan 
     }
   } else if (a.type === 'hitl') {
     await hitl.go(S.hitl.items.find((i) => i.id === a.item));
-  } else if (a.type === 'goal') {
-    await goGoal(goalNode(a.doc, a.node), go);
   }
 }
 
@@ -905,11 +845,9 @@ function drawDetail(force) {
   box.dataset.sel = JSON.stringify(S.selected);
   const sel = S.selected;
   if (!sel) {
-    box.append(h('p', { class: 'muted' }, 'Select a plan node, a goal-tree node, an item to decide, or a comment.'));
+    box.append(h('p', { class: 'muted' }, 'Select a plan node, an item to decide, or a comment.'));
   } else if (sel.kind === 'plan') {
     detailPlan(box, S.plan.nodes[sel.id]);
-  } else if (sel.kind === 'goal') {
-    detailGoal(box, sel.doc, sel.id);
   } else if (sel.kind === 'hitl') {
     hitl.detail(box, S.hitl.items.find((i) => i.id === sel.id));
   } else if (sel.kind === 'thread') {
@@ -947,7 +885,10 @@ function detailPlan(box, n) {
   if (src && src.live && src.removed) {
     box.append(h('p', {}, h('button', { type: 'button', class: 'remove-node', onclick: () => removeNode(n.id) }, 'Remove node')));
   }
-  box.append(anglesView('plan:' + n.id));
+  if (n.goal && n.goal.error) box.append(h('p', { class: 'notice', role: 'note' }, `Goal data: ${n.goal.error}.`));
+  const g = goalOf(n);
+  if (g) goalView(box, n, g);
+  box.append(anglesView('plan:' + n.id, g));
   box.append(h('h3', {}, 'Comments'));
   for (const t of threadsOn({ type: 'plan', node: n.id })) box.append(threadView(t));
   box.append(composer('Comment on this node', { type: 'plan', node: n.id }));
@@ -964,44 +905,36 @@ function placeNotice(src) {
   return h('p', { class: 'notice place-notice', role: 'note' }, text);
 }
 
-function detailGoal(box, doc, id) {
-  const n = goalNode(doc, id);
-  const unit = goalUnit(doc, id);
-  if (!n) {
-    box.append(h('h2', {}, `${doc}: ${id}`));
-    box.append(h('p', { class: 'muted' }, 'This node is not in the published goal tree yet; its angles are below.'));
-  } else {
-    box.append(h('h2', {}, n.heading || `${n.unit} ${n.id}`));
-    box.append(h('p', { class: 'meta' }, statusEditButton({ kind: 'goal', doc, id: n.id }, [statusMark(n), ' ', n.status || 'no status'], 'status-chip'),   // status edit
-      [...new Set([n.unit, n.role, n.position, n.shape, n.function].filter(Boolean))].map((x) => ' · ' + x)));
-    const src = n.source;
-    box.append(h('p', { class: 'meta muted' }, `${doc}:${n.id}`, ' · ',
-      src ? h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); goGoal(n); } },
-        `${src.file}:${src.line}` + (src.text ? '' : ' (no text yet)'))
-        : n.planned && n.planned.line ? h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); goGoal(n); } },
-          `${n.planned.file}:${n.planned.line} (no marker yet)`)
-        : (n.file ? `${n.file} (no marker in the sources)` : 'no place in the sources yet')));
-    if (!(src && src.text) && n.unit !== 'section') box.append(unwrittenNotice(doc, n));
-    box.append(h('h3', {}, 'Takeaway'));
-    box.append(h('p', { class: 'takeaway' }, goalText(n) || '(none yet)'));
-    if (n.takeaway && n.takeaway.motivation) box.append(h('p', { class: 'meta muted' }, 'Motivation: ' + n.takeaway.motivation));
-    if (n.goal && n.takeaway && n.takeaway.text && n.goal !== n.takeaway.text) box.append(h('p', { class: 'meta' }, 'Goal: ' + n.goal));
-    if (n.requests && n.requests.length) {   // requests: what the user asked for (stored with a revision node)
-      box.append(h('h3', {}, 'Requests'), h('ul', { class: 'requests' }, n.requests.map((r) => h('li', {}, r))));
-    }
-    const line = [['Builds on', n.builds_on], ['Prepares', n.prepares], ['Narrative', n.narrative]].filter((x) => x[1]);
-    if (line.length) box.append(h('ul', { class: 'meta' }, line.map(([k, v]) => h('li', {}, `${k}: ${v}`))));
-    if (n.angle) {
-      const all = (n.rounds || []).flatMap((r) => r.angles);
-      const a = all.find((x) => x.id === n.angle.chosen);
-      box.append(h('p', { class: 'meta ok-text' }, 'In the goal tree: angle ', n.angle.chosen,
-        a ? ` (${a.label})` : '', n.angle.text ? `: ${n.angle.text}` : '', n.angle.chosen_by ? `, chosen by ${n.angle.chosen_by}` : ''));
-    }
+// A plan node's goal data (goaldata.py): its writing-loop status (the chip opens the
+// status menu), the unit's facts, takeaway, requests and links, the angle chosen in the
+// goal data, its sentence goals, and the document context on the node that holds it.
+function goalView(box, n, gd) {
+  const g = gd.goal;
+  box.append(h('h3', {}, 'Goal'));
+  box.append(h('p', { class: 'meta goal-meta' }, statusEditButton({ kind: 'goal', id: n.id }, [statusMark(g), ' ', g.status || 'no status'], 'status-chip'),   // status edit
+    [...new Set([g.unit, g.role, g.shape, g.function].filter(Boolean))].map((x) => ' · ' + x)));
+  box.append(h('p', { class: 'takeaway' }, goalText(g) || '(none yet)'));
+  if (g.takeaway && g.takeaway.motivation) box.append(h('p', { class: 'meta muted' }, 'Motivation: ' + g.takeaway.motivation));
+  if (g.goal && g.takeaway && g.takeaway.text && g.goal !== g.takeaway.text) box.append(h('p', { class: 'meta' }, 'Goal: ' + g.goal));
+  if (g.requests && g.requests.length) {   // requests: what the user asked for, beside the goal
+    box.append(h('h3', {}, 'Requests'), h('ul', { class: 'requests' }, g.requests.map((r) => h('li', {}, r))));
   }
-  box.append(anglesView(unit, n));
-  box.append(h('h3', {}, 'Comments'));
-  for (const t of threadsOn({ type: 'goal', doc, node: id })) box.append(threadView(t));
-  box.append(composer('Comment on this node', { type: 'goal', doc, node: id }));
+  const links = [['Builds on', g.builds_on], ['Prepares', g.prepares], ['Narrative', g.narrative]].filter((x) => x[1]);
+  if (links.length) box.append(h('ul', { class: 'meta' }, links.map(([k, v]) => h('li', {}, `${k}: ${v}`))));
+  if (g.angle && g.angle.chosen) {
+    const a = gd.rounds.flatMap((r) => r.angles).find((x) => x.id === g.angle.chosen);
+    box.append(h('p', { class: 'meta ok-text' }, 'In the goal data: angle ', g.angle.chosen,
+      a ? ` (${a.label})` : '', g.angle.text ? `: ${g.angle.text}` : '', g.angle.chosen_by ? `, chosen by ${g.angle.chosen_by}` : ''));
+  }
+  if (gd.sentences.length) {
+    box.append(h('h3', {}, 'Sentences'), h('ol', { class: 'sentences' }, gd.sentences.map((x) => h('li', { dataset: { id: x.id || '' } },
+      statusMark(x), ' ', goalText(x) || '(no goal yet)', x.role ? h('span', { class: 'muted small' }, ' · ' + x.role) : null))));
+  }
+  const ctx = gd.context;
+  if (ctx && Object.keys(ctx).length) {
+    box.append(h('details', { class: 'goal-context' }, h('summary', {}, 'Document context'),
+      h('ul', { class: 'meta' }, Object.entries(ctx).filter(([, v]) => typeof v === 'string').map(([k, v]) => h('li', {}, `${k}: ${v}`)))));
+  }
 }
 
 function quoteBlock(q) {
@@ -1124,8 +1057,8 @@ function requestChip(r) {
     r.time ? h('span', { class: 'muted small' }, ' since ' + when(r.time)) : null);
 }
 
-// The angles of one unit. For a goal-tree node `gnode`, each proposal is matched
-// to its angle in the tree (by `ref` or desk id) for its round, rank and how it
+// The angles of one unit. For a plan node with goal data `gnode`, each proposal is matched
+// to its angle in the goal data's rounds (by `ref` or desk id) for its round, rank and how it
 // serves the takeaway; the current round comes first, ranked, then angles the
 // reviewers added, then the earlier rounds.
 function anglesView(unit, gnode) {
@@ -1179,7 +1112,7 @@ function anglesView(unit, gnode) {
   if (!record.proposals.length) {
     const last = rounds[rounds.length - 1];
     if (last && last.angles.length) {
-      box.append(h('p', { class: 'muted small' }, `Round ${last.round} is only in the goal tree: it was not posted to the desk, so it cannot be chosen here.`));
+      box.append(h('p', { class: 'muted small' }, `Round ${last.round} is only in the goal data: it was not posted to the desk, so it cannot be chosen here.`));
       for (const a of last.angles) {
         box.append(h('div', { class: 'angle tree-only' }, h('div', {}, h('span', { class: 'rank' }, '#' + (a.rank || '?')), ' ',
           h('span', { class: 'angle-statement' }, `${a.label}: ${a.summary}`)),
@@ -1233,7 +1166,7 @@ async function refreshReview(force) {
   if (status.bundle !== S.manifest.bundle_id && !(fromBuild && watched)) newBundle(status.bundle);
   updateStale();
   if (changed || force) { drawList(); drawDetail(force); drawCommentMarks(); updatePins(); }
-  if (statusMarks) statusMarks.update();   // status marks: a new plan or goal trees after a republish
+  if (statusMarks) statusMarks.update();   // status marks: a new plan after a republish
 }
 
 async function loadProject(id) {
@@ -1261,13 +1194,13 @@ async function loadPdf(place) {
   updatePins();
 }
 
-// The bundle's manifest, plan, hitl, goal trees and SyncTeX index.
+// The bundle's manifest, plan, hitl and SyncTeX index.
 async function fetchBundle(id) {
-  const [info, plan, hitl, goals, sync, labels] = await Promise.all([
-    api(`/api/p/${id}/manifest`), api(`/api/p/${id}/plan`), api(`/api/p/${id}/hitl`), api(`/api/p/${id}/goals`),
+  const [info, plan, hitl, sync, labels] = await Promise.all([
+    api(`/api/p/${id}/manifest`), api(`/api/p/${id}/plan`), api(`/api/p/${id}/hitl`),
     api(`/api/p/${id}/synctex`),
     api(`/api/p/${id}/labels`).catch(() => null)]);   // a server without labels: no label has a place
-  S.manifest = info.manifest; S.repo = info.repo; S.plan = plan; S.hitl = hitl; S.goals = goals; S.sync = new SyncIndex(sync);
+  S.manifest = info.manifest; S.repo = info.repo; S.plan = plan; S.hitl = hitl; S.sync = new SyncIndex(sync);
   S.labels = new LabelIndex(labels);
   S.files = new Set(S.manifest.source.files.map((f) => f.path));
   if (groundingMarks) groundingMarks.load(id).catch((e) => say(e.message, true));   // grounding
@@ -1298,7 +1231,7 @@ let placing = false, placed = false, placeTimer = 0;
 function takePlace() {
   const ed = S.current ? { file: S.current, from: cm.getCursor('from'), to: cm.getCursor('to'), scroll: cm.getScrollInfo() } : {};
   return { ...ed, scroll: ed.scroll && { left: ed.scroll.left, top: ed.scroll.top }, sel: S.selected,
-           planTab: S.planTab, sideTab: S.sideTab, list: $('list').scrollTop, pdf: pdf.place() };
+           sideTab: S.sideTab, list: $('list').scrollTop, pdf: pdf.place() };
 }
 
 // Order: file and line, then the selection (drawn only: its own jump would move
@@ -1313,10 +1246,9 @@ async function putPlace(p) {
     } else {
       clearEditor();
     }
-    const sel = p.sel, ok = sel && (sel.kind === 'plan' ? S.plan.nodes[sel.id] : sel.kind === 'goal' ? goalNode(sel.doc, sel.id)
-      : sel.kind === 'hitl' ? S.hitl.items.some((i) => i.id === sel.id) : sel.kind === 'thread' ? S.threads.some((t) => t.id === sel.id) : true);
-    S.selected = ok ? sel : null;
-    if (p.planTab) S.planTab = p.planTab;
+    const sel = p.sel, ok = sel && { plan: () => !!S.plan.nodes[sel.id], hitl: () => S.hitl.items.some((i) => i.id === sel.id),
+      thread: () => S.threads.some((t) => t.id === sel.id), source: () => true, pdf: () => true }[sel.kind];
+    S.selected = ok && ok() ? sel : null;
     if (p.sideTab) S.sideTab = p.sideTab;
     render();
     $('list').scrollTop = p.list || 0;
@@ -1518,10 +1450,6 @@ function defaultCollapsed() {
     n.children.forEach((kid) => walk(kid, depth + 1));
   };
   S.plan.roots.forEach((root) => walk(root, 0));
-  // goal trees: paragraphs start closed (their children are the sentence plan)
-  for (const d of S.goals.docs) {
-    for (const n of Object.values(d.nodes)) if (n.unit === 'paragraph' && n.children.length) out.push(goalUnit(d.doc, n.id));
-  }
   return out;
 }
 
@@ -1638,7 +1566,7 @@ function wire() {
   wireSettings();
   for (const b of document.querySelectorAll('.tabs button[data-tab]')) {
     b.addEventListener('click', () => {
-      if (b.dataset.tab === 'plan' || b.dataset.tab === 'goals') S.planTab = b.dataset.tab; else S.sideTab = b.dataset.tab;
+      if (b.dataset.tab !== 'plan') S.sideTab = b.dataset.tab;
       drawList(); keepPlace();
     });
   }
@@ -1761,8 +1689,6 @@ async function boot() {
   // status marks: the plan pane's status icons beside the text, in the editor gutter and the PDF margin
   statusMarks = new StatusMarks({ cm, pdf, S, curLineOf, placeOf, select: (sel) => select(sel, { keep: true }),
     planMark: (n) => [STATUS_MARK[n.status] || '?', 'st-' + (n.status || 'none')],
-    goalMark: (n) => GOAL_STATUS[n.status] || ['?', 'st-none'],
-    goalTitle: (n) => n.heading || goalText(n) || `${n.unit} ${n.id}`,
     statusMenu: (sel, el) => openStatusMenu(sel, el) });   // status edit
   window.reviewDesk.statusMarks = statusMarks;
   // selection comment: an icon above a selection in the editor or the PDF opens the composer

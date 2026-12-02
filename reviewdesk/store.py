@@ -10,7 +10,7 @@ Everything is a plain JSON file under <data>/review/<project>/:
                                    was made against or last placed in (its
                                    `base`, anchor.py), by its git blob id
     angles/<unit>.json             proposals and the choice for one unit; a unit is
-                                   plan:<plan node id> or goal:<doc>:<goal-tree node id>
+                                   plan:<plan node id>
     queue/claude/pending/<thread id>--<message id>.json
     queue/claude/done/...          the same file, moved once answered
 
@@ -50,7 +50,7 @@ from . import util
 
 CLAUDE = "Claude"
 MODELS = {"opus": "opus", "fable": "fable"}   # mention -> the claude CLI's --model value
-ANCHOR_TYPES = ("source", "pdf", "plan", "hitl", "goal")
+ANCHOR_TYPES = ("source", "pdf", "plan", "hitl")
 VERDICTS = ("approve", "revise", "withdraw")
 
 
@@ -501,7 +501,7 @@ class Store:
 
     def propose_angle(self, unit, author, statement, outline="", round=None, rank=None, ref=None):
         """`round`, `rank` and `ref` come from a writing workflow: the angle
-        round it belongs to, its rank in that round, and its id in the goal tree."""
+        round it belongs to, its rank in that round, and its id in the node's goal data."""
         statement = _one_line(statement)
         meta = {}
         for key, value in (("round", round), ("rank", rank)):
@@ -581,11 +581,9 @@ def item_verdict(threads):
 
 
 def anchor_unit(anchor):
-    """The angle unit a plan or goal anchor belongs to, else None."""
+    """The angle unit a plan anchor belongs to, else None."""
     if anchor.get("type") == "plan":
         return "plan:" + anchor["node"]
-    if anchor.get("type") == "goal":
-        return "goal:{}:{}".format(anchor["doc"], anchor["node"])
     return None
 
 
@@ -673,11 +671,6 @@ def clean_anchor(anchor):
             return out
         if kind == "plan":
             return {"type": "plan", "node": str(anchor["node"])[:300]}
-        if kind == "goal":
-            doc, node = str(anchor["doc"])[:100], str(anchor["node"])[:200]
-            if not re.fullmatch(r"[\w.-]+", doc) or not re.fullmatch(r"[\w.-]+", node):
-                raise StoreError("a goal anchor needs a doc slug and a node id")
-            return {"type": "goal", "doc": doc, "node": node}
         return {"type": "hitl", "item": str(anchor["item"])[:40],
                 "text": str(anchor.get("text", ""))[:300]}
     except (KeyError, TypeError, ValueError):
@@ -697,6 +690,4 @@ def describe_anchor(anchor):
         return "plan {}".format(anchor["node"])
     if kind == "hitl":
         return "hitl {}".format(anchor["item"])
-    if kind == "goal":
-        return "goal {}:{}".format(anchor["doc"], anchor["node"])
     return "?"

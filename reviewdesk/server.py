@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import anchor, auth as auth_mod, bundle, compile as compile_mod, diff as diff_mod, repo, store, util
 from . import config as config_mod, source as source_mod   # commit
-from . import statusedit   # status edit
+from . import goaldata, statusedit   # status edit
 from . import plantree, planmarks   # plan markers: paragraph changes and their one-click actions
 from . import grounding as grounding_mod   # live grounding
 from . import citemarks as citemarks_mod   # exact citation positions
@@ -395,7 +395,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not os.path.isfile(path):
                     return self.send_json({"version": 1, "labels": []})
                 return self.send_file(path, "application/json", {"Cache-Control": "no-cache"})
-            if get and what in ("plan", "hitl", "goals") and not rest:
+            if get and what in ("plan", "hitl") and not rest:
                 return self.send_file(os.path.join(directory, what + ".json"), "application/json",
                                       {"Cache-Control": "no-cache"})
             if get and what == "synctex" and not rest:
@@ -551,8 +551,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def set_status(self, project, user):   # status edit
         """Set a plan node's status through the plans tool (it writes the roll-up of the
-        ancestors) or a goal-tree node's through the store tool, then reread the plan and
-        goal trees into a new bundle (publish --plan-only). -> {"changed": [...], "bundle"}"""
+        ancestors; kind "plan") or its writing-loop status in its goal data (goaldata.py;
+        kind "goal"), then reread the plan into a new bundle (publish --plan-only).
+        -> {"changed": [...], "bundle"}"""
         body = self.read_json()
         kind, node, status = body.get("kind"), body.get("node"), body.get("status")
         if kind not in ("plan", "goal") or not isinstance(node, str) or not isinstance(status, str) or not node:
@@ -564,17 +565,15 @@ class Handler(BaseHTTPRequestHandler):
             if kind == "plan":
                 changed = statusedit.set_plan_status(entry.get("plan_dir"), node, status)
             else:
-                changed = statusedit.set_goal_status(entry.get("writing_root") or entry["latex_root"],
-                                                     str(body.get("doc") or ""), node, status)
-        except statusedit.StatusError as error:
+                changed = goaldata.set_status(entry.get("plan_dir"), node, status)
+        except (statusedit.StatusError, goaldata.GoalDataError) as error:
             raise HttpError(error.status, error.message)
-        self.log_message("status edit: %s set %s %s%s to %s (changed: %s)", user.name, kind,
-                         (str(body.get("doc")) + ":") if kind == "goal" else "", node, status,
+        self.log_message("status edit: %s set %s %s to %s (changed: %s)", user.name, kind, node, status,
                          ", ".join("{} {}->{}".format(c["id"], c["was"], c["status"]) for c in changed) or "none")
         return self.send_json({"changed": changed, "bundle": self.reread_plan(entry, "status edit"), "by": user.name})
 
     def reread_plan(self, entry, what):
-        """A new bundle with the plan and goal trees read again (publish --plan-only), or
+        """A new bundle with the plan (and its goal data) read again (publish --plan-only), or
         None while a build runs (it rereads them itself). -> the bundle id or None"""
         if util.lock_is_free(bundle.build_lock_path(self.app.data_dir)):   # a running build rereads the plan itself
             try:
@@ -593,7 +592,9 @@ class Handler(BaseHTTPRequestHandler):
         """The plan tree placed in the source files as they are on disk now, and its
         paragraph changes (planmarks.check). -> {"out": {"unplanned", "conflicts",
         "removed", "files", "nodes" (the marker places and the no-places of marker
-        nodes, by id), "shas" (the blob id of each file checked)}, "tree", "entry",
+        nodes, by id), "shas" (the blob id of each file checked), "order" (the
+        children, in text order, of each node with a child placed by a marker)},
+        "tree", "entry",
         "texts" ({file: (text, sha)}), "markers"}"""
         entry = self.plan_entry(project)
         empty = {"unplanned": [], "conflicts": [], "removed": [], "files": [], "nodes": {}, "shas": {}}
@@ -611,7 +612,7 @@ class Handler(BaseHTTPRequestHandler):
                 texts[name] = (text, sha)
             return texts[name][0]
 
-        markers = planmarks.Markers(names, read)
+        markers = planmarks.Markers(names, read, manifest["main"])
         tree = plantree.resolve_sources(plantree.load(entry["plan_dir"]), read, files=names,
                                         main=manifest["main"], markers=markers)
         out = planmarks.check(tree, names, read, manifest["main"], markers)
@@ -619,7 +620,10 @@ class Handler(BaseHTTPRequestHandler):
                         if (n.get("source") or {}).get("how") == "marker" or (n.get("source") or {}).get("conflict")
                         or (n.get("source") or {}).get("removed")}
         out["shas"] = {name: texts[name][1] for name in out["files"]}
-        return {"out": out, "tree": tree, "entry": entry, "texts": texts, "markers": markers}
+        # the children of each node with a child placed by a marker, in text order (plantree._text_order) on disk now
+        out["order"] = {i: n["children"] for i, n in tree["nodes"].items()
+                        if any((tree["nodes"][k].get("source") or {}).get("how") == "marker" for k in n["children"])}
+        return {"out": out, "tree": tree, "entry": entry, "texts": texts, "markers": markers, "main": manifest["main"]}
 
     def plan_node(self, project, directory, manifest, user):
         """One click on a paragraph change (planmarks.py):
@@ -628,7 +632,7 @@ class Handler(BaseHTTPRequestHandler):
             `<parent>-p<N>` (planmarks.new_node) and its marker line above it, saved
             to the working tree like a desk save (409 when the file changed on disk);
           {"action": "remove", "node"}: a node whose marker was removed loses its
-            plan file.
+            plan file and its goal data file, if it has one.
         Nothing is guessed: a paragraph, parent or node that is not exactly so is a 409.
         Then the plan is read again into a new bundle. -> {"node", "file", "sha", "bundle"}"""
         body = self.read_json() or {}
@@ -653,6 +657,9 @@ class Handler(BaseHTTPRequestHandler):
                 if node["children"]:
                     raise HttpError(409, "{} has child nodes ({}); nothing was deleted".format(node_id, ", ".join(node["children"])))
                 os.unlink(os.path.join(plan_dir, os.path.basename(node["file"])))
+                with util.file_lock(goaldata.lock_path(plan_dir, node_id)):
+                    if os.path.isfile(goaldata.path(plan_dir, node_id)):
+                        os.unlink(goaldata.path(plan_dir, node_id))
                 self.log_message("plan node: %s removed %s (its marker was removed)", user.name, node_id)
                 out = {"node": node_id, "file": None, "sha": None}
             else:
@@ -679,22 +686,16 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(409, "no unplanned paragraph starts at {}:{}".format(path, line))
         if not para["parent"]:
             raise HttpError(409, "the paragraph at {}:{} has no plan node to go under: {}".format(path, line, para["reason"]))
-        plan_dir, nodes = got["entry"]["plan_dir"], got["tree"]["nodes"]
-        parent = nodes[para["parent"]]
-        node_id = planmarks.next_id(plan_dir, parent["id"], set(got["markers"].by_id) | set(nodes))
-        with open(os.path.join(plan_dir, parent["file"]), encoding="utf-8", errors="replace") as handle:
-            project_field = plantree.split_front_matter(handle.read())[0].get("project")
-        new = planmarks.node_text(node_id, parent["id"], planmarks.title_number(parent["title"]), para["words"], path,
-                                  project_field if isinstance(project_field, str) else None, parent["status"])
+        nodes, saved = got["tree"]["nodes"], {}
+
+        def save(new_text):
+            saved.update(source.save(path, new_text, sha))
+
         try:
-            planmarks.create_file(plan_dir, node_id + ".md", new)
-        except FileExistsError:
-            raise HttpError(409, "a plan file {}.md exists already; nothing was written".format(node_id))
-        try:
-            saved = source.save(path, planmarks.insert_marker(text, line, node_id), sha)
-        except BaseException:
-            os.unlink(os.path.join(plan_dir, node_id + ".md"))
-            raise
+            node_id = planmarks.add_node(got["entry"]["plan_dir"], got["tree"], set(got["markers"].by_id) | set(nodes),
+                                         path, text, line, para["parent"], save, main=path == got["main"])
+        except planmarks.PlanNodeError as error:
+            raise HttpError(409, str(error))
         self.log_message("plan node: %s added %s at %s:%s", user.name, node_id, path, line)
         return {"node": node_id, "file": path, "sha": saved["sha"]}
 

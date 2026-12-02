@@ -1223,73 +1223,74 @@ try {
     choice && choice.chosen_by === args.user && choice.proposed_by === 'Claude' && !!choice.time, choice && `${choice.chosen_by} chose "${choice.statement}"`);
   await shot('5-angles');
 
-  // -- goal trees: the writing workflows' writing/<doc>/tree.json ----------------
-  if (plan.goalDoc) {
-    const gunit = `goal:${plan.goalDoc}:${plan.goalWaiting}`;
-    // what the workflow engine runs when a unit's angles are ready
+  // -- goal data: a plan node's <id>.goal.json (goaldata.py), shown in its detail panel ----
+  if (plan.goal) {
+    const G = plan.goal, gunit = `plan:${G.node}`;
+    // what the writing loop runs when a unit's angles are ready
     const post = (statement, round, rank, ref) => execFileSync(cli, ['--data', args.data, 'angles', 'add', args.project, gunit, statement,
       '--outline', 'Axis: tone\nForegrounds: the reason\nGives up: generality', '--round', String(round), '--rank', String(rank), '--ref', ref]).toString();
-    post('Point to the page: say the details follow on the next page', 1, 1, 'r1a');
-    post('List the details: name them in one sentence', 1, 2, 'r1b');
-    post('Page break as a pause: call the page break a pause before the details', 2, 2, 'r2b');
-    post('Page for the test: say the details sit on page two so a link can be checked', 2, 1, 'r2a');
+    post('Question first: ask the question, then cite the evidence', 1, 1, 'r1a');
+    post('Evidence first: cite the evidence, then draw the question', 1, 2, 'r1b');
+    post('Question as a contrast: set trained models against older programs', 2, 2, 'r2b');
+    post('One-line question: one short sentence asks it', 2, 1, 'r2a');
     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     await page.waitForFunction((u) => !!window.reviewDesk.S.angles[u], gunit);
-    await page.click('.tabs button[data-tab=goals]');
-    await page.waitForSelector('.goal-row');
-    const goalRows = await page.locator(`.goal-row[data-doc="${plan.goalDoc}"]`).count();
-    check('goals tab lists the goal tree with unit, role, position and status', goalRows === plan.goalCount &&
-      /paragraph s\.g2 · elaboration · body · angles-proposed/.test(await page.textContent(`.goal-row[data-id="${plan.goalWaiting}"]`)),
-      `${goalRows} rows`);
-    await page.evaluate(() => window.reviewDesk.pdf.highlight([]));
-    await page.click(`.goal-row[data-doc="${plan.goalDoc}"][data-id="${plan.goalWritten}"]`);
-    await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.goalFile);
-    await page.waitForSelector('.hl');
-    s = await state();
-    check('a goal-tree node with text opens its source below the marker and its PDF place',
-      s.file === plan.goalFile && s.line === plan.goalLine && s.hl[0] === plan.goalPage, `${s.file}:${s.line}, p${s.hl[0]}`);
-    await page.click(`.goal-row[data-doc="${plan.goalDoc}"][data-id="${plan.goalWaiting}"]`);
+    await page.fill('#filter', '');
+    await page.dispatchEvent('#filter', 'input');
+    const row = `.plan-row[data-id="${G.node}"]`;
+    await page.waitForSelector(row);
+    check('the plan tree is the only tree: no Goals tab; a node with goal data shows its writing-loop status',
+      !(await page.$('.tabs button[data-tab=goals]')) && (await page.textContent(`${row} .goal-chip`)) === G.status,
+      await page.textContent(row));
+    await page.click(row);
     await page.waitForSelector('#detail .angles > .angle');
     const order = await page.$$eval('#detail .angles > .angle', (els) => els.map((e) => e.dataset.ref));
     const earlier = await page.locator('#detail details.earlier .angle').count();
-    check('goal node shows its takeaway and the current round first, ranked; earlier rounds folded',
-      (await page.textContent('#detail .takeaway')) === plan.goalTakeaway && order.join() === 'r2a,r2b' && earlier === 2 &&
-      /Round 2 · variants of r1a/.test(await page.textContent('#detail .round-head')), `${order.join()} + ${earlier} earlier`);
+    const shown = await page.evaluate(() => ({ takeaway: document.querySelector('#detail .takeaway').textContent,
+      sentences: document.querySelectorAll('#detail .sentences li').length, requests: document.querySelectorAll('#detail .requests li').length,
+      status: document.querySelector('#detail button.status-edit[data-status-kind="goal"]').textContent }));
+    check('a plan node shows its goal data: takeaway, loop status, requests and sentences; the current round first, ranked; earlier rounds folded',
+      shown.takeaway === G.takeaway && shown.sentences === 2 && shown.requests === 1 && shown.status.includes(G.status) &&
+      order.join() === 'r2a,r2b' && earlier === 2 && /Round 2 · variants of r1a/.test(await page.textContent('#detail .round-head')),
+      JSON.stringify([shown, order, earlier]));
     await page.check('#detail .angles > .angle[data-ref="r2b"] input[type=radio]');
     await page.waitForSelector('#detail .angle.chosen[data-ref="r2b"]');
-    await page.fill('#detail .new-angle input', 'Skip the pointer and start with the first detail');
+    await page.fill('#detail .new-angle input', 'Skip the question and start with the evidence');
     await page.click('#detail .new-angle button[type=submit]');
     await page.waitForFunction(() => document.querySelectorAll('#detail .angles > .angle').length === 3);
     await page.click('#detail .angle[data-ref="r2b"] button.link');
-    await page.fill('#detail .angle form input[type=text]', 'Page break as a pause: call the page break a short pause');
+    await page.fill('#detail .angle form input[type=text]', 'Question as a contrast: set trained models against a short program');
     await page.click('#detail .angle form button[type=submit]');
-    await page.waitForFunction(() => /short pause/.test(document.querySelector('#detail .angles').textContent));
-    await page.fill('#detail > form.composer textarea', 'like r2a but mention the PDF link');
+    await page.waitForFunction(() => /short program/.test(document.querySelector('#detail .angles').textContent));
+    await page.fill('#detail > form.composer textarea', 'like r2a but name the paper');
     await page.click('#detail > form.composer button[type=submit]');
     await page.waitForSelector('#detail .thread');
     const back = JSON.parse(execFileSync(cli, ['--data', args.data, 'angles', 'status', args.project, gunit, '--json']).toString()).units[0];
-    check('goal node: choice, edit and comment read back by `angles status` as the workflow reads them',
+    check('goal data: choice, edit and a request for variants read back by `angles status` as the writing loop reads them',
       back.chosen && back.ref === 'r2b' && back.round === 2 && back.chosen_by === args.user && back.proposed_by === 'Claude' &&
-      back.edited === true && /short pause/.test(back.statement) && back.comments.length === 1 &&
-      back.comments[0].text === 'like r2a but mention the PDF link', JSON.stringify(back).slice(0, 160));
+      back.edited === true && /short program/.test(back.statement) && back.comments.length === 1 &&
+      back.comments[0].text === 'like r2a but name the paper', JSON.stringify(back).slice(0, 160));
     await shot('7-goal-tree');
+    // the loop status: its own menu, written to the node's goal data only (the throwaway plan dir)
+    await page.click('#detail button.status-edit[data-status-kind="goal"]');
+    await page.waitForSelector('.status-menu');
+    const items = await page.$$eval('.status-menu-item', (els) => els.map((b) => b.dataset.status));
+    await page.click('.status-menu-item[data-status="angle-chosen"]');
+    await page.waitForFunction((id) => { const n = window.reviewDesk.S.plan.nodes[id]; return n.goal && n.goal.goal.status === 'angle-chosen'; }, G.node);
+    const plansCopy = path.join(path.dirname(args.data), path.basename(args.data) + '-plans', 'paper');
+    const goalOn = (dir) => JSON.parse(fs.readFileSync(path.join(dir, G.node + '.goal.json'), 'utf8')).goal.status;
+    const planOn = (dir) => (fs.readFileSync(path.join(dir, G.node + '.md'), 'utf8').match(/^status: (\w+)/m) || [])[1];
+    const example = path.resolve(here, '..', '..', 'examples', 'paper-plans');
+    check('goal data: the loop status menu lists the writing-loop statuses; a pick changes the goal data only, not the plan status, in the throwaway plan dir only',
+      items[0] === 'goal-set' && items.includes('angle-chosen') && !items.includes('trial') && goalOn(plansCopy) === 'angle-chosen' &&
+      planOn(plansCopy) === G.planStatus && goalOn(example) === G.status && (await page.textContent(`${row} .goal-chip`)) === 'angle-chosen',
+      JSON.stringify([items.length, goalOn(plansCopy), planOn(plansCopy)]));
     await page.click('.tabs button[data-tab=comments]');
-    const gthread = back.comments[0].id;
-    check('the goal-node comment is listed with its node', /Goal tree paper/.test(await page.textContent(`.thread-row[data-id="${gthread}"]`)));
-    // a node with no text yet: opens where it will go and says so
-    await page.click('.tabs button[data-tab=goals]');
-    await page.click(`.goal-row[data-doc="${plan.goalDoc}"][data-id="${plan.goalUnwritten}"]`);
-    await page.waitForSelector('#detail .notice');
-    await page.waitForFunction((l) => window.reviewDesk.cm.getCursor('from').line + 1 === l, plan.goalUnwrittenLine, { timeout: 5000 }).catch(() => {});
-    s = await state();
-    const notice = await page.textContent('#detail .notice');
-    check('an unwritten goal node opens its place in the file and shows a notice',
-      s.file === plan.goalFile && s.line === plan.goalUnwrittenLine && /^Not written yet \(status: goal set\); it will go in sections\/method\.tex/.test(notice),
-      `${s.file}:${s.line} "${notice}"`);
+    check('the comment on the node is listed with its plan node', new RegExp(`Plan: ${G.title}`).test(await page.textContent(`.thread-row[data-id="${back.comments[0].id}"]`)));
   }
 
   // status marks: the plan pane's status icons in the editor gutter and the PDF margin (statusmarks.js)
-  if (plan.goalDoc) {
+  if (plan.goal) {
     await page.evaluate((f) => window.reviewDesk.openFile(f), plan.nodeFile);
     // the editor lines (1-based) of the gutter marks, with their class and text
     const gutterMarks = () => page.evaluate(() => {
@@ -1325,12 +1326,6 @@ try {
     check('status marks: the same icon in the PDF margin, just left of the node\'s heading and level with it, clear of the change bars',
       pm && pm.text === '✓' && /st-done/.test(pm.cls) && pm.right < pm.textLeft && pm.textLeft - pm.right < 60 &&
       pm.top <= pm.textMid && pm.bottom >= pm.textMid && pm.clearOfBars && /^Plan node 2\.1 Details · done/.test(pm.label), JSON.stringify(pm));
-    const gg = gm.find((m) => m.kind === 'goal' && m.id === plan.goalWritten);
-    await toPage(plan.goalPage);
-    const gp = await pdfMark('goal', plan.goalWritten, plan.goalPage, 'The method has one step');
-    check('status marks: a goal-tree node shows its icon at its marker line in the gutter and beside its first text line in the PDF',
-      gg && gg.line === plan.goalLine - 1 && gp && gp.right < gp.textLeft && gp.top <= gp.textMid && gp.bottom >= gp.textMid,
-      JSON.stringify([gg, gp]));
     // a click selects the node and keeps the layout: hidden panes stay hidden
     const panes = () => page.$$eval('#panes > .pane', (els) => els.filter((e) => !e.hidden).map((e) => e.dataset.pane).join());
     await page.click('.pane-toggle[data-pane="side"]');
@@ -1341,8 +1336,8 @@ try {
     const afterPdf = await panes();
     await page.click('.pane-toggle[data-pane="pdf"]');
     const noPdf = await panes();
-    await page.click(`.CodeMirror .rd-status-mark[data-kind="goal"][data-id="${plan.goalWritten}"]`);
-    await page.waitForFunction((id) => { const s = window.reviewDesk.S.selected; return s && s.kind === 'goal' && s.id === id; }, plan.goalWritten);
+    await page.click(`.CodeMirror .rd-status-mark[data-kind="plan"][data-id="${plan.goal.gutterNode}"]`);
+    await page.waitForFunction((id) => { const s = window.reviewDesk.S.selected; return s && s.kind === 'plan' && s.id === id; }, plan.goal.gutterNode);
     await page.waitForTimeout(200);
     const afterGutter = await panes();
     const focusable = await page.evaluate(() => { const b = document.querySelector('#pdf .status-mark'); return !!b && b.tagName === 'BUTTON' && b.tabIndex === 0; });
@@ -1424,7 +1419,7 @@ try {
 
   // status edit: a right-click on a mark opens the status menu; a pick goes through the plans
   // tool (run.sh gives the server a throwaway copy of the plan dir) and the roll-up shows at once
-  if (plan.goalDoc) {
+  if (plan.goal) {
     const node = '01-intro-contribution', parent = '01-intro', file = 'sections/intro.tex';
     await page.click('.tabs button[data-tab=plan]');
     await page.evaluate((f) => window.reviewDesk.openFile(f), file);
@@ -2136,6 +2131,27 @@ try {
     await page.waitForFunction((l) => window.reviewDesk.cm.getCursor('from').line + 1 === l, M.lines[0] + 1, { timeout: 5000 }).catch(() => {});
     sel = await page.evaluate(() => { const { cm } = window.reviewDesk; return [cm.getCursor('from').line + 1, cm.getCursor('to').line + 1]; });
     check('the new node goes to its paragraph, below its marker', sel.join() === `${M.lines[0] + 1},${M.lines[0] + 4}`, sel.join());
+    // text order and prose only: the new node's marker is above the older node's, so its row comes first (whatever
+    // their order: says); a display inside a paragraph splits nothing and a float on its own is no paragraph
+    const rowAt = await page.evaluate((ids) => { const all = [...document.querySelectorAll('#list .plan-row')].map((r) => r.dataset.id);
+      return ids.map((i) => all.indexOf(i)); }, [M.newNode, M.node]);
+    const parts = after.split('\n');
+    const first = parts.indexOf(`% plan: ${M.node}`) + 2;          // the marked paragraph's second line
+    parts.splice(first, 0, '\\begin{equation}', 'x = y', '\\end{equation}');
+    const withMath = parts.join('\n') + '\n\\begin{figure}\n\\centering\n\\fbox{A figure}\n\\end{figure}\n';
+    fs.writeFileSync(srcPath, withMath);
+    await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, withMath, { timeout: 15000 }).catch(() => {});
+    await page.evaluate(() => window.reviewDesk.refreshPlanCheck());
+    const ends = first;                                             // the paragraph's first line, 1-based
+    await page.waitForFunction(([id, l]) => { const c = window.reviewDesk.S.planCheck; return c && c.nodes[id] && c.nodes[id].end_line === l + 4; },
+      [M.node, ends], { timeout: 15000 }).catch(() => {});
+    const placed = await page.evaluate((id) => window.reviewDesk.S.planCheck.nodes[id], M.node);
+    rows = await paraRows();
+    check('paragraph nodes come in their markers\' order in the file; a display inside a paragraph and a float are no paragraph of their own',
+      rowAt[0] >= 0 && rowAt[0] < rowAt[1] && placed.how === 'marker' && placed.line === ends && placed.end_line === ends + 4 &&
+      JSON.stringify(rows.map((r) => r.line)) === JSON.stringify(M.lines.slice(1).map((l) => l + 4)), JSON.stringify({ rowAt, placed, rows }));
+    fs.writeFileSync(srcPath, after);
+    await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, after, { timeout: 15000 }).catch(() => {});
     // c. a marker moved onto a paragraph that has one: both nodes say so, nothing is fixed
     const moved = after.replace(`% plan: ${M.newNode}\n`, '').replace(`% plan: ${M.node}\n`, `% plan: ${M.newNode}\n% plan: ${M.node}\n`);
     fs.writeFileSync(srcPath, moved);

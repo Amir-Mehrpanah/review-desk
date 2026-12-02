@@ -28,7 +28,7 @@
   <span id="message" class="muted" role="status"></span>
   <div id="layoutbar" role="toolbar" aria-label="Panes">
     <button type="button" class="pane-toggle" data-pane="files" aria-pressed="false" aria-controls="files-pane" title="Show or hide the file explorer">Files</button>
-    <button type="button" class="pane-toggle" data-pane="plan" aria-pressed="true" aria-controls="left" title="Show or hide the plan and goal trees">Plan</button>
+    <button type="button" class="pane-toggle" data-pane="plan" aria-pressed="true" aria-controls="left" title="Show or hide the plan tree">Plan</button>
     <button type="button" class="pane-toggle" data-pane="editor" aria-pressed="true" aria-controls="mid" title="Show or hide the source editor">Source</button>
     <button type="button" class="pane-toggle" data-pane="pdf" aria-pressed="true" aria-controls="right" title="Show or hide the PDF">PDF</button>
     <button type="button" class="pane-toggle" data-pane="side" aria-pressed="true" aria-controls="side" title="Show or hide the human-in-the-loop items (to decide, review or approve) and the comments">HITL</button>
@@ -75,13 +75,12 @@
     </div>
     <nav id="file-tree" class="list" aria-label="Source files"></nav>
   </section>
-  <section id="left" class="pane" data-pane="plan" aria-label="Plan and goal trees">
+  <section id="left" class="pane" data-pane="plan" aria-label="Plan tree">
     <div class="pane-tabs">
       <div class="tabs" role="tablist" aria-label="Trees">
         <button type="button" role="tab" data-tab="plan" class="active">Plan <span class="count" id="count-plan"></span></button>
-        <button type="button" role="tab" data-tab="goals" title="The writing workflows' goal trees">Goals <span class="count" id="count-goals"></span></button>
       </div>
-      <button type="button" class="pane-close" data-pane="plan" aria-label="Hide the plan and goal trees" title="Hide the plan and goal trees">&times;</button>
+      <button type="button" class="pane-close" data-pane="plan" aria-label="Hide the plan tree" title="Hide the plan tree">&times;</button>
     </div>
     <div class="tab-tools">
       <input id="filter" type="search" placeholder="Filter" aria-label="Filter the tree">
@@ -124,7 +123,7 @@
     </div>
     <div id="side-list" class="list" tabindex="0"></div>
     <div class="hsplit" id="split-detail" title="Drag to resize"></div>
-    <div id="detail" class="detail"><p class="muted">Select a plan node, a goal-tree node, an item to decide, or a comment.</p></div>
+    <div id="detail" class="detail"><p class="muted">Select a plan node, an item to decide, or a comment.</p></div>
   </section>
   <p id="no-panes" class="muted" hidden>All panes are hidden. Show one with the buttons above.</p>
 </main>

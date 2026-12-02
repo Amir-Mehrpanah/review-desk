@@ -1,0 +1,33 @@
+{
+ "version": 1,
+ "node": "03-related-attribution",
+ "context": null,
+ "goal": {
+  "unit": "paragraph",
+  "role": "elaboration",
+  "shape": "point-first",
+  "goal": "The reader sees that attribution methods raise the same question for trained models.",
+  "goal_source": "user",
+  "takeaway": {"text": "Attribution methods do not always point to the features a model uses.", "motivation": "Tie the older works to the question of the paper."},
+  "status": "angles-proposed",
+  "function": "bridge",
+  "builds_on": "the two older works",
+  "prepares": "the method section",
+  "requests": ["cite one paper whose PDF ships with the example"]
+ },
+ "rounds": [
+  {"round": 1, "kind": "explore", "base": null, "feedback": null, "angles": [
+   {"id": "r1a", "round": 1, "rank": 1, "label": "Question first", "axis": "order", "summary": "Ask the question, then cite the evidence.", "serves_takeaway": "the question leads to the evidence"},
+   {"id": "r1b", "round": 1, "rank": 2, "label": "Evidence first", "axis": "order", "summary": "Cite the evidence, then draw the question.", "serves_takeaway": "the evidence carries the point"}]},
+  {"round": 2, "kind": "variants", "base": "r1a", "feedback": "shorter", "angles": [
+   {"id": "r2a", "round": 2, "rank": 1, "label": "One-line question", "axis": "length", "summary": "One short sentence asks it.", "variant_of": "r1a", "serves_takeaway": "short and direct"},
+   {"id": "r2b", "round": 2, "rank": 2, "label": "Question as a contrast", "axis": "tone", "summary": "Set trained models against the older programs.", "variant_of": "r1a", "serves_takeaway": "the contrast carries it"}]}
+ ],
+ "sentences": [
+  {"id": "n1", "position": "opening", "role": "claim", "goal": "Name the question for trained models.", "status": "written"},
+  {"id": "n2", "position": "closing", "role": "evidence", "goal": "Cite the evidence that attributions can miss the features a model uses.", "status": "written"}
+ ],
+ "ledger": [],
+ "revisions": [],
+ "migrated_from": null
+}

@@ -8,7 +8,7 @@
 // the others and showing it again takes back the same share.
 
 export const PANES = ['files', 'plan', 'editor', 'pdf', 'side'];
-const LABELS = { files: 'file explorer', plan: 'plan and goal trees', editor: 'source editor', pdf: 'PDF',
+const LABELS = { files: 'file explorer', plan: 'plan tree', editor: 'source editor', pdf: 'PDF',
                  side: 'comments and items to decide' };
 const DEFAULT_VISIBLE = ['plan', 'editor', 'pdf', 'side'];
 const DEFAULT_WEIGHTS = { files: 0.7, plan: 1.1, editor: 1.6, pdf: 1.7, side: 1.1 };

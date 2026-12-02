@@ -18,9 +18,8 @@ example paper.
           "synctex": "/path/to/main.synctex.gz",     optional, for a prebuilt PDF
           "plan_dir": "/path/to/plans/mybook",       optional
           "hitl": "/path/to/human_in_the_loop.txt",  optional
-          "writing_root": "/path/to/project",        optional: where the writing workflows keep
-                                                   writing/<doc>/tree.json (their `root`);
-                                                   default: latex_root
+          "writing_root": "/path/to/project",        optional: the writing workflows' `root`, where
+                                                   cited_papers/ is looked for first (grounding.py)
           "build": {                                 optional: SyncTeX-enabled build in a copy
             "work_dir": "var/build/mybook",
             "engine": "lualatex",                  pdflatex (default), xelatex or lualatex

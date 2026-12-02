@@ -10,7 +10,8 @@ A node may name its source with a line such as
     **Source:** `chapters/background/attribution.tex`, label `sec:background-attribution`
 A paragraph's node is placed by a marker line `% plan: <node id>` directly above
 the paragraph in the source (planmarks.py); `place: marker` in its front matter
-says it has no other place, so a node whose marker is gone says so.
+says it has no other place, so a node whose marker is gone says so. Such nodes
+come in the order of their markers in the file, not of `order:` (`_text_order`).
 """
 import os
 import re
@@ -149,6 +150,7 @@ def resolve_sources(tree, read_file, files=None, main=None, markers=None):
     asked for more than once); `files` lists the source files and `main` is
     the main file; both are optional (markers are looked for in `files` and the
     named files; `markers`, a planmarks.Markers of them, is made when not given).
+    Siblings placed by markers are then put in text order (`_text_order`).
     The rules, in this order (source["how"]):
 
     - "label": the node's **Source:** names a file and a label, and
@@ -190,13 +192,32 @@ def resolve_sources(tree, read_file, files=None, main=None, markers=None):
         return index
 
     if markers is None:
-        markers = planmarks.Markers(list(files or []) + declared_files, read_file)
+        markers = planmarks.Markers(list(files or []) + declared_files, read_file, main)
     nodes = tree["nodes"]
     for node_id in _top_down(tree):
         node = nodes[node_id]
         declared = node.get("source")
         node["source"] = _place(node, declared, nodes, read_file, get_index, markers)
+    _text_order(tree)
     return tree
+
+
+def _text_order(tree):
+    """Siblings placed by their markers in text order: the siblings placed by a
+    marker in one file take the places in the list (`order:`) they hold
+    together, sorted by their marker's line; every other sibling keeps its
+    place. A node's p-number is only its id."""
+    nodes = tree["nodes"]
+    for kids in [tree["roots"]] + [n["children"] for n in nodes.values()]:
+        slots = {}
+        for pos, kid in enumerate(kids):
+            src = nodes[kid].get("source") or {}
+            if src.get("how") == "marker":
+                slots.setdefault(src["file"], []).append(pos)
+        for positions in slots.values():
+            ordered = sorted((kids[p] for p in positions), key=lambda k: nodes[k]["source"]["marker_line"])
+            for pos, kid in zip(positions, ordered):
+                kids[pos] = kid
 
 
 def _place(node, declared, nodes, read_file, get_index, markers):

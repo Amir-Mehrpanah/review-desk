@@ -5,7 +5,7 @@ import os
 import tempfile
 import unittest
 
-from reviewdesk import bundle, goals, grounding
+from reviewdesk import bundle, grounding
 from tests import helpers
 from tests.helpers import git
 
@@ -305,17 +305,6 @@ class PublishTest(unittest.TestCase):
         self.assertEqual([(i["file"], i["line"], i["key"], i["state"]) for i in data["unchecked"]["pdf"]],
                          [("sec/intro.tex", 2, "lap19", "unchecked"), ("sec/intro.tex", 3, "a1", "unchecked"),
                           ("sec/intro.tex", 3, "b2", "unchecked"), ("sec/intro.tex", 3, "lap19", "unchecked")])
-
-
-class GoalRequestsTest(unittest.TestCase):
-    def test_requests_are_kept_beside_the_goal(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "tree.json")
-            helpers.write(path, json.dumps({"root": {"id": "s", "goal": "G", "requests": ["shorter", "  "]},
-                                            "revisions": {"r1": {"id": "r1", "goal": "T", "requests": "one ask"}}}))
-            nodes = goals.load_tree("d", path, {}, lambda n: None)["nodes"]
-        self.assertEqual(nodes["s"]["requests"], ["shorter"])
-        self.assertEqual((nodes["r1"]["goal"], nodes["r1"]["requests"]), ("T", ["one ask"]))
 
 
 if __name__ == "__main__":

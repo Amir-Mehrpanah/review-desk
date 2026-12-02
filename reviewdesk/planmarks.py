@@ -6,13 +6,20 @@ node's place is that paragraph: from the line after the marker to the last
 line before the next blank line (or heading line). Nothing is searched for: a
 node is found by its id on marker lines only, and a paragraph by its lines.
 
-Lines are of these kinds (`line_kind`): blank, marker, comment (a `%` line
-that is not a marker), label (only `\\label{...}`), heading (only a sectioning
-command with its title, and labels) and prose (every other line). A paragraph
-starts at a prose line that follows a blank line, a heading line or the start
-of the file, with comment, label and marker lines between them allowed; it
-ends before the next blank or heading line. The markers above a paragraph are
-the marker lines directly above its first line.
+Lines are of these kinds (`line_kind`, then `kinds`): blank, marker, comment
+(a `%` line that is not a marker), label (only `\\label{...}`), heading (only a
+sectioning command with its title, and labels), prose (a line with a character
+that TeX typesets as prose: commentmarks.contexts says the text there is
+prose, the allow-list commentmarks.PROSE_ENVS: the document body and the items
+of itemize, enumerate and description; never math, a float, a table, verbatim or
+any other environment, nor a command's argument such as an \\input's file name)
+and other (every other line, such as `\\begin{figure}`, display math,
+`\\input{...}`, `\\centering`). A paragraph is the prose lines of a run of
+lines with no blank or heading line in it: from its first prose line to its
+last; a display or a float inside the run splits nothing and its lines are not
+the paragraph's text, and a run without a prose line is no paragraph. The
+markers above a paragraph are the marker lines directly above its first prose
+line.
 
 `check` finds the paragraph changes in every source file that holds at least
 one marker:
@@ -25,17 +32,22 @@ one marker:
 - a removed marker: a node that is placed by a marker (`place: marker` in its
   front matter) and whose id is on no marker line.
 
-Nothing here writes a source file; `new_node` writes a new plan file.
+Nothing here writes a source file itself; `add_node` writes a new plan file
+and hands the source with the new marker to its caller's save (the desk's
+"Add node" and `review-desk plan add-node`).
 """
 import os
 import re
 import tempfile
 
-from . import headings
+from . import commentmarks, headings
 
 MARKER = re.compile(r"% plan: (\S+)")
 _HEAD = re.compile(r"\\(?:part|chapter|section|subsection|subsubsection|paragraph)\*?(?![A-Za-z@])")
 _LABELS = re.compile(r"(?:\\label\{[^{}]*\}\s*)+")
+# characters that are no typeset text of their own (a command, a group, an argument's brackets, math
+# shifts, a comment, an alignment tab, a tie, math-only characters)
+_NOT_TEXT = set("\\{}[]$%&~^_#")
 WORDS = 8                                   # the words of a paragraph shown (and put in a new node's title)
 
 
@@ -81,47 +93,68 @@ def line_kind(line):
     return "prose"
 
 
-def scan(text):
-    """-> (paragraphs, markers) of one file. A paragraph is {"line", "end_line",
+def kinds(text, lines, main=False):
+    """The kind of each line of `text` (`lines`: lines_of(text)): line_kind, with
+    a prose line that has no character typeset as prose (commentmarks.contexts)
+    made "other". `main`: the text is a main file (its preamble is no prose)."""
+    out = [line_kind(line) for line in lines]
+    starts, at = [], 0
+    for line in lines:
+        starts.append(at)
+        at += len(line) + 1 + (1 if text[at + len(line):at + len(line) + 1] == "\r" else 0)
+    queries = {k: [starts[k] + j for j, c in enumerate(lines[k]) if not c.isspace() and c not in _NOT_TEXT]
+               for k, kind in enumerate(out) if kind == "prose"}
+    ctx = commentmarks.contexts(text, [o for offsets in queries.values() for o in offsets], main)
+    for k, offsets in queries.items():
+        if not any(ctx.get(o, "") is None for o in offsets):
+            out[k] = "other"
+    return out
+
+
+def scan(text, main=False):
+    """-> (paragraphs, markers) of one file (`main`: a main file, with a preamble).
+    A paragraph is {"line", "end_line" (its first and last prose line),
     "markers": [{"id", "line"}], "words"}; a marker {"id", "line", "paragraph"}
     where paragraph is the index of the paragraph it is directly above, or None."""
     lines = lines_of(text)
-    kinds = [line_kind(line) for line in lines]
+    kind = kinds(text, lines, main)
     paragraphs, above = [], {}
-    in_paragraph = False
-    for i, kind in enumerate(kinds):
-        if kind in ("blank", "heading"):
-            in_paragraph = False
-        elif kind == "prose" and not in_paragraph:
-            in_paragraph = True
-            end = i
-            while end + 1 < len(kinds) and kinds[end + 1] not in ("blank", "heading"):
-                end += 1
-            first = i
-            while first > 0 and kinds[first - 1] == "marker":
+    i = 0
+    while i < len(kind):
+        if kind[i] in ("blank", "heading"):
+            i += 1
+            continue
+        last = i
+        while last + 1 < len(kind) and kind[last + 1] not in ("blank", "heading"):
+            last += 1
+        prose = [k for k in range(i, last + 1) if kind[k] == "prose"]
+        if prose:
+            first = prose[0]
+            while first > 0 and kind[first - 1] == "marker":
                 first -= 1
-            marks = [{"id": marker_id(lines[k]), "line": k + 1} for k in range(first, i)]
+            marks = [{"id": marker_id(lines[k]), "line": k + 1} for k in range(first, prose[0])]
             for mark in marks:
                 above[mark["line"]] = len(paragraphs)
-            paragraphs.append({"line": i + 1, "end_line": end + 1, "markers": marks,
-                               "words": " ".join(headings.strip_comments("\n".join(lines[i:end + 1])).split()[:WORDS])})
-    markers = [{"id": marker_id(lines[i]), "line": i + 1, "paragraph": above.get(i + 1)}
-               for i, kind in enumerate(kinds) if kind == "marker"]
+            words = headings.strip_comments("\n".join(lines[k] for k in prose)).split()[:WORDS]
+            paragraphs.append({"line": prose[0] + 1, "end_line": prose[-1] + 1, "markers": marks, "words": " ".join(words)})
+        i = last + 1
+    markers = [{"id": marker_id(lines[k]), "line": k + 1, "paragraph": above.get(k + 1)}
+               for k, kd in enumerate(kind) if kd == "marker"]
     return paragraphs, markers
 
 
 class Markers:
     """The markers of the source files: `by_id[id]` -> [{"file", "line", "paragraph"
     (the paragraph dict or None)}]; `files[name]` -> (paragraphs, markers) of each
-    file that holds a marker."""
+    file that holds a marker (`main`: the main file, read with its preamble)."""
 
-    def __init__(self, files, read_file):
+    def __init__(self, files, read_file, main=None):
         self.by_id, self.files = {}, {}
         for name in dict.fromkeys(files or []):
             text = read_file(name)
             if text is None or "% plan: " not in text:
                 continue
-            paragraphs, markers = scan(text)
+            paragraphs, markers = scan(text, name == main)
             if not markers:
                 continue
             self.files[name] = (paragraphs, markers)
@@ -190,7 +223,7 @@ def check(tree, files, read_file, main=None, markers=None):
     {"unplanned": [{"file", "line", "end_line", "words", "parent", "reason"}],
      "conflicts": [{"file", "line", "nodes", "reason"}],
      "removed": [node id], "files": [names of the files that hold a marker]}"""
-    markers = markers or Markers(files, read_file)
+    markers = markers or Markers(files, read_file, main)
     index = headings.Index(list(files or []), read_file, main)
     nodes = tree["nodes"]
     unplanned, conflicts = [], []
@@ -217,6 +250,46 @@ def check(tree, files, read_file, main=None, markers=None):
                                   "reason": "one node on {} markers".format(len(hits))})
     gone = sorted(i for i, n in nodes.items() if (n.get("source") or {}).get("removed"))
     return {"unplanned": unplanned, "conflicts": conflicts, "removed": gone, "files": sorted(markers.files)}
+
+
+class PlanNodeError(Exception):
+    """A paragraph's node that cannot be added as asked; nothing was written."""
+
+
+def add_node(plan_dir, tree, taken, file_name, text, line, parent_id, save, main=False):
+    """Add the plan node of the paragraph whose first prose line is line `line`
+    of `file_name` (its text `text`; `main`: the main file) under `parent_id`:
+    the plan file `<parent>-p<N>` (next_id, `taken`: the ids not to use again;
+    node_text) and the text with its marker above that line, given to
+    `save(new text)`; when the save fails the plan file is removed again.
+    PlanNodeError when the line is not the first line of a prose paragraph,
+    the paragraph has a marker above it, or `parent_id` is no plan node.
+    -> the new node id"""
+    para = next((p for p in scan(text, main)[0] if p["line"] == line), None)
+    if para is None:
+        raise PlanNodeError("{}:{} is not the first line of a prose paragraph".format(file_name, line))
+    if para["markers"]:
+        raise PlanNodeError("the paragraph at {}:{} has a marker already ({})".format(
+            file_name, line, ", ".join(m["id"] for m in para["markers"])))
+    parent = tree["nodes"].get(parent_id)
+    if not parent:
+        raise PlanNodeError("no plan node {}".format(parent_id))
+    from . import plantree          # plantree imports this module
+    node_id = next_id(plan_dir, parent_id, taken)
+    with open(os.path.join(plan_dir, parent["file"]), encoding="utf-8", errors="replace") as handle:
+        project = plantree.split_front_matter(handle.read())[0].get("project")
+    new = node_text(node_id, parent_id, title_number(parent["title"]), para["words"], file_name,
+                    project if isinstance(project, str) else None, parent["status"])
+    try:
+        create_file(plan_dir, node_id + ".md", new)
+    except FileExistsError:
+        raise PlanNodeError("a plan file {}.md exists already; nothing was written".format(node_id))
+    try:
+        save(insert_marker(text, line, node_id))
+    except BaseException:
+        os.unlink(os.path.join(plan_dir, node_id + ".md"))
+        raise
+    return node_id
 
 
 def insert_marker(text, line, node_id):

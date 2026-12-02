@@ -11,6 +11,9 @@
     review-desk angles add PROJECT UNIT "statement"
     review-desk angles choices PROJECT   what the reviewers chose
     review-desk angles status PROJECT UNIT...   choice and open comments per unit (for workflows)
+    review-desk plan add-node PROJECT --file FILE --line N --parent ID
+                                         a plan node and its marker for a paragraph; prints its id
+    review-desk plan goal PROJECT ID     the path of a plan node's goal data (ID.goal.json)
 
 Run `review-desk COMMAND --help` for the options of a command.
 """
@@ -20,7 +23,7 @@ import os
 import subprocess
 import sys
 
-from . import agent, auth, bundle, config, repo, server, source, store, util
+from . import agent, auth, bundle, config, goaldata, planmarks, plantree, repo, server, source, store, util
 from . import anchor as anchor_mod
 
 
@@ -77,9 +80,7 @@ def cmd_publish(args):
     print("  sources: {} files, commit {}{}".format(
         len(manifest["source"]["files"]), (manifest["source"]["commit"] or "none")[:12],
         " + uncommitted changes" if manifest["source"]["dirty"] else ""))
-    g = manifest.get("goals") or {"docs": 0, "nodes": 0}
-    print("  plan nodes: {}, hitl items: {}, goal trees: {} ({} nodes)".format(
-        manifest["plan"]["nodes"], manifest["hitl"]["items"], g["docs"], g["nodes"]))
+    print("  plan nodes: {}, hitl items: {}".format(manifest["plan"]["nodes"], manifest["hitl"]["items"]))
     if manifest.get("build"):
         print("  build: {} s, peak memory {} MB".format(manifest["build"]["seconds"], manifest["build"]["peak_rss_mb"]))
         if manifest["build"].get("marks_dropped"):
@@ -198,12 +199,7 @@ def _context(cfg, project, entry):
     elif target["type"] == "hitl" and directory:
         items = util.read_json(os.path.join(directory, "hitl.json"), default={"items": []})
         out["hitl"] = next((i for i in items["items"] if i["id"] == target["item"]), None)
-    elif target["type"] == "goal" and directory:
-        trees = util.read_json(os.path.join(directory, "goals.json"), default={"docs": []})
-        doc = next((d for d in trees["docs"] if d["doc"] == target["doc"]), None)
-        out["goal_node"] = (doc or {"nodes": {}})["nodes"].get(target["node"])
-        out["angles"] = st.angles(store.anchor_unit(target))
-    out["plan_nodes"] = [{k: n[k] for k in ("id", "title", "status", "note", "file", "body")} for n in nodes]
+    out["plan_nodes"] = [{k: n.get(k) for k in ("id", "title", "status", "note", "file", "body", "goal")} for n in nodes]
     return out
 
 
@@ -381,6 +377,44 @@ def cmd_angles(args):
                                              proposal["statement"], proposal["author"]))
 
 
+# ---- plan nodes ----------------------------------------------------------------
+def cmd_plan(args):
+    """plan add-node: what the desk's "Add node" does (planmarks.add_node), for a
+    paragraph the writing loop names; plan goal: the node's goal data path."""
+    project = _config(args).project(args.project)
+    plan_dir = project.get("plan_dir")
+    if not plan_dir or not os.path.isdir(plan_dir):
+        raise planmarks.PlanNodeError("project {} has no plan directory".format(args.project))
+    tree = plantree.load(plan_dir)
+    if args.action == "goal":
+        if not args.id or args.id not in tree["nodes"]:
+            raise planmarks.PlanNodeError("no plan node {}".format(args.id))
+        print(goaldata.path(plan_dir, args.id))
+        return
+    if args.id or not args.file or args.line is None or not args.parent:
+        raise planmarks.PlanNodeError("add-node takes PROJECT, --file, --line and --parent")
+    src = source.Source.at(project["latex_root"])
+    if src is None:
+        raise planmarks.PlanNodeError("the project's sources are not in a git repository, so no marker can be saved")
+    data, sha = src.read(args.file)
+    if data is None:
+        raise planmarks.PlanNodeError("no file {} under {}".format(args.file, project["latex_root"]))
+    texts = {}
+
+    def read(name):
+        if name not in texts:
+            got = src.read(name)[0]
+            texts[name] = got.decode("utf-8", errors="replace") if got is not None else None
+        return texts[name]
+
+    names = bundle.source_files(project["latex_root"], tracked_only=True) + [args.file]
+    markers = planmarks.Markers(names, read, project["main"])
+    node_id = planmarks.add_node(plan_dir, tree, set(markers.by_id) | set(tree["nodes"]), args.file, read(args.file),
+                                 args.line, args.parent, lambda text: src.save(args.file, text, sha),
+                                 main=args.file == project["main"])
+    print(node_id)
+
+
 # ---- parser ------------------------------------------------------------------
 def build_parser():
     parser = argparse.ArgumentParser(prog="review-desk", description=__doc__,
@@ -447,15 +481,24 @@ def build_parser():
     p.add_argument("action", choices=["add", "list", "choices", "status"])
     p.add_argument("project")
     p.add_argument("items", nargs="*", metavar="UNIT [STATEMENT]",
-                   help="a unit: a plan node id, plan:ID, or goal:DOC:NODE for a goal-tree node. "
+                   help="a unit: a plan node id or plan:ID. "
                         "add: UNIT and the one-line statement; list, choices: an optional UNIT; status: one or more UNITs")
     p.add_argument("--outline", help="add: a short outline")
     p.add_argument("--author", default=store.CLAUDE, help="add: who proposes (default: Claude)")
     p.add_argument("--round", type=int, help="add: the workflow's angle round (1, 2, ...)")
     p.add_argument("--rank", type=int, help="add: rank within the round, 1 = serves the takeaway most directly")
-    p.add_argument("--ref", help="add: the angle's id in the goal tree (e.g. A3)")
+    p.add_argument("--ref", help="add: the angle's id in the node's goal data (e.g. r1a)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_angles)
+
+    p = sub.add_parser("plan", help="add a paragraph's plan node; find a node's goal data")
+    p.add_argument("action", choices=["add-node", "goal"])
+    p.add_argument("project")
+    p.add_argument("id", nargs="?", help="goal: the plan node id")
+    p.add_argument("--file", help="add-node: the .tex file, relative to the LaTeX root")
+    p.add_argument("--line", type=int, help="add-node: the first line of the paragraph")
+    p.add_argument("--parent", help="add-node: the plan node id the new node goes under")
+    p.set_defaults(func=cmd_plan)
 
     return parser
 
@@ -472,7 +515,8 @@ def main(argv=None):
         return 2
     try:
         args.func(args)
-    except (config.ConfigError, bundle.PublishError, store.StoreError, repo.RepoError, auth.AuthError) as error:
+    except (config.ConfigError, bundle.PublishError, store.StoreError, repo.RepoError, auth.AuthError,
+            planmarks.PlanNodeError) as error:
         print("review-desk: {}".format(error), file=sys.stderr)
         return 1
     except subprocess.CalledProcessError as error:

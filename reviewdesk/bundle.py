@@ -7,7 +7,6 @@ A bundle is a directory <data>/bundles/<project>/<bundle id>/ with
     synctex.json.gz   the SyncTeX index (see synctex.py), gzip-compressed JSON
     plan.json         the plan tree (see plantree.py)
     hitl.json         the human-in-the-loop items (see hitl.py)
-    goals.json        the writing workflows' goal trees (see goals.py)
     grounding.json    citation grounding verdicts (see grounding.py)
     citemarks.json    exact citation positions (see citemarks.py)
     commentmarks.json exact positions of the source comments' ends (see commentmarks.py)
@@ -35,7 +34,7 @@ import sys
 import tempfile
 import time
 
-from . import goals, hitl, plantree, repo, synctex, util
+from . import goaldata, hitl, plantree, repo, synctex, util
 from . import grounding   # grounding
 from . import citemarks   # exact citation positions
 from . import commentmarks   # exact comment positions
@@ -606,8 +605,8 @@ def _stage(base):
 
 
 def _write_meta(project, staging, files):
-    """Read the plan tree, the hitl file and the goal trees into the staged
-    bundle, placed in its sources. -> the manifest fields that count them."""
+    """Read the plan tree (with its nodes' goal data) and the hitl file into the
+    staged bundle, placed in its sources. -> the manifest fields that count them."""
     read_source = util.Sources(os.path.join(staging, "source"), files).text
     plan = read_plan(project, files, read_source)
     items = {"sections": [], "items": []}
@@ -618,14 +617,13 @@ def _write_meta(project, staging, files):
             raise PublishError("hitl file {}: {}".format(project["hitl"], error))
         for warning in hitl.resolve(items, read_source):
             say("warning: hitl " + warning)
-    trees = read_goals(project, files, read_source)
-    for name, data in (("plan.json", plan), ("hitl.json", items), ("goals.json", trees)):
+    for name, data in (("plan.json", plan), ("hitl.json", items)):
         util.write_json(os.path.join(staging, name), data)
     # grounding: citation verdicts from <project root>/cited_papers/grounding.json (grounding.py)
     cites = grounding.read(project, files, read_source, say, marks=citemarks.load(os.path.join(staging, "citemarks.json")))
     util.write_json(os.path.join(staging, "grounding.json"), cites)
     return {"plan": {"nodes": len(plan["nodes"])}, "hitl": {"items": len(items["items"])},
-            "goals": goals.count(trees), "grounding": grounding.count(cites)}
+            "grounding": grounding.count(cites)}
 
 
 def build_bundle(project, out_base, do_build=True, chapter=None, comments=None):
@@ -719,11 +717,12 @@ def build_bundle(project, out_base, do_build=True, chapter=None, comments=None):
 
 def read_plan(project, files, read_source):
     """The plan tree with every node's place in the bundle's sources (see
-    plantree.resolve_sources). Reads only."""
+    plantree.resolve_sources) and its goal data (goaldata.attach). Reads only."""
     if not (project.get("plan_dir") and os.path.isdir(project["plan_dir"])):
         return {"roots": [], "nodes": {}}
     plan = plantree.resolve_sources(plantree.load(project["plan_dir"]), read_source,
                                     files=files, main=project["main"])
+    goaldata.attach(plan, project["plan_dir"], lambda text: say("warning: " + text))
     hows = {}
     for node in plan["nodes"].values():
         how = (node.get("source") or {}).get("how", "none")
@@ -733,21 +732,9 @@ def read_plan(project, files, read_source):
     return plan
 
 
-def read_goals(project, files, read_source):
-    """The goal trees under the project's writing root, with marker places
-    looked up in the bundle's sources. Reads only."""
-    trees = goals.load(project.get("writing_root") or project["latex_root"], files, read_source,
-                       latex_root=project["latex_root"])
-    for error in trees["errors"]:
-        say("warning: goal tree skipped: " + error)
-    if trees["docs"]:
-        say("goal trees: {}".format(", ".join("{} ({} nodes)".format(d["doc"], len(d["nodes"])) for d in trees["docs"])))
-    return trees
-
-
 def refresh_bundle(project, data_dir):
     """A new bundle that reuses the current PDF, index and sources, and rereads
-    only the plan tree, the hitl file and the goal trees. Cheap; no build.
+    only the plan tree (with its goal data) and the hitl file. Cheap; no build.
     Run it under the build lock (see `publish`), so no prune removes the
     bundle it links from."""
     old_dir, old = current_bundle(data_dir, project["id"])

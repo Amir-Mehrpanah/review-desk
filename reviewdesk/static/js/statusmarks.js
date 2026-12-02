@@ -1,14 +1,12 @@
 // Plan-status marks beside the text: the status icon of the plan pane (green tick
-// done, half circle trial, ...) at the place of each plan node and goal-tree node.
+// done, half circle trial, ...) at the place of each plan node.
 // - Editor: a CodeMirror gutter (`rd-status`, left of the diff gutter and the line
 //   numbers) marks the node's line: a plan node placed by its \label, its heading or
 //   its paragraph's marker (plan.json source.how "label", "heading" or "marker": the
-//   paragraph's first line; inherited places get no mark), a goal-tree node at its
-//   marker line `% wf:<doc>:<node>`.
+//   paragraph's first line; inherited places get no mark).
 // - PDF: a small button in the left margin of the page, level with the node's exact
 //   place only: a plan node's line's SyncTeX boxes, or, for a \label line that typesets
-//   nothing, that label's place from the build (labels.json); a goal-tree node's text
-//   line, the line right after its marker. No other line stands in: a node without an
+//   nothing, that label's place from the build (labels.json). No other line stands in: a node without an
 //   exact place has no PDF mark. It sits left of the diff change bars (diff.js puts them
 //   6 + 2.5 pt left of the leftmost changed text; these go 11 pt left of the page's
 //   leftmost text).
@@ -18,8 +16,8 @@
 // Status edit: a right-click on a mark (or, on a focused PDF mark, the context-menu key
 // or Shift+F10) opens `statusMenu`, the list of statuses; the plan pane's status icons
 // and the detail panel's status chip open the same menu (main.js). The pick goes to
-// app.editStatus(sel, status), which posts it (the server runs the plans tool or the
-// store tool) and rereads the plan.
+// app.editStatus(sel, status), which posts it (the server runs the plans tool) and
+// rereads the plan.
 import { h } from './dom.js';
 
 export const GUTTER = 'rd-status';
@@ -27,10 +25,10 @@ const KEY = 'rd-status-marks';
 const SIZE = 11;     // icon size in PDF points (at least 12 px)
 const GAP = 11;      // points between the page's leftmost text and the icon's right edge
 
-const same = (a, b) => !!a && !!b && a.kind === b.kind && a.id === b.id && (a.doc || null) === (b.doc || null);
+const same = (a, b) => !!a && !!b && a.kind === b.kind && a.id === b.id;
 
 // app: {cm, pdf, S, select(sel), curLineOf(path, pubLine), placeOf(path, pubLine, labelKey) -> {rects},
-//       planMark(n) -> [mark, cls], goalMark(n) -> [mark, cls], goalTitle(n)}
+//       planMark(n) -> [mark, cls]}
 export class StatusMarks {
   constructor(app) {
     this.app = app;
@@ -86,12 +84,12 @@ export class StatusMarks {
     this.draw();
   }
 
-  // After a new bundle (plan or goal trees republished), a redraw of the selection, or an edit.
+  // After a new bundle (plan republished), a redraw of the selection, or an edit.
   update() {
     const { S } = this.app;
     const key = S.manifest ? S.manifest.bundle_id : null;
-    if (key !== this.key || S.plan !== this.plan || S.goals !== this.goals || S.sync !== this.sync || S.labels !== this.labels) {
-      this.key = key; this.plan = S.plan; this.goals = S.goals; this.sync = S.sync; this.labels = S.labels;
+    if (key !== this.key || S.plan !== this.plan || S.sync !== this.sync || S.labels !== this.labels) {
+      this.key = key; this.plan = S.plan; this.sync = S.sync; this.labels = S.labels;
       this.marks = this.compute();
     }
     this.draw();
@@ -101,7 +99,7 @@ export class StatusMarks {
 
   // [{sel, file, line (published), mark, cls, label, rect: {page, x, y, h} | null}]
   compute() {
-    const { S, planMark, goalMark, goalTitle, placeOf } = this.app;
+    const { S, planMark, placeOf } = this.app;
     const out = [];
     const rectOf = (file, line, key) => placeOf(file, line, key).rects[0] || null;
     for (const n of Object.values(S.plan.nodes || {})) {
@@ -113,17 +111,6 @@ export class StatusMarks {
       out.push({ sel: { kind: 'plan', id: n.id }, file: src.file, line: src.line, mark, cls,
                  label: [n.title, n.status || 'no status', n.note].filter(Boolean).join(' · '),
                  rect: rectOf(src.file, src.line, src.how === 'label' ? src.label : null) });
-    }
-    for (const d of S.goals.docs || []) {
-      for (const n of Object.values(d.nodes)) {
-        const src = n.source;
-        if (!src || !src.line || !S.files.has(src.file)) continue;
-        const [mark, cls] = goalMark(n);
-        // the marker line `% wf:<doc>:<node>` typesets nothing; src.text: the text starts on the line right after it
-        out.push({ sel: { kind: 'goal', doc: d.doc, id: n.id }, file: src.file, line: src.line, mark, cls,
-                   label: [goalTitle(n), n.status || 'no status', `${d.doc}:${n.id}`].filter(Boolean).join(' · '),
-                   rect: src.text ? rectOf(src.file, src.line + 1, null) : null });
-      }
     }
     return out;
   }
@@ -156,7 +143,7 @@ export class StatusMarks {
       const active = marks.some((m) => same(m.sel, S.selected));
       const el = h('div', { class: `rd-status-mark status ${first.cls}${marks.length > 1 ? ' multi' : ''}${active ? ' active' : ''}`,
                             title: marks.map((m) => m.label).join('\n') + '\nClick to select' + (marks.length > 1 ? ' (again: the next one)' : '') + '; right-click to change the status',
-                            dataset: { kind: first.sel.kind, id: first.sel.id, doc: first.sel.doc || '', count: marks.length } }, first.mark);
+                            dataset: { kind: first.sel.kind, id: first.sel.id, count: marks.length } }, first.mark);
       el.marks = marks;
       cm.setGutterMarker(line, GUTTER, el);
     }
@@ -178,7 +165,7 @@ export class StatusMarks {
   drawPdf() {
     const { pdf, S } = this.app;
     const focused = document.activeElement && document.activeElement.closest && document.activeElement.closest('#pdf .status-mark');
-    const refocus = focused && JSON.stringify([focused.dataset.kind, focused.dataset.doc, focused.dataset.id]);
+    const refocus = focused && JSON.stringify([focused.dataset.kind, focused.dataset.id]);
     for (const old of pdf.el.querySelectorAll('.status-mark')) old.remove();
     if (!this.on) return;
     const scale = pdf.scale, size = Math.max(12, SIZE * scale);
@@ -194,9 +181,9 @@ export class StatusMarks {
       row.push({ mid, slot }); placed.set(m.rect.page, row);
       const right = (this.pageLeft(m.rect.page) - GAP) * scale - slot * (size + 2);
       const el = h('button', { type: 'button', class: `status-mark status ${m.cls}${same(m.sel, S.selected) ? ' active' : ''}`,
-        'aria-label': `${m.sel.kind === 'plan' ? 'Plan' : 'Goal-tree'} node ${m.label}: select it`, 'aria-haspopup': 'menu',
+        'aria-label': `Plan node ${m.label}: select it`, 'aria-haspopup': 'menu',
         title: m.label + '\nClick to select; right-click (or Shift+F10) to change the status',
-        dataset: { kind: m.sel.kind, id: m.sel.id, doc: m.sel.doc || '' } }, m.mark);
+        dataset: { kind: m.sel.kind, id: m.sel.id } }, m.mark);
       el.style.left = Math.max(1, right - size) + 'px';
       el.style.top = (mid - size / 2) + 'px';
       el.style.width = el.style.height = size + 'px';
@@ -209,7 +196,7 @@ export class StatusMarks {
       });
       page.appendChild(el);
       // a redraw (the click itself selects and redraws) keeps the keyboard focus on the same mark
-      if (refocus && refocus === JSON.stringify([m.sel.kind, m.sel.doc || '', m.sel.id])) el.focus({ preventScroll: true });
+      if (refocus && refocus === JSON.stringify([m.sel.kind, m.sel.id])) el.focus({ preventScroll: true });
     }
   }
 }
