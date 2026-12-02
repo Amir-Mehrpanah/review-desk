@@ -114,20 +114,12 @@ class PlanTreeTest(unittest.TestCase):
                  "chapters/intro.tex": "\\section{x}\nno label here\n"}
         plantree.resolve_sources(self.tree, files.get)
         self.assertEqual(self.nodes["02-kappa-c2"]["source"]["line"], 3)
-        self.assertEqual(self.nodes["02-kappa-c1"]["source"]["line"], 1)
-        self.assertEqual(self.nodes["02-kappa-c1"]["source"]["how"], "file")      # label not in the file
-        self.assertTrue(self.nodes["02-kappa-c1"]["source"]["approximate"])
-        # its file is gone: it shows its parent's place, and says what it named
+        # the label is not in its file: no place (not the top of the file)
+        self.assertEqual({k: self.nodes["02-kappa-c1"]["source"].get(k) for k in ("how", "missing", "line")},
+                         {"how": "none", "missing": True, "line": None})
+        # its file is gone: no place, with the reason, though its parent has one
         notation = self.nodes["02-kappa-c2-notation"]["source"]
-        self.assertEqual((notation["how"], notation["file"], notation["line"], notation["from"]),
-                         ("inherited", "chapters/bg/bg.tex", 3, "02-kappa-c2"))
-        self.assertEqual(notation["declared"], {"file": "gone.tex", "label": None})
-
-    def test_a_missing_file_with_no_place_to_inherit_stays_missing(self):
-        files = {}
-        plantree.resolve_sources(self.tree, files.get)
-        self.assertTrue(self.nodes["02-kappa-c2-notation"]["source"]["missing"])
-        self.assertIsNone(self.nodes["02-kappa"]["source"])
+        self.assertEqual((notation["how"], notation["file"], notation["reason"]), ("none", "gone.tex", "gone.tex is not among the sources"))
 
 
 if __name__ == "__main__":

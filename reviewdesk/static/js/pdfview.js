@@ -1,8 +1,8 @@
 // The PDF pane: PDF.js's own viewer (PDFViewer, vendored pdf_viewer.js 3.11.174) does
 // the lazy page rendering, zoom, text layer (select and copy) and hyperref links. This
 // file adds the app's parts: SyncTeX highlight flash, double-click inverse search,
-// comment pins and spots. Coordinates handed in and out are PDF points from the page's
-// top-left corner, the same as the SyncTeX index.
+// comment pins and Alt+click on a word. Coordinates handed in and out are PDF points from
+// the page's top-left corner, the same as the SyncTeX index.
 
 import { ICON } from './selcomment.js';   // the comment glyph, for the pins
 
@@ -40,7 +40,7 @@ export class PdfView {
     this.box.addEventListener('dblclick', (ev) => this.pointer(ev, 'inverse'));
     this.box.addEventListener('click', (ev) => {   // capture: before a link under the pointer navigates
       if (ev.target.closest('.pin, .change-bar, .status-mark')) return;   // status marks: .status-mark
-      if (this.spotMode || ev.altKey) this.pointer(ev, 'spot');
+      if (this.spotMode || ev.altKey) this.pointer(ev, 'word');
       else if (ev.ctrlKey || ev.metaKey) this.pointer(ev, 'inverse');
       else return;
       ev.stopPropagation();
@@ -184,9 +184,10 @@ export class PdfView {
     }
   }
 
-  // pins: [{id, page, x, y, resolved, label, line}]: the comment glyph. A comment on a PDF
-  // spot has its tail on the spot (x, y); a source comment's pin (line) is centred
-  // vertically on (x, y), the middle of its typeset line, so it sits on that line.
+  // pins: [{id, page, x, y, resolved, label, line}]: the comment glyph at the editor's size,
+  // fixed on screen (app.css .pin). A source comment's pin (line) starts at x and is centred
+  // vertically on y, the middle of its typeset line, so it sits on that line just after its
+  // text; an older comment on a PDF spot has its tail on the spot (x, y).
   setPins(pins) { this.pins = pins || []; this.drawPins(); }
 
   drawPins() {
@@ -221,9 +222,10 @@ export class PdfView {
     const where = { page: Number(el.dataset.pageNumber),
                     x: (ev.clientX - box.left) / this.scale, y: (ev.clientY - box.top) / this.scale };
     ev.preventDefault();
-    if (kind === 'spot') {
+    if (kind === 'word') {   // onText: on the text layer's text (no word in a margin or a figure)
       this.setSpotMode(false);
-      if (this.on.spot) this.on.spot(where);
+      where.onText = !!ev.target.closest('.textLayer span');
+      if (this.on.word) this.on.word(where);
     } else if (this.on.inverse) {
       window.getSelection().removeAllRanges();
       this.on.inverse(where);

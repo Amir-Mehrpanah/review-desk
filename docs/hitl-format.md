@@ -38,7 +38,7 @@ ten unsettled ones.
 | `text` | yes | the action point, one or two sentences |
 | `where` | no | places in the source; `file` relative to the project's source root |
 | `where[].lines` | no | `[first, last]` line in the file at the time of writing |
-| `where[].anchor` | no | the first words of the passage, verbatim; wins over `lines` when they disagree (relocated at publish) |
+| `where[].anchor` | no | the first words of the passage, verbatim; placed at publish where it occurs exactly once in the file (keeping the length of `lines`); otherwise the place shows "anchor lost" and its `lines` are not used |
 | `where[].page` | no | physical PDF page, used when SyncTeX has no position |
 | `base` | no | git revision the passage's change is shown against (diff gutter); default `HEAD` |
 | `options`, `recommended` | no | for `decide` items |

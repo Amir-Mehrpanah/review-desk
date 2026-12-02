@@ -18,36 +18,52 @@
 <body>
 <header id="top">
   <span class="brand">Review desk</span>
-  <select id="project" title="Project"></select>
-  <span class="info-wrap" hidden>
-    <button id="bundle-facts" type="button" class="info-btn" aria-label="About this PDF" aria-describedby="bundle-tip"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="7.6" r="1.3" fill="currentColor"/><path d="M12 11v6.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
-    <span id="bundle-tip" role="tooltip"></span>
-  </span>
+  <select id="project" title="Project" aria-label="Project"></select>
   <span id="bundle-info" class="muted"></span>
   <span id="stale" class="badge warn" hidden></span>
   <button id="compile" type="button" hidden title="Rebuild the whole PDF and the SyncTeX index from the saved edits">Compile</button>
-  <button id="compile-chapter" type="button" hidden title="Compile only the chapter of the open file: one pass in seconds, references and citations from the last full compile">Compile chapter</button>
+  <button id="compile-chapter" type="button" hidden title="Compile only the chapter of the open file: a few engine passes, references and citations from the last full compile">Compile chapter</button>
   <button id="build-status" type="button" class="link small" hidden title="Show the build log"></button>
   <span class="spacer"></span>
   <span id="message" class="muted" role="status"></span>
-  <button id="theme" type="button" title="Colour theme: system, light or dark (click to cycle)">Theme: system</button>
-  <span id="user-name"></span>
-  <button id="logout" type="button" class="link">Log out</button>
+  <div id="layoutbar" role="toolbar" aria-label="Panes">
+    <button type="button" class="pane-toggle" data-pane="files" aria-pressed="false" aria-controls="files-pane" title="Show or hide the file explorer">Files</button>
+    <button type="button" class="pane-toggle" data-pane="plan" aria-pressed="true" aria-controls="left" title="Show or hide the plan and goal trees">Plan</button>
+    <button type="button" class="pane-toggle" data-pane="editor" aria-pressed="true" aria-controls="mid" title="Show or hide the source editor">Source</button>
+    <button type="button" class="pane-toggle" data-pane="pdf" aria-pressed="true" aria-controls="right" title="Show or hide the PDF">PDF</button>
+    <button type="button" class="pane-toggle" data-pane="side" aria-pressed="true" aria-controls="side" title="Show or hide the human-in-the-loop items (to decide, review or approve) and the comments">HITL</button>
+  </div>
+  <button id="settings-btn" type="button" class="gear" popovertarget="settings" aria-label="Settings" title="Settings: build facts, theme, Claude's default model, marks, account"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" focusable="false"><path fill="currentColor" fill-rule="evenodd" d="M10.3 2h3.4l.5 2.6a8 8 0 0 1 1.9 1.1l2.5-.9 1.7 2.9-2 1.8a8 8 0 0 1 0 2.2l2 1.8-1.7 2.9-2.5-.9a8 8 0 0 1-1.9 1.1l-.5 2.6h-3.4l-.5-2.6a8 8 0 0 1-1.9-1.1l-2.5.9-1.7-2.9 2-1.8a8 8 0 0 1 0-2.2l-2-1.8 1.7-2.9 2.5.9a8 8 0 0 1 1.9-1.1zM12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8z"/></svg></button>
 </header>
 
-<div id="layoutbar" role="toolbar" aria-label="Panes">
-  <span class="group-label" id="panes-label">Panes</span>
-  <button type="button" class="pane-toggle" data-pane="files" aria-pressed="false" aria-controls="files-pane" title="Show or hide the file explorer">Files</button>
-  <button type="button" class="pane-toggle" data-pane="plan" aria-pressed="true" aria-controls="left" title="Show or hide the plan and goal trees">Plan</button>
-  <button type="button" class="pane-toggle" data-pane="editor" aria-pressed="true" aria-controls="mid" title="Show or hide the source editor">Source</button>
-  <button type="button" class="pane-toggle" data-pane="pdf" aria-pressed="true" aria-controls="right" title="Show or hide the PDF">PDF</button>
-  <button type="button" class="pane-toggle" data-pane="side" aria-pressed="true" aria-controls="side" title="Show or hide the human-in-the-loop items (to decide, review or approve) and the comments">HITL</button>
-  <!-- status marks -->
-  <span class="sep" role="separator"></span>
-  <button id="status-marks" type="button" aria-pressed="true" title="Show or hide the plan-status icons beside the text in the source and the PDF">Status marks</button>
-  <!-- grounding -->
-  <button id="grounding-toggle" type="button" aria-pressed="true" title="Show or hide the citation grounding icons in the source and the PDF">Grounding</button>
-  <button id="comments-toggle" type="button" aria-pressed="true" title="Show or hide the comment marks in the source and the comment pins in the PDF">Comments</button>
+<!-- settings: the gear's panel (main.js wireSettings) -->
+<div id="settings" popover role="dialog" aria-labelledby="settings-title">
+  <h2 id="settings-title">Settings</h2>
+  <section aria-labelledby="facts-title">
+    <h3 id="facts-title">This PDF</h3>
+    <div id="bundle-facts" class="facts"><span class="muted">No PDF loaded</span></div>
+  </section>
+  <section>
+    <label class="field"><span>Theme</span>
+      <select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+    <label class="field"><span>Claude's default model</span>
+      <select id="default-model" aria-describedby="default-model-note"><option value="default">default</option></select></label>
+    <p id="default-model-note" class="muted small">Asked by the &#10024; button and by any request without @claude, @opus or @fable; a mention still wins; default leaves the choice to the claude CLI. Saved for you on the server.</p>
+  </section>
+  <section aria-labelledby="marks-title">
+    <h3 id="marks-title">Show</h3>
+    <div class="marks">
+      <!-- status marks -->
+      <button id="status-marks" type="button" aria-pressed="true" title="Show or hide the plan-status icons beside the text in the source and the PDF">Status marks</button>
+      <!-- grounding -->
+      <button id="grounding-toggle" type="button" aria-pressed="true" title="Show or hide the citation grounding icons in the source and the PDF">Grounding</button>
+      <button id="comments-toggle" type="button" aria-pressed="true" title="Show or hide the comment marks in the source and the comment pins in the PDF">Comments</button>
+    </div>
+  </section>
+  <section class="account">
+    <span>Logged in as <strong id="user-name"></strong></span>
+    <button id="logout" type="button" class="link">Log out</button>
+  </section>
 </div>
 
 <main id="panes">
@@ -91,7 +107,7 @@
       <span class="spacer"></span>
       <button type="button" class="pane-close" data-pane="pdf" aria-label="Hide the PDF" title="Hide the PDF">&times;</button>
     </div>
-    <div id="pdf" tabindex="0" title="Double-click or Ctrl+click to open the source line; Alt+click to comment on a spot"></div>
+    <div id="pdf" tabindex="0" title="Double-click or Ctrl+click to open the source line; Alt+click to comment on a word; select words to comment on them"></div>
   </section>
   <section id="side" class="pane" data-pane="side" aria-label="Human in the loop: items to decide, review or approve, and comments">
     <div class="pane-tabs">

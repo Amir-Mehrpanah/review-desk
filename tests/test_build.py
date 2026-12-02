@@ -1,3 +1,4 @@
+import gzip
 import json
 import os
 import shutil
@@ -102,6 +103,7 @@ class BuildTest(unittest.TestCase):
                 directory, manifest = bundle.build_bundle(project, os.path.join(tmp, "out"), comments=(threads, {base: text}.get),
                                                           chapter=chapter)
                 self.assertEqual(manifest["build"]["chapter"], chapter)
+                self.assertIsNone(manifest["build"]["marks_dropped"])
                 data = commentmarks.load(os.path.join(directory, "commentmarks.json"))
                 self.assertEqual(list(data["marks"]), ["c-1"], chapter)
                 self.assertEqual([(s["id"], s["reason"]) for s in data["skipped"]], [("c-2", "in math")])
@@ -112,6 +114,85 @@ class BuildTest(unittest.TestCase):
                     self.assertEqual(handle.read(), text)   # the bundle's sources carry no marks
                 with open(os.path.join(directory, "source", "main.tex")) as handle:
                     self.assertNotIn("rdpins", handle.read())
+
+    def test_label_places_in_full_and_chapter_builds(self):
+        """labels.json: a lone \\label line gets the label's exact place from the build,
+        between its heading and the text after it, in a full and a chapter build."""
+        with tempfile.TemporaryDirectory() as tmp:
+            project = {"id": "paper", "title": "Paper", "main": "main.tex", "latex_root": os.path.join(ROOT, "examples", "paper"),
+                       "build": {"work_dir": os.path.join(tmp, "build"), "commands": "auto", "engine": "pdflatex",
+                                 "path": [TEX_BIN], "env": {}}}
+            for chapter in (None, "sections/intro.tex"):
+                directory, _ = bundle.build_bundle(project, os.path.join(tmp, "out"), chapter=chapter)
+                with open(os.path.join(directory, "labels.json")) as handle:
+                    labels = {e["key"]: e for e in json.load(handle)["labels"]}
+                with gzip.open(os.path.join(directory, "synctex.json.gz")) as handle:
+                    index = synctex.Index(json.load(handle))
+                intro = labels["sec:intro"]
+                self.assertEqual((intro["file"], intro["line"], intro["col"], intro["page"]), ("sections/intro.tex", 2, 0, 1), chapter)
+                self.assertEqual(index.forward("sections/intro.tex", 2), [])   # the line typesets nothing
+                heading, text = index.forward("sections/intro.tex", 1)[-1], index.forward("sections/intro.tex", 3)[0]
+                self.assertTrue(heading["y"] + heading["h"] <= intro["y"] <= text["y"], (heading, intro, text))
+                self.assertAlmostEqual(intro["x"], text["x"], delta=0.5)
+                if chapter:   # not in this PDF: no place
+                    self.assertNotIn("page", labels["sec:method"])
+                    self.assertIn("did not typeset", labels["sec:method"]["why"])
+                else:
+                    self.assertEqual((labels["sec:details"]["line"], labels["sec:details"]["page"]), (10, 2))
+                with open(os.path.join(directory, "source", "main.tex")) as handle:
+                    self.assertNotIn("rdlabels", handle.read())   # the bundle's sources carry no marks
+
+    def test_label_places_with_lualatex_only_where_exact(self):
+        text = ("\\documentclass{article}\n\\usepackage{amsmath}\n\\usepackage{hyperref}\n"
+                "\\newcommand\\sect[1]{\\section{#1}\\label{sec:#1}}\n\\begin{document}\n"
+                "\\section{One}\n"                                    # 6
+                "\\label{sec:one}\n"                                  # 7: alone on its line
+                "Text with \\label{txt:a} a label inside.\n"         # 8
+                "% \\label{gone}\n"                                   # 9: a comment
+                "\\begin{align}\n a &= b \\label{eq:a}\n\\end{align}\n"   # 11: amsmath runs it at the end
+                "\\sect{two}\n"                                       # 13: made by a macro
+                "\\setbox0\\hbox{x\\label{dup}}\\copy0 \\copy0\n"     # 14: typeset twice
+                "\\end{document}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "project")
+            helpers.write(os.path.join(root, "main.tex"), text)
+            project = {"id": "p", "title": "P", "main": "main.tex", "latex_root": root,
+                       "build": {"work_dir": os.path.join(tmp, "build"), "commands": "auto", "engine": "lualatex",
+                                 "path": [TEX_BIN], "env": {}}}
+            directory, manifest = bundle.build_bundle(project, os.path.join(tmp, "out"))
+            self.assertIsNone(manifest["build"]["marks_dropped"])
+            with open(os.path.join(directory, "labels.json")) as handle:
+                labels = {e["key"]: e for e in json.load(handle)["labels"]}
+            self.assertEqual(sorted(labels), ["dup", "eq:a", "sec:#1", "sec:one", "txt:a"])
+            self.assertEqual({k for k, e in labels.items() if "page" in e}, {"sec:one", "txt:a"})
+            self.assertIn("did not typeset", labels["eq:a"]["why"])
+            self.assertIn("2 times", labels["dup"]["why"])
+            self.assertEqual((labels["sec:one"]["line"], labels["sec:one"]["page"]), (7, 1))
+
+    def test_a_build_the_marks_break_is_built_again_without_them(self):
+        from unittest import mock
+        from reviewdesk import linemarks
+        text = "\\documentclass{article}\n\\begin{document}\nSome words on a line.\n\\label{s:x}\n\\end{document}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "project")
+            helpers.write(os.path.join(root, "main.tex"), text)
+            project = {"id": "p", "title": "P", "main": "main.tex", "latex_root": root,
+                       "build": {"work_dir": os.path.join(tmp, "build"), "commands": "auto", "engine": "pdflatex",
+                                 "path": [TEX_BIN], "env": {}}}
+            # a line mark that TeX cannot typeset, as a mark in the wrong place would be
+            with mock.patch.object(linemarks, "MACROS", linemarks.MACROS + "\\def\\rdle#1{\\rdBrokenMark}\n"):
+                directory, manifest = bundle.build_bundle(project, os.path.join(tmp, "out"))
+            self.assertEqual(manifest["build"]["marks_dropped"], "! Undefined control sequence.")
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "build", "build-marked.log")))
+            with open(os.path.join(directory, "linemarks.json")) as handle:
+                self.assertEqual(json.load(handle)["made"], 0)   # the PDF has no marks
+            with open(os.path.join(directory, "labels.json")) as handle:
+                self.assertEqual([(e["key"], e.get("page"), e["why"]) for e in json.load(handle)["labels"]],
+                                 [("s:x", None, "this build ran without position marks")])   # labels: no place without marks
+            pdf = os.path.join(directory, "document.pdf")
+            self.assertIn(b"Some words on a line.", subprocess.run(["pdftotext", pdf, "-"], stdout=subprocess.PIPE).stdout)
+            with open(os.path.join(tmp, "build", "src", "main.tex")) as handle:
+                self.assertEqual(handle.read(), text)   # built from the file as it is
 
 
 if __name__ == "__main__":

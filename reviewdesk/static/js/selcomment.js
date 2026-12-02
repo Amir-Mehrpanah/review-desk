@@ -1,10 +1,12 @@
 // Selection comment: selecting text in the source editor or in the PDF's text layer
 // shows a small comment icon just above the selection's end (like Google Docs). A
 // click on it, or Ctrl+Alt+M, opens the comment composer for that selection: source
-// lines with the selected text as the quote, or the PDF spot where the selection
-// starts with its text. A comment that mentions @claude is queued as any other.
+// lines with the selected text as the quote; in the PDF, the source words the selection
+// holds (main.js pdfWords: the build's word marks under its first and last character).
+// A comment that mentions @claude is queued as any other.
 // Beside it, a sparkles icon (or Ctrl+Alt+A) opens the same composer as a chat with
-// Claude: what is sent goes to Claude's queue without an @claude mention.
+// Claude: what is sent goes to Claude's queue without an @claude mention, for the
+// reviewer's default model (the settings panel; app.S.defaultModel) unless it mentions another.
 // The icon hides when the selection collapses, when its end scrolls out of view,
 // on Esc, and once the composer opens. An editor selection counts only while the
 // editor has the focus (a jump that selects lines programmatically shows no icon).
@@ -21,7 +23,7 @@ const star = (x, y, r) => `M${x} ${y - r}Q${x} ${y} ${x + r} ${y}Q${x} ${y} ${x}
 export const SPARKLES = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">' +
   `<path fill="currentColor" d="${star(10, 13, 8)}${star(18.5, 5, 4)}${star(19.5, 18.5, 2.5)}"/></svg>`;
 
-// app: {cm, pdf, S, compose(sel)}
+// app: {cm, pdf, S, compose(sel), pdfWords(a, b, opts)}
 export class SelComment {
   constructor(app) {
     this.app = app;
@@ -87,6 +89,8 @@ export class SelComment {
     this.btn.style.left = left + 'px';
     this.btn.style.top = top + 'px';
     this.ask.hidden = false;
+    const m = this.app.S.defaultModel;
+    this.ask.title = `Ask Claude (Ctrl+Alt+A): ${m ? m[0].toUpperCase() + m.slice(1) : "Claude's default model"}`;
     this.ask.style.left = left + SIZE + GAP + 'px';
     this.ask.style.top = top + 'px';
   }
@@ -121,7 +125,7 @@ export class SelComment {
 
   // the composer for the selection the icons belong to; opts.ask: a chat with Claude
   open(opts = {}) {
-    const { cm, S, compose, pdf } = this.app;
+    const { cm, S, compose } = this.app;
     const owner = this.owner;
     if (owner === 'editor') {
       if (!S.current || !cm.somethingSelected()) { this.hide(); return; }
@@ -138,15 +142,34 @@ export class SelComment {
       compose(sel);
     } else if (owner === 'pdf') {
       const r = this.pdfRange();
-      if (!r) { this.hide(); return; }
-      const first = [...r.getClientRects()].find((x) => x.width > 0) || r.getBoundingClientRect();
-      const node = r.startContainer.nodeType === 1 ? r.startContainer : r.startContainer.parentElement;
-      const pageEl = node.closest('.page'), box = pageEl.getBoundingClientRect();
-      const sel = { kind: 'pdf', page: Number(pageEl.dataset.pageNumber), x: (first.left - box.left) / pdf.scale,
-                    y: (first.top - box.top) / pdf.scale, quote: r.toString().replace(/\s+/g, ' ').trim().slice(0, 1000),
-                    ...(opts.ask ? { ask: true } : {}) };
+      const ends = r && this.edges(r);
       this.hide();
-      compose(sel);
+      if (ends) this.app.pdfWords(ends[0], ends[1], opts);
     }
+  }
+
+  // the middles of the selection's first and last non-blank characters, in PDF points from
+  // their page's top left: {page, x, y} each, or null
+  edges(r) {
+    const { pdf } = this.app;
+    const root = r.commonAncestorContainer.nodeType === 1 ? r.commonAncestorContainer : r.commonAncestorContainer.parentElement;
+    const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const chars = [];
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+      if (!r.intersectsNode(n) || !n.parentElement.closest('.textLayer')) continue;
+      const lo = n === r.startContainer ? r.startOffset : 0, hi = n === r.endContainer ? r.endOffset : n.length;
+      for (let i = lo; i < hi; i++) if (n.data[i].trim()) { chars.push([n, i]); break; }
+      for (let i = hi - 1; i >= lo; i--) if (n.data[i].trim()) { chars.push([n, i]); break; }
+    }
+    if (!chars.length) return null;
+    const point = ([n, i]) => {
+      const c = document.createRange();
+      c.setStart(n, i);
+      c.setEnd(n, i + 1);
+      const b = c.getBoundingClientRect(), pageEl = n.parentElement.closest('.page'), box = pageEl.getBoundingClientRect();
+      return { page: Number(pageEl.dataset.pageNumber), x: ((b.left + b.right) / 2 - box.left) / pdf.scale,
+               y: ((b.top + b.bottom) / 2 - box.top) / pdf.scale };
+    };
+    return [point(chars[0]), point(chars[chars.length - 1])];
   }
 }

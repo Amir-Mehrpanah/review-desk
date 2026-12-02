@@ -23,8 +23,9 @@ export function hitlPane(app) {
     return refs.length ? refs : (page ? [{ file: null, lines: null, page }] : []);
   }
 
-  // "sections/intro.tex:6-7 (p 1)"
+  // "sections/intro.tex:6-7 (p 1)"; a lost anchor (hitl.py resolve): "sections/intro.tex (anchor lost)"
   function placeLabel(p) {
+    if (p.how === 'lost') return `${p.file} (anchor lost)`;   // hitl places: lost anchor
     const lines = p.lines ? ':' + (p.lines[0] === p.lines[1] ? p.lines[0] : p.lines.join('-')) : '';
     return [p.file ? p.file + lines : null, p.page ? `(p ${p.page})` : null].filter(Boolean).join(' ');
   }
@@ -93,6 +94,7 @@ export function hitlPane(app) {
   async function go(item, index = 0) {
     const p = item && places(item)[index];
     if (!p) return;
+    if (p.how === 'lost') { app.say(`The anchor of this place is lost (${p.anchor_status}); it has no place to go to.`); return; }   // hitl places: lost anchor
     if (p.file && S.files.has(p.file)) {
       if (p.lines) await app.goRange(p.file, p.lines[0], p.lines[1], p.page);
       else {
@@ -121,6 +123,14 @@ export function hitlPane(app) {
     if (!item) return null;
     const mine = places(item).filter((p) => p.file === file);
     return mine.length && mine.every((p) => p.lines) ? mine.map((p) => [p.lines[0], p.lines[1]]) : null;
+  }
+
+  // hitl places: lost anchor. Why it is lost; the stated lines and page are information only.
+  function lostNote(p) {
+    const why = { 'no file': 'the file is not among the sources', 'not found': 'its anchor text is not in the file',
+      ambiguous: 'its anchor text occurs more than once' }[p.anchor_status] || p.anchor_status;
+    const stated = [p.stated_lines ? `lines ${p.stated_lines.join('-')}` : null, p.page ? `p ${p.page}` : null].filter(Boolean).join(', ');
+    return `No place: ${why}` + (stated ? ` (it stated ${stated}; not used)` : '') + '.';
   }
 
   function verdictBox(item) {
@@ -176,8 +186,7 @@ export function hitlPane(app) {
     if (ps.length) {
       box.append(h('ul', { class: 'meta links places', 'aria-label': 'Places' }, ps.map((p, i) => h('li', {},
         h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); go(item, i); } }, placeLabel(p) || 'its page'),
-        p.anchor_status && p.anchor_status !== 'found'
-          ? h('span', { class: 'muted small' }, ` (anchor ${p.anchor_status}; the stated lines)`) : null))));
+        p.how === 'lost' ? h('span', { class: 'muted small anchor-lost' }, ` ${lostNote(p)}`) : null))));   // hitl places: lost anchor
     }
     if (item.base) box.append(h('p', { class: 'meta muted small' }, 'The diff gutter shows its change against ', h('code', {}, item.base), '.'));
     box.append(verdictBox(item));

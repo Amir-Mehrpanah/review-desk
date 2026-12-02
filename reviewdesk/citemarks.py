@@ -12,9 +12,9 @@ typeset it gets a new occurrence number K and leaves two traces:
 - a line `N K page size` in `<job>.rdcite`, written at shipout: the physical
   page and the font size.
 
-The rewrite stays on the same line, so SyncTeX lines are the source's. The
-build's object compression is off (\\pdfobjcompresslevel=0) so the annotations
-can be read without a PDF library. `read` joins the two into
+The rewrite stays on the same line, so SyncTeX lines are the source's. The PDF
+is compressed as usual; the annotations are read with pypdf (vendored in
+reviewdesk/vendor). `read` joins the two into
 
     {"version": 1, "marks": [{"file", "line", "nth", "page", "x", "y", "size"}]}
 
@@ -29,11 +29,18 @@ keys. Not marked: a project macro whose name merely contains "cite", a \\cite
 in a macro definition (`#1` keys), in a comment or a verbatim-like environment,
 \\nocite (nothing typeset), biblatex's multicite \\...cites.
 """
+import functools
 import json
 import os
 import re
+import sys
 
 from .grounding import CITE
+
+# pypdf and what it needs, vendored (reviewdesk/vendor/VENDORED.md)
+VENDOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+if VENDOR not in sys.path:
+    sys.path.insert(0, VENDOR)
 
 MACRO_FILE = "rdcites.tex"
 VERBATIM = re.compile(r"\\(begin|end)\s*\{(verbatim|Verbatim|lstlisting|minted|comment|alltt)\*?\}")
@@ -43,10 +50,8 @@ MACROS = r"""% review desk: exact citation positions (reviewdesk/citemarks.py); 
 \csname newwrite\endcsname\rdcite@out
 \csname newcount\endcsname\rdcite@n
 \ifdefined\pdfannot
-  \pdfobjcompresslevel=0
   \def\rdcite@annot{\pdfannot width 0pt height 0pt depth 0pt}
 \else\ifdefined\pdfextension
-  \pdfvariable objcompresslevel=0
   \def\rdcite@annot{\pdfextension annot width 0pt height 0pt depth 0pt}
 \else
   \def\rdcite@annot#1{\special{pdf:ann width 0pt height 0pt depth 0pt <<#1>>}}
@@ -148,23 +153,41 @@ def instrument(src_dir, main, names):
     return {"ids": ids, "originals": originals}
 
 
-RECT = re.compile(rb"/Rect\s*\[\s*(-?[\d.]+)\s+(-?[\d.]+)")
+NAMED = re.compile(r"(rd[a-z]+)-(\d+)\Z")
 
 
-def annotations(pdf, prefix="rdcm"):
-    """The `<prefix>-K` annotations of the PDF: {K: (x, y)} from their /Rect."""
+@functools.lru_cache(maxsize=2)
+def _named(pdf, _stamp):
+    """{(prefix, K): /Rect} of the PDF's annotations named `<prefix>-K` (/NM), read
+    with pypdf. `_stamp`: the file's (mtime, size), so a PDF is parsed once for its
+    three kinds of marks."""
+    from pypdf import PdfReader
+    from pypdf.errors import PyPdfError
     out = {}
-    annot = re.compile(rb"/NM\s*\(" + prefix.encode() + rb"-(\d+)\)")
+    try:
+        for page in PdfReader(pdf).pages:
+            for ref in (page["/Annots"] if "/Annots" in page else []):
+                annot = ref.get_object()
+                m = NAMED.match(str(annot.get("/NM", "")))
+                if m and "/Rect" in annot:
+                    out[(m.group(1), int(m.group(2)))] = tuple(float(v) for v in annot["/Rect"])
+    except PyPdfError as error:   # not a PDF pypdf can read: no mark has a place
+        print("publish: warning: {} is not a PDF pypdf can read ({}); no mark has a place".format(pdf, error),
+              file=sys.stderr, flush=True)
+        return {}
+    return out
+
+
+def annotations(pdf, prefix="rdcm", box=False):
+    """The `<prefix>-K` annotations of the PDF: {K: (x, y)} from their /Rect (`box`:
+    the whole /Rect, (x0, y0, x1, y1) with x0 <= x1 and y0 <= y1)."""
     if not pdf or not os.path.isfile(pdf):
-        return out
-    with open(pdf, "rb") as handle:
-        data = handle.read()
-    for m in annot.finditer(data):
-        start = data.rfind(b" obj", 0, m.start())
-        end = data.find(b"endobj", m.end())
-        r = RECT.search(data, max(start, 0), end if end > 0 else len(data))
-        if r:
-            out[int(m.group(1))] = (float(r.group(1)), float(r.group(2)))
+        return {}
+    stat = os.stat(pdf)
+    out = {}
+    for (kind, k), (x0, y0, x1, y1) in _named(os.path.abspath(pdf), (stat.st_mtime_ns, stat.st_size)).items():
+        if kind == prefix:
+            out[k] = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)) if box else (x0, y0)
     return out
 
 

@@ -30,9 +30,15 @@ class MakeTest(unittest.TestCase):
         with self.assertRaises(anchor.AnchorError):
             anchor.make(TEXT, "a.tex", 6, 6, "same", ch=5)
 
-    def test_lines_are_clamped(self):
-        a = anchor.make(TEXT, "a.tex", 99, 120)
-        self.assertEqual((a["line"], a["end_line"]), (9, 9))
+    def test_lines_outside_the_file_are_refused(self):     # no nearest line
+        with self.assertRaisesRegex(anchor.AnchorError, "outside"):
+            anchor.make(TEXT, "a.tex", 99, 120)
+
+    def test_a_quote_must_occur_exactly_once_on_its_lines(self):   # no first match, no search elsewhere
+        with self.assertRaisesRegex(anchor.AnchorError, "2 times"):
+            anchor.make(TEXT, "a.tex", 6, 8, "The same sentence")
+        with self.assertRaisesRegex(anchor.AnchorError, "does not occur"):
+            anchor.make(TEXT, "a.tex", 2, 2, "Simonyan")     # it is on line 3
 
 
 REMOVED_DELETED = {"status": "removed", "reason": "its text was deleted"}
@@ -221,8 +227,8 @@ class LineMapTest(unittest.TestCase):
         # current: a c   published: a b c
         self.assertEqual(anchor.line_map("a\nb\nc", "a\nc"), [0, 1, 3])
 
-    def test_changed_line_maps_to_the_line_it_replaced(self):
-        self.assertEqual(anchor.line_map("a\nb\nc", "a\nB!\nc"), [0, 1, 2, 3])
+    def test_a_changed_line_has_no_mapping(self):   # no nearby line stands in for it
+        self.assertEqual(anchor.line_map("a\nb\nc", "a\nB!\nc"), [0, 1, 0, 3])
 
 
 if __name__ == "__main__":

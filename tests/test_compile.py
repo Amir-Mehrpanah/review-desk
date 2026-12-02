@@ -2,6 +2,7 @@
 directly and through the server, with a stand-in build command (no TeX needed)."""
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -90,7 +91,8 @@ class CompileServerTest(unittest.TestCase):
         self.assertGreaterEqual(done["seconds"], 1.0)
         self.assertTrue(any(line.startswith("bundle ") for line in done["log_tail"]), done["log_tail"])
         with open(done["build_log"]) as handle:
-            self.assertIn("Edited in the page.", handle.read())     # the build saw the saved edit
+            # the build saw the saved edit (its copy carries word marks, commentmarks.py)
+            self.assertIn("Edited in the page.", re.sub(r"\\rdw\{\d+\}", "", handle.read()))
         new = client.call("/api/p/demo/status")[1]
         self.assertEqual((new["bundle"], new["repo"]["changed"]), (done["bundle"], []))
         self.assertEqual(new["compile"]["build"]["id"], done["id"])

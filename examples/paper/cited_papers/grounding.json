@@ -59,7 +59,7 @@
     {
       "id": "e2e-r1",
       "file": "sections/related.tex",
-      "line": 1,
+      "line": 3,
       "anchor": "Structured programming~\\cite{dijkstra68}",
       "key": "dijkstra68",
       "claim": "Structured programming~\\cite{dijkstra68} and \\cite{hoare69} came before literate programming~\\cite{knuth84}, and the two are usually read together~\\cite{dijkstra68,hoare69}.",
@@ -72,7 +72,7 @@
     {
       "id": "e2e-r2",
       "file": "sections/related.tex",
-      "line": 2,
+      "line": 4,
       "anchor": "\\cite{hoare69} came before",
       "key": "hoare69",
       "claim": "Structured programming~\\cite{dijkstra68} and \\cite{hoare69} came before literate programming~\\cite{knuth84}, and the two are usually read together~\\cite{dijkstra68,hoare69}.",
@@ -85,7 +85,7 @@
     {
       "id": "e2e-r3",
       "file": "sections/related.tex",
-      "line": 2,
+      "line": 4,
       "anchor": "literate programming~\\cite{knuth84}",
       "key": "knuth84",
       "claim": "Structured programming~\\cite{dijkstra68} and \\cite{hoare69} came before literate programming~\\cite{knuth84}, and the two are usually read together~\\cite{dijkstra68,hoare69}.",
@@ -98,7 +98,7 @@
     {
       "id": "e2e-r4",
       "file": "sections/related.tex",
-      "line": 3,
+      "line": 5,
       "anchor": "read together~\\cite{dijkstra68,hoare69}",
       "key": "dijkstra68",
       "claim": "Structured programming~\\cite{dijkstra68} and \\cite{hoare69} came before literate programming~\\cite{knuth84}, and the two are usually read together~\\cite{dijkstra68,hoare69}.",
@@ -111,7 +111,7 @@
     {
       "id": "e2e-r6",
       "file": "sections/related.tex",
-      "line": 3,
+      "line": 5,
       "anchor": "is short~\\cite{dijkstra68}",
       "key": "dijkstra68",
       "claim": "The first is short~\\cite{dijkstra68}, and it is still cited~\\cite{dijkstra68}.",
@@ -124,7 +124,7 @@
     {
       "id": "e2e-r7",
       "file": "sections/related.tex",
-      "line": 3,
+      "line": 5,
       "anchor": "still cited~\\cite{dijkstra68}",
       "key": "dijkstra68",
       "claim": "The first is short~\\cite{dijkstra68}, and it is still cited~\\cite{dijkstra68}.",
@@ -137,7 +137,7 @@
     {
       "id": "e2e-r5",
       "file": "sections/related.tex",
-      "line": 3,
+      "line": 5,
       "anchor": "read together~\\cite{dijkstra68,hoare69}",
       "key": "hoare69",
       "claim": "Structured programming~\\cite{dijkstra68} and \\cite{hoare69} came before literate programming~\\cite{knuth84}, and the two are usually read together~\\cite{dijkstra68,hoare69}.",
@@ -150,7 +150,7 @@
     {
       "id": "e2e-r8",
       "file": "sections/related.tex",
-      "line": 4,
+      "line": 6,
       "anchor": "as here~\\cite{hoare69}",
       "key": "hoare69",
       "claim": "Some sentences end a rendered line with their citation, as here~\\cite{hoare69}.",
@@ -163,7 +163,7 @@
     {
       "id": "737937939447",
       "file": "sections/related.tex",
-      "line": 7,
+      "line": 10,
       "anchor": "model relies on~\\cite{zhou22}",
       "key": "zhou22",
       "claim": "Common feature attribution methods, such as saliency maps, rationales and attention, do not always attribute a prediction to the features that the model relies on~\\cite{zhou22}.",

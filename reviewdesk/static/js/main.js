@@ -1,6 +1,6 @@
 // Review desk: the page. Plain ES modules, no build step.
 import { CiteHover } from './citehover.js';
-import { SyncIndex } from './sync.js';
+import { SyncIndex, LabelIndex } from './sync.js';
 import { PdfView } from './pdfview.js';
 import { Layout } from './layout.js';
 import { h } from './dom.js';
@@ -53,7 +53,7 @@ function when(iso) {
 
 function anchorLabel(a) {
   if (a.type === 'source') return `${a.file}:${a.line}${a.end_line > a.line ? '-' + a.end_line : ''}`;
-  if (a.type === 'pdf') return a.src ? `PDF spot at ${a.src.file}:${a.src.line}` : `PDF p${a.page}`;
+  if (a.type === 'pdf') return `PDF p${a.page}`;
   if (a.type === 'plan') return `Plan: ${(S.plan.nodes[a.node] || {}).title || a.node}`;
   if (a.type === 'hitl') {
     const item = S.hitl.items.find((i) => i.id === a.item);
@@ -71,10 +71,13 @@ const S = {
   user: null, project: null, manifest: null, repo: null,
   plan: { roots: [], nodes: {} }, hitl: { sections: [], items: [] }, goals: { docs: [] },
   sync: new SyncIndex({ files: [], pages: [] }),
+  labels: new LabelIndex(null),     // the \label commands' exact places (sync.js)
   threads: [], angles: {},
+  planCheck: null,                   // plan markers: the paragraph changes on disk now (refreshPlanCheck)
   planTab: 'plan', sideTab: 'hitl',  // the tabs of the plan pane and of the side panel
   selected: null,                    // {kind: plan|goal|hitl|thread|source|pdf, ...}
   collapsed: new Set(), docs: new Map(), current: null, files: new Set(),
+  defaultModel: null, models: [],    // settings: the reviewer's default model (server-side) and the project's model names
 };
 let cm = null;
 let pdf = null;
@@ -134,11 +137,12 @@ function dirtyFiles() {
   return [...S.docs.entries()].filter(([, d]) => d.dirty).map(([name]) => name);
 }
 
-// Each line remembers which line of the published file it was, so that
-// forward and inverse search keep working while the text is edited.
+// Each line remembers which line of the published file it is (the server's exact line
+// map: 0 for a line new or changed since the build), so that forward and inverse search
+// keep working while the text is edited; a line typed here has none.
 function setPubLines(doc, lineMap) {
   let n = 0;
-  doc.eachLine((handle) => { n++; handle.pubLine = lineMap ? lineMap[n] : n; });
+  doc.eachLine((handle) => { n++; handle.pubLine = lineMap ? lineMap[n] || 0 : n; });
 }
 
 // The file changed on disk (an agent, another editor; /live tells): the editor shows
@@ -164,6 +168,7 @@ async function syncFromDisk(path, diskSha) {
   doc.clearHistory();                       // no undo back to the old text
   doc.setCursor(cursor, null, { scroll: false });
   entry.dirty = false;
+  refreshPlanCheck();                       // plan markers: a load of the disk's text
   if (current) {
     cm.scrollTo(scroll.left, scroll.top);
     drawCommentMarks();
@@ -191,6 +196,7 @@ async function openFile(path, at = {}) {
     setPubLines(doc, data.line_map);
     doc.clearHistory();
     S.docs.set(path, entry);
+    refreshPlanCheck();               // plan markers: every file load
   }
   if (S.current !== path) {
     S.current = path;
@@ -202,7 +208,11 @@ async function openFile(path, at = {}) {
   }
   updateFileState();
   let line = at.line, endLine = at.end;
-  if (at.pub) { line = curLineOf(path, at.pub); endLine = at.pubEnd && curLineOf(path, at.pubEnd); }
+  if (at.pub) {
+    line = curLineOf(path, at.pub);
+    endLine = at.pubEnd && curLineOf(path, at.pubEnd);
+    if (!line) say(`Line ${at.pub} of ${path} in the last build is not in the file as it is now (changed since): no line to go to`);
+  }
   if (line) {
     const from = Math.max(0, Math.min(line - 1, cm.lineCount() - 1));
     const to = Math.max(from, Math.min((endLine || line) - 1, cm.lineCount() - 1));
@@ -220,7 +230,7 @@ async function openFile(path, at = {}) {
 // (opts.forward false: open only). True when the PDF has a place for it.
 async function goSource(path, pubLine, opts = {}) {
   const line = await openFile(path, { pub: pubLine, keep: opts.keep });
-  return !!line && opts.forward !== false && forward(path, line, opts);
+  return typeof line === 'number' && opts.forward !== false && forward(path, line, opts);
 }
 
 // no file open: an empty, read-only editor
@@ -238,27 +248,44 @@ function flashLine(line) {
   setTimeout(() => cm.removeLineClass(handle, 'background', 'rd-flash'), 1600);
 }
 
-// current editor line (1-based) -> line of the published file
+// current editor line (1-based) -> line of the published file, or null when that line
+// is not in the last build (new or changed since): no nearby line stands in for it.
+// A file not open in the editor is the built one unless it changed on disk since.
 function pubLineOf(path, line) {
   const entry = S.docs.get(path);
-  if (!entry) return line;
-  for (let n = line - 1; n >= 0; n--) {
-    const handle = entry.doc.getLineHandle(n);
-    if (handle && handle.pubLine) return handle.pubLine;
-  }
-  return 1;
+  if (!entry) return S.repo && (S.repo.changed || []).includes(path) ? null : line;
+  const handle = entry.doc.getLineHandle(line - 1);
+  return (handle && handle.pubLine) || null;
 }
 
-// line of the published file -> current editor line (1-based)
+// line of the published file -> current editor line (1-based), or null when it is not
+// in the file as it is now
 function curLineOf(path, pubLine) {
   const entry = S.docs.get(path);
-  if (!entry) return pubLine;
+  if (!entry) return S.repo && (S.repo.changed || []).includes(path) ? null : pubLine;
   let found = null, n = 0;
   entry.doc.eachLine((handle) => {
     n++;
-    if (found === null && handle.pubLine && handle.pubLine >= pubLine) found = n;
+    if (found === null && handle.pubLine === pubLine) found = n;
   });
-  return found || entry.doc.lineCount();
+  return found;
+}
+
+// the SyncTeX boxes of exactly line `pubLine` of the published file (none when it typeset nothing)
+function lineRects(path, pubLine) {
+  return pubLine ? S.sync.forward(path, pubLine) : [];
+}
+
+// The exact place of line `pubLine` of the published file: its SyncTeX boxes; for a line
+// that typeset nothing but holds a \label, that label's place from the build (labels.json:
+// the label `key` when given, else the line's first). -> {rects, label}: rects [] when it
+// has no place; label the line's label entry when it was asked.
+function placeOf(path, pubLine, key) {
+  const rects = lineRects(path, pubLine);
+  if (rects.length || !pubLine) return { rects, label: null };
+  const label = S.labels.at(path, pubLine, key);
+  const at = LabelIndex.rect(label);
+  return { rects: at ? [at] : [], label };
 }
 
 function updateFileState() {
@@ -295,6 +322,7 @@ async function save() {
     if (diffDesk) diffDesk.update();   // diff gutter
     updateStale();
     say(out.changed ? `Saved ${path} to the working tree (not committed)` : 'Nothing changed');
+    refreshPlanCheck();               // plan markers: every save
     await refreshReview();
   } catch (e) {
     entry.saving = false;
@@ -311,10 +339,15 @@ function drawCommentMarks() {
 // ---- linking source and PDF ---------------------------------------------------
 // opts.quiet: no message, and scroll only when the place is off screen;
 // opts.stay: do not reopen a hidden PDF pane (a plain click in the source).
+// opts.label: the \label key to go to when the line typesets nothing (a plan node's label).
 function forward(path, curLine, opts = {}) {
-  const rects = S.sync.forward(path, pubLineOf(path, curLine));
+  const pub = pubLineOf(path, curLine);
+  const { rects, label } = placeOf(path, pub, opts.label);
   if (!rects.length) {
-    if (!opts.quiet) say(`No PDF position for ${path}:${curLine}`);
+    // a line not in the last build: said also on a plain click (quiet), where the user acts
+    if (!pub) say(`${path}:${curLine} is not in the last build (new or changed since): compile to see it in the PDF`);
+    else if (label) say(`No PDF position for ${path}:${curLine}: its \\label{${label.key}} has no exact place in the PDF (${label.why})`);
+    else if (!opts.quiet) say(`No PDF position for ${path}:${curLine} (the line typesets nothing)`);
     return false;
   }
   pdf.highlight(rects);
@@ -324,30 +357,55 @@ function forward(path, curLine, opts = {}) {
   return true;
 }
 
-// The SyncTeX rects of editor lines from..to (1-based) of `path`: every line of the
-// range that has output (the first line with output after `from` when none has).
+// The exact places (placeOf) of editor lines from..to (1-based) of `path`: those of every
+// line of the range that is in the last build and has one (none when no line has).
 function rangeRects(path, from, to) {
-  const lo = pubLineOf(path, from), hi = Math.max(lo, pubLineOf(path, to));
+  const pubs = [];
+  for (let line = from; line <= to; line++) pubs.push(pubLineOf(path, line));
+  return pubRects(path, pubs);
+}
+
+// the exact places of lines `pubs` of the published file, in reading order; a line with none adds nothing
+function pubRects(path, pubs) {
   const seen = new Set(), rects = [];
-  for (let line = lo; line <= hi; line++) {
-    for (const r of S.sync.forward(path, line, 0)) {
+  for (const pub of pubs) {
+    for (const r of placeOf(path, pub).rects) {
       const key = [r.page, r.x, r.y, r.w].join();
-      if (r.line < lo || r.line > hi || seen.has(key)) continue;
+      if (seen.has(key)) continue;
       seen.add(key); rects.push(r);
     }
   }
-  if (!rects.length) return S.sync.forward(path, lo);
   return rects.sort((a, b) => a.page - b.page || a.y - b.y || a.x - b.x);
 }
 
+// Lines line..end of the file as it is on disk now (a plan node's live place, an
+// unplanned paragraph: refreshPlanCheck), selected in the editor, and in the PDF the
+// exact places of exactly those lines that are in the last build. go.stay (status
+// marks): a hidden PDF stays hidden.
+async function goLines(file, line, end, go = {}) {
+  const entry = S.docs.get(file);
+  if (entry && entry.dirty) say(`${file} has unsaved edits: the lines shown are those of the file on disk`);
+  await openFile(file, { line, end, keep: true, whole: true });
+  const rects = rangeRects(file, line, end);
+  if (!rects.length) {
+    pdf.highlight([]);
+    say(`No PDF position for ${file}:${line}-${end}: no line of it has a typeset box in the last build (new since the build, or it typesets nothing)`);
+    return;
+  }
+  pdf.highlight(rects);
+  if (go.stay && !layout.isShown('pdf')) return;
+  layout.show('pdf');
+  pdf.scrollTo(rects[0].page, rects[0].y);
+}
+
 // Open lines pubFirst..pubLast of the published file, selected, and highlight all
-// their rects in the PDF, scrolled to the first. The stated page wins when SyncTeX
-// lands more than two pages away from it (or has nothing).
+// their rects in the PDF, scrolled to the first. When no line of the range has a box,
+// the item's stated page (if any): no other line stands in.
 async function goRange(path, pubFirst, pubLast, page) {
   const from = await openFile(path, { pub: pubFirst, pubEnd: pubLast, keep: true, whole: true });
-  if (!from) { if (page) showPage(page); return; }
-  const rects = rangeRects(path, from, curLineOf(path, pubLast));
-  if (rects.length && (!page || Math.abs(rects[0].page - page) <= 2)) {
+  if (typeof from !== 'number') { if (page) showPage(page); return; }
+  const rects = rangeRects(path, from, Math.max(from, curLineOf(path, pubLast) || from));
+  if (rects.length) {
     pdf.highlight(rects);
     layout.show('pdf');
     pdf.scrollTo(rects[0].page, rects[0].y);
@@ -364,8 +422,13 @@ function showPage(page, y) {
 }
 
 async function inverse(where) {
+  // only a point inside a typeset box has a source place: no nearest box stands in
   const hit = S.sync.inverse(where.page, where.x, where.y);
-  if (!hit) { say('No source position here (the bundle has no SyncTeX data)'); return; }
+  if (!hit) {
+    say(S.manifest && S.manifest.synctex.available ? 'No source place here: no typeset source line holds this point'
+      : 'No source place here (the bundle has no SyncTeX data)');
+    return;
+  }
   if (!S.files.has(hit.file)) { say(`This spot comes from ${hit.file}, which is not an editable source`); return; }
   await goSource(hit.file, hit.line, { forward: false });
 }
@@ -414,7 +477,8 @@ function drawList() {
 // One tree (the plan or a goal tree): the nodes that match the filter and their
 // ancestors, indented by depth and foldable (the folds are kept per project).
 // False when the filter leaves none of it.
-// t: {nodes, roots, kind, doc, cls, head, text(n), cells(n), key(id), unit(id), anchor(id)}
+// t: {nodes, roots, kind, doc, cls, head, text(n), cells(n), key(id), unit(id), anchor(id),
+//     extra(id, depth): rows shown after the node's children}
 function drawTree(list, filter, t) {
   const keep = new Set();
   if (filter) {
@@ -440,6 +504,7 @@ function drawTree(list, filter, t) {
         kids.length ? (closed ? '▸' : '▾') : ''),
       t.cells(n), anglesChip(t.unit(id)), commentChip(threadsOn(t.anchor(id)))));
     if (!closed) for (const kid of kids) walk(kid, depth + 1);
+    if (!closed && t.extra) list.append(...t.extra(id, depth + 1));
   };
   for (const root of t.roots) walk(root, 0);
   return true;
@@ -452,16 +517,108 @@ function toggleFold(key) {
 }
 
 function drawPlan(list, filter) {
+  const check = S.planCheck || EMPTY_CHECK;
+  const match = (u) => !filter || (u.words + ' ' + u.file).toLowerCase().includes(filter);
+  // plan markers: unplanned paragraphs with no node to go under, markers naming no node
+  const loose = check.unplanned.filter((u) => !(u.parent && S.plan.nodes[u.parent]) && match(u));
+  const strays = check.conflicts.filter((c) => c.nodes.every((id) => !S.plan.nodes[id]));
+  if (loose.length || strays.length) {
+    list.append(h('div', { class: 'section-head' }, 'Paragraph changes outside the plan tree'));
+    for (const u of loose) list.append(unplannedRow(u, 0));
+    for (const c of strays) {
+      list.append(h('div', { class: 'row para-row conflict-row', title: `${c.file}:${c.line}`,
+        onclick: () => goLines(c.file, c.line, c.line) },
+        h('span', { class: 'twist none' }), h('span', { class: 'status st-stale' }, '!'),
+        h('span', { class: 'row-main' }, h('span', { class: 'row-title' }, c.nodes.join(', ')),
+          h('span', { class: 'row-note' }, `${c.reason} · ${c.file}:${c.line}`))));
+    }
+  }
   drawTree(list, filter, {
     nodes: S.plan.nodes, roots: S.plan.roots, kind: 'plan', cls: 'plan-row',
     text: (n) => n.title + ' ' + n.id + ' ' + n.note + ' ' + n.status,
     cells: (n) => [statusEditButton({ kind: 'plan', id: n.id },   // status edit
         h('span', { class: 'status st-' + (n.status || 'none'), title: n.status }, STATUS_MARK[n.status] || '?')),
       h('span', { class: 'row-main' }, h('span', { class: 'row-title' }, n.title),
-        h('span', { class: 'row-note' }, n.note ? `${n.status} · ${n.note}` : n.status))],
+        h('span', { class: 'row-note' }, n.note ? `${n.status} · ${n.note}` : n.status)), placeChip(n)],
     key: (id) => id, unit: (id) => 'plan:' + id, anchor: (id) => ({ type: 'plan', node: id }),
+    extra: (id, depth) => check.unplanned.filter((u) => u.parent === id && match(u)).map((u) => unplannedRow(u, depth)),
   });
   if (!list.children.length) list.append(h('p', { class: 'muted pad' }, filter ? 'No plan node matches.' : 'This project has no plan tree.'));
+}
+
+// ---- plan markers: paragraph changes (planmarks.py) ---------------------------------
+// A paragraph's plan node is placed by the line `% plan: <node id>` above it. On every
+// file load and save the server checks the files on disk (GET plancheck): paragraphs
+// with no marker (listed under the node whose section holds them, with "Add node"),
+// nodes whose marker was removed ("Remove node"), and two nodes on one paragraph
+// (shown, no fix). A marker node's place comes from this check: lines of the file on
+// disk now. Nothing is written without a click.
+const EMPTY_CHECK = { unplanned: [], conflicts: [], removed: [], files: [], nodes: {}, shas: {} };
+// one check at a time: calls while one runs make one more run after it (the promise of that run)
+let planCheckRun = null, planCheckAgain = null;
+function refreshPlanCheck() {
+  if (!S.project) return Promise.resolve();
+  if (planCheckRun) return (planCheckAgain = planCheckAgain || planCheckRun.then(() => { planCheckAgain = null; return refreshPlanCheck(); }));
+  const project = S.project;
+  planCheckRun = api(`/api/p/${project}/plancheck`).then((check) => {
+    if (project !== S.project || JSON.stringify(check) === JSON.stringify(S.planCheck)) return;
+    S.planCheck = check;
+    drawList();
+    if (S.selected && S.selected.kind === 'plan') drawDetail();
+  }).catch(() => {}).finally(() => { planCheckRun = null; });
+  return planCheckRun;
+}
+const markerish = (src) => !!src && (src.how === 'marker' || !!src.conflict || !!src.removed);
+// a plan node's place: the check's (lines on disk now, live) for a node placed by a marker, else the bundle's
+function planPlace(n) {
+  const live = n && S.planCheck && S.planCheck.nodes[n.id];
+  if (live && (markerish(live) || markerish(n.source))) return { ...live, live: true };
+  return n && n.source;
+}
+function placeChip(n) {
+  const src = planPlace(n);
+  if (!src || !src.live || !src.missing) return null;
+  return h('span', { class: 'chip warn', title: src.reason }, src.removed ? 'marker removed' : 'two nodes, one paragraph');
+}
+function unplannedRow(u, depth) {
+  return h('div', { class: 'row para-row', style: `padding-left:${6 + depth * 14}px`, title: `${u.file}:${u.line}-${u.end_line}`,
+    dataset: { file: u.file, line: u.line }, onclick: () => goLines(u.file, u.line, u.end_line) },
+    h('span', { class: 'twist none' }), h('span', { class: 'status st-none', title: 'Unplanned paragraph' }, '¶'),
+    h('span', { class: 'row-main' }, h('span', { class: 'row-title' }, u.words + ' …'),
+      h('span', { class: 'row-note' }, `Unplanned paragraph · ${u.file}:${u.line}` + (u.parent ? '' : ` · ${u.reason}`))),
+    u.parent ? h('button', { type: 'button', class: 'add-node', title: `Add a plan node under ${u.parent} and its marker above the paragraph`,
+      onclick: (ev) => { ev.stopPropagation(); addNode(u); } }, 'Add node') : null);
+}
+async function addNode(u) {
+  const entry = S.docs.get(u.file);
+  if (entry && entry.dirty) { say(`${u.file} has unsaved edits: save them first, then add the node`, true); return; }
+  try {
+    const r = await api(`/api/p/${S.project}/plannode`, { action: 'add', file: u.file, line: u.line, sha: S.planCheck.shas[u.file] });
+    await afterPlanNode(r);
+    say(`Added plan node ${r.node} and its marker above ${u.file}:${u.line}` + (r.bundle ? '' : ' (the plan pane updates when the running build ends)'));
+  } catch (e) {
+    say(e.message, true);
+    refreshPlanCheck();
+  }
+}
+async function removeNode(id) {
+  if (!confirm(`Remove plan node ${id}? Its marker is gone from the source; its plan file is deleted.`)) return;
+  try {
+    const r = await api(`/api/p/${S.project}/plannode`, { action: 'remove', node: id });
+    if (S.selected && S.selected.kind === 'plan' && S.selected.id === id) S.selected = null;
+    await afterPlanNode(r);
+    say(`Removed plan node ${id}` + (r.bundle ? '' : ' (the plan pane updates when the running build ends)'));
+  } catch (e) {
+    say(e.message, true);
+  }
+}
+// after Add node / Remove node: the plan read again, the file with its new marker, the check
+async function afterPlanNode(r) {
+  const [info, plan] = await Promise.all([api(`/api/p/${S.project}/manifest`), api(`/api/p/${S.project}/plan`)]);
+  S.manifest = info.manifest; S.repo = info.repo; S.plan = plan;
+  if (r.file && r.sha) await syncFromDisk(r.file, r.sha);
+  await refreshPlanCheck();
+  render();
 }
 
 // ---- goal trees (the writing workflows' writing/<doc>/tree.json) ----------------
@@ -649,15 +806,15 @@ async function goAnchor(t, go = {}) {   // go: status marks, passed on for plan 
   if (a.type === 'source') {
     const at = t.at || a;
     if (await openFile(a.file, { line: at.line, end: at.end_line, keep: true })) forward(a.file, at.line);
-  } else if (a.type === 'pdf' && a.src && t.at) {
-    if (await openFile(a.src.file, { line: t.at.line, end: t.at.line, keep: true })) forward(a.src.file, t.at.line);
-  } else if (a.type === 'pdf') {
+  } else if (a.type === 'pdf') {   // an older comment on a PDF spot: its spot, no source place
     showPage(a.page, a.y);
-    const hit = S.sync.inverse(a.page, a.x, a.y);
-    if (hit && S.files.has(hit.file)) await goSource(hit.file, hit.line, { forward: false, keep: true });
   } else if (a.type === 'plan') {
-    const src = (S.plan.nodes[a.node] || {}).source;
-    if (src && !src.missing && S.files.has(src.file)) await goSource(src.file, src.line || 1, { keep: true, ...go });
+    const src = planPlace(S.plan.nodes[a.node] || { id: a.node });
+    if (src && !src.missing && S.files.has(src.file) && src.live) {
+      await goLines(src.file, src.line, src.end_line || src.line, go);
+    } else if (src && !src.missing && S.files.has(src.file)) {
+      await goSource(src.file, src.line || 1, { keep: true, ...go, ...(src.how === 'label' && src.label ? { label: src.label } : {}) });
+    }
   } else if (a.type === 'hitl') {
     await hitl.go(S.hitl.items.find((i) => i.id === a.item));
   } else if (a.type === 'goal') {
@@ -667,28 +824,23 @@ async function goAnchor(t, go = {}) {   // go: status marks, passed on for plan 
 
 function updatePins() {
   if (!pdf) return;
-  // every comment on a PDF spot or on source lines, the resolved ones too (a grey glyph),
-  // whatever the "open only" filter of the list; a source comment has its tail exactly where
-  // its text starts when the last build marked it there (t.mark, from the server: only while
-  // its anchor is the range that build compiled); else (made since, or no safe place for a
-  // mark) it sits after the end of the first typeset line of its text (SyncTeX), centred on
-  // that line, several on one line side by side
+  // every comment on source text or (made before comments in the PDF went on its words) a PDF
+  // spot, the resolved ones too (a grey glyph), whatever the "open only" filter of the list; a
+  // source comment's icon sits just after its text's end when the last build marked it there
+  // (t.mark, from the server: only while its anchor is the range that build compiled), centred
+  // on that typeset line, as the editor shows it after the text; else (made since, or no safe
+  // place for a mark) after the end of the first typeset line of its text (SyncTeX), centred on
+  // that line, several on one line side by side; no pin when that line is not in the last
+  // build (new or changed since). An older comment on a PDF spot: at the spot it was put on.
   const taken = new Map();
   const spot = (t) => {
-    const src = t.anchor.type === 'pdf' ? t.anchor.src : t.anchor;
-    if (t.anchor.type === 'pdf' && (!src || !t.at || !S.sync)) {
-      return { page: t.anchor.page, x: t.anchor.x, y: t.anchor.y };   // no source place: the spot it was put on
+    if (t.anchor.type === 'pdf') return { page: t.anchor.page, x: t.anchor.x, y: t.anchor.y };
+    if (t.anchor.type === 'source' && t.mark) {   // the build's mark at the text's end (commentmarks.py): just after it
+      const box = pdf.pageBox(t.mark.page), m = t.mark;
+      if (box) return { page: m.page, x: m.x - box[0], y: box[3] - (m.y + ((m.up || 0) - (m.down || 0)) / 2), line: true };
     }
-    if (t.anchor.type === 'source' && t.mark) {   // the build's mark at the text's start (commentmarks.py): the tail there
-      const box = pdf.pageBox(t.mark.page);
-      if (box) return { page: t.mark.page, x: t.mark.x - box[0], y: box[3] - t.mark.y };
-    }
-    if (t.anchor.type !== 'pdf' && (t.anchor.type !== 'source' || !t.at || !S.sync)) return null;
-    const rects = S.sync.forward(src.file, pubLineOf(src.file, t.at.line));
-    if (t.anchor.type === 'pdf') {   // a spot: its offset from its source line's typeset box
-      const r = rects[src.nth || 0] || rects[0];
-      return r ? { page: r.page, x: r.x + (src.dx || 0), y: r.y + (src.dy || 0) } : { page: t.anchor.page, x: t.anchor.x, y: t.anchor.y };
-    }
+    if (t.anchor.type !== 'source' || !t.at || !S.sync) return null;
+    const rects = lineRects(t.anchor.file, pubLineOf(t.anchor.file, t.at.line));
     const r = rects.find((q) => q.w > 0) || rects[0];
     if (!r) return null;
     const key = [r.page, r.x + r.w, r.y].join();
@@ -700,15 +852,26 @@ function updatePins() {
     id: t.id, ...at, resolved: t.status === 'resolved',
     active: !S.pinIdle && S.selected && S.selected.kind === 'thread' && S.selected.id === t.id,
     label: `${t.messages[0].author}: ${t.messages[0].text.slice(0, 120)}`,
-  })).concat(S.selected && S.selected.kind === 'pdf'
-    ? [{ id: 'new', page: S.selected.page, x: S.selected.x, y: S.selected.y, active: true, label: 'New comment' }] : []));
+  })));
+}
+
+// A comment made in the PDF is on the source words there: the build's word marks map the
+// selection (or the clicked word) to its source range (server: commentmarks.Words.select).
+// a, b: {page, x, y} in PDF points from the page's top left; opts.ask: a chat with Claude
+async function pdfWords(a, b, opts = {}) {
+  const at = (p) => { const box = pdf.pageBox(p.page); return { page: p.page, x: p.x + box[0], y: box[3] - p.y }; };
+  try {
+    const w = await api(`/api/p/${S.project}/pdfwords`, { from: at(a), to: at(b) });
+    compose({ kind: 'source', file: w.file, line: w.line, ch: w.ch, end_line: w.end_line, quote: w.quote,
+              base: w.base, start: w.start, end: w.end, ...(opts.ask ? { ask: true } : {}) });
+  } catch (e) { say(e.message, true); }
 }
 
 // Redraw what shows the selection: the lists, the detail panel and the PDF pins.
 function render() { drawList(); drawDetail(true); updatePins(); if (diffDesk) diffDesk.update(); /* diff gutter */
   if (statusMarks) statusMarks.update(); /* status marks */ }
 
-// A new comment on source lines or a PDF spot: its composer, focused.
+// A new comment on source text (selected in the editor or in the PDF): its composer, focused.
 function compose(sel) {
   S.selected = sel;
   ensureDetail();
@@ -754,14 +917,9 @@ function drawDetail(force) {
     if (t) box.append(threadView(t, true)); else box.append(h('p', { class: 'muted' }, 'This comment is gone.'));
   } else if (sel.kind === 'source') {
     const anchor = { type: 'source', file: sel.file, line: sel.line, ch: sel.ch, end_line: sel.end_line, quote: sel.quote,
-                     sha: sel.sha, dirty: sel.dirty };
+                     ...(sel.base ? { base: sel.base, start: sel.start, end: sel.end } : { sha: sel.sha, dirty: sel.dirty }) };
     box.append(h('h2', {}, anchorLabel(anchor)), quoteBlock(sel.quote),
       sel.ask ? composer('Ask Claude', anchor, { ask: true }) : composer('Comment on these lines', anchor));
-  } else if (sel.kind === 'pdf') {
-    box.append(h('h2', {}, `PDF page ${sel.page}`));
-    if (sel.quote) box.append(quoteBlock(sel.quote));   // selection comment: the selected PDF text
-    const anchor = { type: 'pdf', page: sel.page, x: sel.x, y: sel.y, bundle: S.manifest.bundle_id, quote: sel.quote || undefined };
-    box.append(sel.ask ? composer('Ask Claude', anchor, { ask: true }) : composer('Comment on this spot', anchor));
   }
   for (const el of boxes()) {
     const key = draftKey(el);
@@ -777,10 +935,18 @@ function detailPlan(box, n) {
   box.append(h('p', { class: 'meta' }, statusEditButton({ kind: 'plan', id: n.id },   // status edit: the chip opens the menu
       h('span', { class: 'status st-' + n.status }, (STATUS_MARK[n.status] || '?') + ' ' + n.status), 'status-chip'),
     n.note ? ' · ' + n.note : ''));
+  // plan places (plantree.py resolve_sources): exact, inherited from the parent, or no place;
+  // a marker node's from the check of the files on disk (planPlace)
+  const src = planPlace(n);
   box.append(h('p', { class: 'meta muted' }, n.id,
-    n.source ? [' · ', n.source.missing ? `${n.source.file} (not in the sources)` :
-      h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); select({ kind: 'plan', id: n.id }); } }, n.source.file)] : ' · no source file'));
-  if (n.source && n.source.approximate) box.append(placeNotice(n.source));
+    src && !src.missing ? [' · ',
+      h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); select({ kind: 'plan', id: n.id }); } },
+        `${src.file}:${src.line}${src.end_line > src.line ? '-' + src.end_line : ''}`)]
+      : src && src.file ? ` · ${src.file}` : ''));
+  if (src && (src.missing || src.how === 'inherited')) box.append(placeNotice(src));
+  if (src && src.live && src.removed) {
+    box.append(h('p', {}, h('button', { type: 'button', class: 'remove-node', onclick: () => removeNode(n.id) }, 'Remove node')));
+  }
   box.append(anglesView('plan:' + n.id));
   box.append(h('h3', {}, 'Comments'));
   for (const t of threadsOn({ type: 'plan', node: n.id })) box.append(threadView(t));
@@ -788,13 +954,13 @@ function detailPlan(box, n) {
   if (n.body) box.append(h('details', { class: 'body' }, h('summary', {}, 'Plan text'), h('pre', {}, n.body)));
 }
 
-// A plan node with no label or heading of its own shows its parent's section
-// (source.how "inherited") or the top of its named file ("file"); see plantree.py.
+// plan places: a node that names no place and is no heading shows its parent's
+// place (source.how "inherited", a rule); a node with no place says why (plantree.py).
 function placeNotice(src) {
   const parent = src.from && S.plan.nodes[src.from];
   const text = src.how === 'inherited'
-    ? `No exact place; showing the parent section${parent ? ` (${parent.title})` : ''}.`
-    : `No exact place; showing the start of ${src.file}.`;
+    ? `Inherited from ${parent ? parent.title : src.from}: ${src.reason}.`
+    : `No place: ${src.reason}.`;
   return h('p', { class: 'notice place-notice', role: 'note' }, text);
 }
 
@@ -863,19 +1029,20 @@ function claudeBadge() {
 // opts.ask: a chat with Claude (sparkles): the thread's messages go to Claude without @claude
 function composer(label, anchor, opts = {}) {
   const text = h('textarea', { rows: 3, 'aria-label': label,
-    placeholder: opts.ask ? 'Ask Claude about this… (@opus or @fable picks the model)' : 'Write a comment. Mention @claude, @opus or @fable to ask Claude.' });
+    placeholder: opts.ask ? `Ask Claude about this… (${modelName(S.defaultModel)}; @claude, @opus or @fable picks another)` : 'Write a comment. Mention @claude, @opus or @fable to ask Claude.' });
   const form = h('form', { class: 'composer' + (opts.ask ? ' ask-claude' : ''), onsubmit: async (ev) => {
     ev.preventDefault();
     if (!text.value.trim()) return;
     // a source comment: its place was taken from the editor's copy of the file; edited since? (sha, dirty)
+    // (from the PDF's words: the range of the text the build compiled, `base`; the server checks it)
     const doc = anchor.type === 'source' && S.docs.get(anchor.file);
-    const sent = anchor.type === 'source' ? { ...anchor, dirty: anchor.dirty || !doc || doc.dirty || doc.sha !== anchor.sha } : anchor;
+    const sent = anchor.type === 'source' && !anchor.base ? { ...anchor, dirty: anchor.dirty || !doc || doc.dirty || doc.sha !== anchor.sha } : anchor;
     const t = await act('comments', { anchor: sent, text: text.value, ...(opts.ask ? { ask_claude: true } : {}) }, (t) => {
       text.value = '';
       if (anchor.type === 'source' || anchor.type === 'pdf') S.selected = { kind: 'thread', id: t.id };
     });
     if (t) say(opts.ask ? 'Asked Claude' : 'Comment added');
-  } }, opts.ask ? h('div', { class: 'ask-head' }, claudeBadge(), 'Ask Claude') : null, text, h('button', { type: 'submit' }, label));
+  } }, opts.ask ? h('div', { class: 'ask-head' }, claudeBadge(), 'Ask Claude', h('span', { class: 'muted ask-model' }, ' · ' + modelName(S.defaultModel))) : null, text, h('button', { type: 'submit' }, label));
   return form;
 }
 
@@ -893,7 +1060,7 @@ function threadView(t, withAnchor) {
       h('a', { href: '#', title: 'Go there', onclick: (ev) => { ev.preventDefault(); goAnchor(t); } }, anchorLabel(t.anchor))));
     if (t.anchor.quote) box.append(quoteBlock(t.anchor.quote));
     if (t.at && t.at.status === 'moved') box.append(h('p', { class: 'meta muted' }, `The text moved; now at line ${t.at.line}.`));
-    if (t.anchor.type === 'pdf' && !t.anchor.src && t.anchor.bundle && t.anchor.bundle !== S.manifest.bundle_id) {
+    if (t.anchor.type === 'pdf' && t.anchor.bundle && t.anchor.bundle !== S.manifest.bundle_id) {
       box.append(h('p', { class: 'meta muted' }, 'Placed on an earlier PDF; the spot may have shifted.'));
     }
   }
@@ -1072,10 +1239,10 @@ async function refreshReview(force) {
 async function loadProject(id) {
   storePlace();                     // the place in the project being left
   S.project = id; placed = false;
-  S.docs.clear(); S.selected = null;
+  S.docs.clear(); S.selected = null; S.planCheck = null;
   clearEditor();
   say('Loading…');
-  await fetchBundle(id);
+  await Promise.all([fetchBundle(id), loadSettings(id)]);
   try { S.collapsed = new Set(JSON.parse(localStorage.getItem('rd-collapsed-' + id) || 'null') || defaultCollapsed()); }
   catch (e) { S.collapsed = new Set(defaultCollapsed()); }
   await refreshReview(true);
@@ -1096,25 +1263,28 @@ async function loadPdf(place) {
 
 // The bundle's manifest, plan, hitl, goal trees and SyncTeX index.
 async function fetchBundle(id) {
-  const [info, plan, hitl, goals, sync] = await Promise.all([
+  const [info, plan, hitl, goals, sync, labels] = await Promise.all([
     api(`/api/p/${id}/manifest`), api(`/api/p/${id}/plan`), api(`/api/p/${id}/hitl`), api(`/api/p/${id}/goals`),
-    api(`/api/p/${id}/synctex`)]);
+    api(`/api/p/${id}/synctex`),
+    api(`/api/p/${id}/labels`).catch(() => null)]);   // a server without labels: no label has a place
   S.manifest = info.manifest; S.repo = info.repo; S.plan = plan; S.hitl = hitl; S.goals = goals; S.sync = new SyncIndex(sync);
+  S.labels = new LabelIndex(labels);
   S.files = new Set(S.manifest.source.files.map((f) => f.path));
   if (groundingMarks) groundingMarks.load(id).catch((e) => say(e.message, true));   // grounding
+  refreshPlanCheck();               // plan markers
   drawFiles();
   const src = S.manifest.source;
   $('bundle-info').classList.remove('warn-text');
   const part = S.manifest.build && S.manifest.build.chapter;   // a chapter build: only that part is in the PDF
-  // the build facts sit behind the (i) button's tooltip; the header keeps only "Chapter draft"
+  // the build facts are in the settings panel (gear); the header keeps only "Chapter draft"
   const b = S.manifest.build;
-  $('bundle-tip').replaceChildren(...[
+  $('bundle-facts').replaceChildren(...[
     (part ? `Chapter draft of ${part}, built ${when(S.manifest.created)}` : `PDF built ${when(S.manifest.created)}`) +
       (src.commit ? ` from ${src.commit.slice(0, 8)}${src.dirty ? '+' : ''}` : ''),
-    S.manifest.pdf.pages ? `${S.manifest.pdf.pages} pages` + (b ? `, compiled in ${b.seconds} s` : '') : null,
+    S.manifest.pdf.pages ? `${S.manifest.pdf.pages} pages` + (b ? `, compiled in ${b.seconds} s` : '') +
+      (b && b.passes ? ` (${b.passes} LaTeX pass${b.passes > 1 ? 'es' : ''})` : '') : null,
     S.manifest.synctex.available ? null : 'No SyncTeX data: links use page numbers',
     part ? 'Compile for the whole document' : null].filter(Boolean).map((t) => h('span', { class: 'tip-line' }, t)));
-  $('bundle-facts').closest('.info-wrap').hidden = false;
   $('bundle-info').textContent = part ? 'Chapter draft' : '';
   document.title = `${S.manifest.title} · Review desk`;
 }
@@ -1250,8 +1420,10 @@ function drawBuild() {
   } else if (b && b.state === 'ok') {
     const n = (b.latex_errors || []).length;
     text = (b.full_build ? 'Compiled (full)' : `Compiled${b.chapter ? ' ' + b.chapter : ''}`) +
-      ` in ${b.seconds} s by ${b.user}` + (n ? ` · ${n} LaTeX error${n > 1 ? 's' : ''}` : '');
-    if (n) st.classList.add('failed');
+      ` in ${b.seconds} s by ${b.user}` + (n ? ` · ${n} LaTeX error${n > 1 ? 's' : ''}` : '') +
+      // the build with the desk's marks failed, so this PDF was built without them (bundle.run_build)
+      (b.marks_dropped ? ` · built without marks: the build with marks failed (${b.marks_dropped})` : '');
+    if (n || b.marks_dropped) st.classList.add('failed');
   } else if (b && b.state === 'failed') {
     text = `Compile failed (started by ${b.user}) · show log`;
     st.classList.add('failed');
@@ -1275,7 +1447,8 @@ function drawBuildDialog() {
                   interrupted: 'interrupted' }[b.state] || b.state;
   $('build-title').textContent = `Build of ${b.project}${b.chapter ? ', ' + b.chapter + ' only' : ''}`;
   $('build-summary').textContent = `Started by ${b.user} at ${when(b.started)}, ${state}` +
-    (b.state === 'failed' && b.message ? ` — ${b.message}` : '') + (b.bundle && b.state === 'ok' ? ` · bundle ${b.bundle}` : '');
+    (b.state === 'failed' && b.message ? ` — ${b.message}` : '') + (b.bundle && b.state === 'ok' ? ` · bundle ${b.bundle}` : '') +
+    (b.marks_dropped ? ` · built without marks: the build with marks failed (${b.marks_dropped}); its log is build-marked.log` : '');
   const errs = b.latex_errors || [];
   $('build-errors').replaceChildren(...(errs.length ? [h('h3', null, 'LaTeX errors'), h('ul', null, errs.map((e) => h('li', null, e)))] : []));
   const parts = [];
@@ -1415,8 +1588,54 @@ function markFile() {
   }
 }
 
+// ---- settings: the gear's panel ------------------------------------------------
+// The reviewer's default model, kept on the server (the same in every browser): the ✨
+// "Ask Claude" button and any request without a mention ask it (store.py).
+const modelName = (m) => (m ? m[0].toUpperCase() + m.slice(1) : 'Claude\'s default model');
+
+async function loadSettings(id) {
+  const out = await api(`/api/p/${id}/settings`);
+  S.defaultModel = out.default_model; S.models = out.models;
+  drawSettings();
+}
+
+function drawSettings() {
+  const sel = $('default-model');
+  sel.replaceChildren(h('option', { value: 'default' }, 'default'),
+    ...S.models.map((m) => h('option', { value: m }, m)));
+  sel.value = S.defaultModel || 'default';
+  $('user-name').textContent = S.user ? S.user.name : '';
+}
+
+// a popover dialog: opens under the gear, focus moves in; Esc or a click outside closes it
+// (native popover), and focus goes back to the gear
+function wireSettings() {
+  const panel = $('settings'), gear = $('settings-btn');
+  panel.addEventListener('beforetoggle', (ev) => {
+    gear.setAttribute('aria-expanded', String(ev.newState === 'open'));
+    if (ev.newState !== 'open') return;
+    const r = gear.getBoundingClientRect();
+    panel.style.top = `${r.bottom + 4}px`;
+    panel.style.right = `${Math.max(4, document.documentElement.clientWidth - r.right)}px`;
+  });
+  panel.addEventListener('toggle', (ev) => {
+    if (ev.newState === 'open') $('theme').focus();
+    else if (!document.activeElement || document.activeElement === document.body || panel.contains(document.activeElement)) gear.focus();
+  });
+  $('default-model').addEventListener('change', async (ev) => {
+    const was = S.defaultModel;
+    try {
+      const out = await api(`/api/p/${S.project}/settings`, { default_model: ev.target.value });
+      S.defaultModel = out.default_model;
+      say(`Claude's default model: ${modelName(S.defaultModel)}`);
+    } catch (e) { S.defaultModel = was; say(e.message, true); }
+    drawSettings();
+  });
+}
+
 // ---- wiring -----------------------------------------------------------------
 function wire() {
+  wireSettings();
   for (const b of document.querySelectorAll('.tabs button[data-tab]')) {
     b.addEventListener('click', () => {
       if (b.dataset.tab === 'plan' || b.dataset.tab === 'goals') S.planTab = b.dataset.tab; else S.sideTab = b.dataset.tab;
@@ -1509,7 +1728,8 @@ async function boot() {
   makeEditor();
   pdf = new PdfView($('pdf'), {
     inverse: (where) => inverse(where).catch((e) => say(e.message, true)),
-    spot: (where) => compose({ kind: 'pdf', ...where }),
+    // Alt+click: a comment on the word under the pointer; none where there is no text
+    word: (where) => { if (where.onText) pdfWords(where, where); else say('No word there to comment on', true); },
     pin: (id) => select({ kind: 'thread', id }, { stay: true }),
     page: (n) => { if (document.activeElement !== $('page')) $('page').value = n; },
   });
@@ -1532,21 +1752,21 @@ async function boot() {
   placeDetail();
   wire();
   // hitlBase(path): the selected hitl item's base revision when `path` is one of its places, else null
-  window.reviewDesk = { S, pdf, cm, layout, openFile, hitlBase: hitl.baseFor };          // for the browser tests and for debugging
+  window.reviewDesk = { S, pdf, cm, layout, openFile, save, refreshPlanCheck, hitlBase: hitl.baseFor };          // for the browser tests and for debugging
   // diff gutter: changes against the hitl item's base or HEAD, in the editor and the PDF (diff.js)
-  diffDesk = new DiffDesk({ cm, pdf, S, api, pubLineOf, places: (item) => hitl.places(item),
+  diffDesk = new DiffDesk({ cm, pdf, S, api, places: (item) => hitl.places(item),
                             hitlBase: (path) => window.reviewDesk.hitlBase && window.reviewDesk.hitlBase(path),
                             hitlLines: (path) => hitl.baseLines(path) });
   window.reviewDesk.diff = diffDesk;
   // status marks: the plan pane's status icons beside the text, in the editor gutter and the PDF margin
-  statusMarks = new StatusMarks({ cm, pdf, S, curLineOf, select: (sel) => select(sel, { keep: true }),
+  statusMarks = new StatusMarks({ cm, pdf, S, curLineOf, placeOf, select: (sel) => select(sel, { keep: true }),
     planMark: (n) => [STATUS_MARK[n.status] || '?', 'st-' + (n.status || 'none')],
     goalMark: (n) => GOAL_STATUS[n.status] || ['?', 'st-none'],
     goalTitle: (n) => n.heading || goalText(n) || `${n.unit} ${n.id}`,
     statusMenu: (sel, el) => openStatusMenu(sel, el) });   // status edit
   window.reviewDesk.statusMarks = statusMarks;
   // selection comment: an icon above a selection in the editor or the PDF opens the composer
-  window.reviewDesk.selComment = new SelComment({ cm, pdf, S, compose });
+  window.reviewDesk.selComment = new SelComment({ cm, pdf, S, compose, pdfWords });
   // grounding: citation verdict icons in the PDF and the editor (grounding.js)
   // redo: a Claude chat on exactly one \cite (a record's, or an unchecked one's: ground it, or
   // for a placeholder suggest citations), or the pending one, opened in the comments pane

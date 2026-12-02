@@ -31,8 +31,8 @@ METHOD = r"""\chapter{Method}
 FILES = {"main.tex": MAIN, "ch/intro.tex": INTRO, "ch/method.tex": METHOD, "unused.tex": "\\section{Spare}\n"}
 
 
-def node(node_id, title, parent=None, source=None):
-    return {"id": node_id, "title": title, "parent": parent, "children": [], "source": source,
+def node(node_id, title, parent=None, source=None, place=None):
+    return {"id": node_id, "title": title, "parent": parent, "children": [], "source": source, "place": place,
             "status": "", "note": "", "order": "", "body": "", "file": node_id + ".md"}
 
 
@@ -91,7 +91,11 @@ class IndexTest(unittest.TestCase):
 
 
 class PlaceTest(unittest.TestCase):
-    def test_heading_scoped_by_the_ancestor(self):
+    def place(self, nodes, n):
+        src = nodes[n]["source"]
+        return (src["how"], src["file"], src.get("line"))
+
+    def test_heading_scoped_by_the_parent_exact_titles_only(self):
         nodes = resolve(tree_of(
             node("c1", "Ch. 1 -- Introduction", source={"file": "ch/intro.tex", "label": "ch:intro"}),
             node("c1-mot", "1.1 Motivation", "c1"),
@@ -100,59 +104,58 @@ class PlaceTest(unittest.TestCase):
             node("c1-scope-res", "1.2.1 Results", "c1-scope"),
             node("c2", "Ch. 2 Method"),
             node("c2-mot", "2.1 Motivation", "c2")))
-        self.assertEqual(nodes["c1"]["source"]["how"], "label")
-        place = lambda n: (nodes[n]["source"]["how"], nodes[n]["source"]["file"], nodes[n]["source"]["line"],
-                           nodes[n]["source"].get("match"))
-        self.assertEqual(place("c1-mot"), ("heading", "ch/intro.tex", 2, "exact"))
-        self.assertEqual(place("c1-hist"), ("heading", "ch/intro.tex", 4, "partial"))
-        self.assertEqual(place("c1-scope"), ("heading", "ch/intro.tex", 5, "fuzzy"))
-        # "Results" is a section of chapter 2 too; inside 1.2 it is the paragraph
-        self.assertEqual(place("c1-scope-res"), ("heading", "ch/intro.tex", 6, "exact"))
-        self.assertEqual(place("c2"), ("heading", "ch/method.tex", 1, "exact"))
-        self.assertEqual(place("c2-mot"), ("heading", "ch/method.tex", 2, "exact"))
-        self.assertNotIn("approximate", nodes["c2-mot"]["source"])
+        self.assertEqual(self.place(nodes, "c1"), ("label", "ch/intro.tex", 1))
+        self.assertEqual(self.place(nodes, "c1-mot"), ("heading", "ch/intro.tex", 2))
+        # the part before " -- " and a near title are no match (no partial or fuzzy place)
+        self.assertEqual(self.place(nodes, "c1-hist"), ("inherited", "ch/intro.tex", 2))
+        self.assertEqual(self.place(nodes, "c1-scope"), ("inherited", "ch/intro.tex", 1))
+        # "Results" is a section of chapter 2 too; in chapter 1, the section its parent shows, it is the paragraph
+        self.assertEqual(self.place(nodes, "c1-scope-res"), ("heading", "ch/intro.tex", 6))
+        self.assertEqual(self.place(nodes, "c2"), ("heading", "ch/method.tex", 1))
+        self.assertEqual(self.place(nodes, "c2-mot"), ("heading", "ch/method.tex", 2))
 
-    def test_ambiguity_goes_to_document_order(self):
-        nodes = resolve(tree_of(
-            node("a", "2.1 Motivation"), node("c", "Motivation"), node("d", "Results"), node("e", "2.2 Results")))
-        at = lambda n: (nodes[n]["source"]["file"], nodes[n]["source"]["line"], nodes[n]["source"].get("candidates"))
-        self.assertEqual(at("a"), ("ch/intro.tex", 2, 2))           # the number is not used: the first one
-        self.assertEqual(at("c"), ("ch/intro.tex", 2, 2))
-        self.assertEqual(at("d"), ("ch/intro.tex", 6, 3))           # "Results." paragraph comes first
-        self.assertEqual(at("e"), ("ch/intro.tex", 6, 3))
+    def test_a_title_of_several_headings_has_no_place(self):   # no document-order pick
+        nodes = resolve(tree_of(node("a", "2.1 Motivation"), node("d", "Results"), node("s", "Spare")))
+        for n in ("a", "d"):
+            self.assertEqual(self.place(nodes, n), ("none", None, None))
+            self.assertIn("several headings", nodes[n]["source"]["reason"])
+        # a heading in a file the main file does not reach is not in the document
+        self.assertEqual(nodes["s"]["source"]["reason"], "no heading is titled \u201cSpare\u201d in the document")
 
-    def test_no_heading_inherits_the_nearest_placed_ancestor(self):
+    def test_inherited_is_the_parents_place_and_says_so(self):
         nodes = resolve(tree_of(
             node("root", "Thesis (root)"),
             node("c1", "Ch. 1 -- Introduction", "root", source={"file": "ch/intro.tex", "label": "ch:intro"}),
             node("c1-new", "1.3 Related work", "c1"),
             node("c1-new-a", "1.3.1 Prior art", "c1-new"),
-            node("c1-fix", "Ch. 1 small fixes -- TODO citations", "c1"),
+            node("c1-m", "1.4 Method", "c1"),                  # "Method" exists, but not in chapter 1
             node("admin", "Book the room", "root")))
-        for n in ("c1-new", "c1-new-a", "c1-fix"):
-            self.assertEqual(nodes[n]["source"], {"file": "ch/intro.tex", "line": 1, "how": "inherited",
-                                                  "approximate": True, "from": "c1", "label": None}, n)
-        self.assertIsNone(nodes["root"]["source"])
-        self.assertIsNone(nodes["admin"]["source"])
+        for n, parent in (("c1-new", "c1"), ("c1-new-a", "c1-new"), ("c1-m", "c1")):
+            src = nodes[n]["source"]
+            self.assertEqual((src["how"], src["file"], src["line"], src["from"]), ("inherited", "ch/intro.tex", 1, parent), n)
+            self.assertIn("in the section of its parent " + parent, src["reason"])
+            self.assertNotIn("approximate", src)
+        self.assertEqual(self.place(nodes, "root"), ("none", None, None))
+        self.assertTrue(nodes["admin"]["source"]["missing"])
+        self.assertTrue(nodes["admin"]["source"]["reason"].endswith("its parent root has no place"))
 
-    def test_heading_outside_every_ancestor_is_not_taken(self):
-        # "Method" exists, but not inside chapter 1, the node's placed ancestor
-        nodes = resolve(tree_of(
+    def test_a_named_place_that_fails_has_no_place(self):   # no heading, file-top or inherited stand-in
+        files = dict(FILES, **{"twice.tex": "\\section{A}\\label{sec:a}\n\\label{sec:a}\n"})
+        nodes = plantree.resolve_sources(tree_of(
             node("c1", "Ch. 1 -- Introduction", source={"file": "ch/intro.tex", "label": "ch:intro"}),
-            node("c1-m", "1.4 Method", "c1")))
-        self.assertEqual(nodes["c1-m"]["source"]["how"], "inherited")
-
-    def test_label_not_found_falls_back_to_the_heading_in_its_file(self):
-        nodes = resolve(tree_of(
-            node("m", "2.2 Results", source={"file": "ch/method.tex", "label": "sec:gone"}),
+            node("m", "2.2 Results", "c1", source={"file": "ch/method.tex", "label": "sec:gone"}),
+            node("t", "A", "c1", source={"file": "twice.tex", "label": "sec:a"}),
+            node("f", "Notes", "c1", source={"file": "ch/method.tex", "label": None}),
             node("s", "Spare", source={"file": "unused.tex", "label": None}),
-            node("g", "1.1 Motivation", source={"file": "gone.tex", "label": "sec:x"})))
-        self.assertEqual((nodes["m"]["source"]["how"], nodes["m"]["source"]["file"], nodes["m"]["source"]["line"]),
-                         ("heading", "ch/method.tex", 3))
-        self.assertEqual((nodes["s"]["source"]["how"], nodes["s"]["source"]["line"]), ("heading", 1))
-        # a file that is gone: its heading is found elsewhere, and the named file is kept
-        self.assertEqual((nodes["g"]["source"]["how"], nodes["g"]["source"]["file"]), ("heading", "ch/intro.tex"))
-        self.assertEqual(nodes["g"]["source"]["declared"], {"file": "gone.tex", "label": "sec:x"})
+            node("g", "1.1 Motivation", "c1", source={"file": "gone.tex", "label": "sec:x"})),
+            files.get, files=sorted(files), main="main.tex")["nodes"]
+        reason = lambda n: (nodes[n]["source"]["how"], nodes[n]["source"]["reason"])
+        self.assertEqual(reason("m"), ("none", "\\label{sec:gone} occurs nowhere in ch/method.tex"))
+        self.assertEqual(reason("t"), ("none", "\\label{sec:a} occurs 2 times in twice.tex"))
+        self.assertEqual(reason("f"), ("none", "no heading is titled \u201cNotes\u201d in ch/method.tex"))
+        self.assertEqual(reason("g"), ("none", "gone.tex is not among the sources"))
+        self.assertEqual(nodes["g"]["source"]["file"], "gone.tex")
+        self.assertEqual(self.place(nodes, "s"), ("heading", "unused.tex", 1))   # its named file, without a label
 
 
 if __name__ == "__main__":

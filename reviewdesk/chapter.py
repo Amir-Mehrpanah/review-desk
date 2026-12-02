@@ -7,17 +7,18 @@ file. A chapter build (bundle.run_build with `chapter`) runs in its own build
 directory, seeded with the full build's outputs (.aux, .bbl, .toc, ...) so
 references, citations and the contents resolve from the last full build; it
 comments out every other unit in its copy of the main file (`restrict`, same
-line count, so SyncTeX lines stay the source's) and runs the engine once, with
-no latexmk loop and no bibliography run (unless a .bib changed, see below). The project and the full build's
+line count, so SyncTeX lines stay the source's) and runs the engine again while a
+pass writes a label with a value other than the one it read (at most bundle.CHAPTER_PASSES), with no latexmk
+and no bibliography run (unless a .bib changed, see below). The project and the full build's
 directory are never written.
 `missing` lists what the chapter needs that the full build did not resolve: cited
 keys without an entry in its .bbl and referenced labels without a \\newlabel in its
-.aux. Then the one pass would print keys and ??, and a bibliography run on the
+.aux. Then the passes would print keys and ??, and a bibliography run on the
 chapter alone would number the citations differently from the whole document, so
 the build falls back to a full one. When only a .bib file changed since the full
 build (`bib_changed`), the build reruns the bibliography tool the full build used
 (`bib_tool`: biber or bibtex) in its own directory, on the full build's .bcf or .aux
-with the current .bib files, before the one pass: the citations are the same, so the
+with the current .bib files, before the first pass: the citations are the same, so the
 fresh .bbl is the one a full build would write.
 """
 import os

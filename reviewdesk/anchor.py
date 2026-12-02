@@ -66,13 +66,20 @@ def _range_anchor(text, path, start, end):
     }
 
 
+def make_range(text, path, start, end):
+    """The anchor of text[start:end] (a range known exactly: a PDF selection's words)."""
+    return _range_anchor(text, path, start, end)
+
+
 def make(text, path, line, end_line=None, quote=None, ch=None):
     """Build an anchor in `text` for lines line..end_line (1-based, inclusive).
 
     `quote` is the selected text and `ch` the column (0-based) on `line` where
-    it starts; when `ch` is given, the quote must be exactly there (else
-    AnchorError). Without `ch`, the quote's first place within those lines;
-    without a quote, the text of the lines (stripped). A quote longer than
+    it starts; when `ch` is given, the quote must be exactly there. Without
+    `ch`, the quote must occur verbatim exactly once within those lines
+    (`_on_lines`); without a quote, the anchor is the text of the lines
+    (stripped). Lines outside the file, a quote not there or there more than
+    once: AnchorError; nothing is searched for elsewhere. A quote longer than
     MAX_QUOTE is cut to its first MAX_QUOTE characters.
     """
     lines = text.split("\n")
@@ -86,20 +93,43 @@ def make(text, path, line, end_line=None, quote=None, ch=None):
         if not quote or text[start:start + len(quote)] != quote:
             raise AnchorError("the selected text is not at that place in the file")
         return _range_anchor(text, path, start, start + min(len(quote), MAX_QUOTE))
-    line = max(1, min(int(line), len(lines)))
-    end_line = max(line, min(int(end_line or line), len(lines)))
-    block_start = starts[line - 1]
-    block_end = starts[end_line] - 1 if end_line < len(lines) else len(text)
-    block = text[block_start:block_end]
-    offset = block.find(quote) if quote.strip() else -1
-    if offset < 0:
-        quote = block.strip()
-        offset = block.find(quote) if quote else 0
-    start = block_start + max(offset, 0)
-    out = _range_anchor(text, path, start, start + min(len(quote), MAX_QUOTE))
-    if not quote:
+    line = int(line)
+    end_line = int(end_line or line)
+    lo, hi, where = _block(text, path, line, end_line)
+    if quote.strip():
+        start = _on_lines(text, quote, lo, hi, where)
+        return _range_anchor(text, path, start, start + min(len(quote), MAX_QUOTE))
+    block = text[lo:hi]
+    start = lo + len(block) - len(block.lstrip())
+    out = _range_anchor(text, path, start, start + min(len(block.strip()), MAX_QUOTE))
+    if not block.strip():
         out["line"], out["end_line"] = line, end_line
     return out
+
+
+def _block(text, path, line, end_line):
+    """Lines line..end_line of `text` -> (start, end, "path:lines"); AnchorError
+    when they are not lines of the file."""
+    count = text.count("\n") + 1
+    if not 1 <= line <= end_line <= count:
+        raise AnchorError("lines {}-{} are outside {} ({} lines)".format(line, end_line, path, count))
+    starts = _line_starts(text)
+    hi = starts[end_line] - 1 if end_line < count else len(text)
+    return starts[line - 1], hi, "{}:{}".format(path, line if end_line == line else "{}-{}".format(line, end_line))
+
+
+def _on_lines(text, quote, lo, hi, where):
+    """The offset of the one verbatim occurrence of `quote` inside text[lo:hi];
+    AnchorError when it is not there or is there more than once."""
+    found, at = [], text.find(quote, lo)
+    while 0 <= at and at + len(quote) <= hi:
+        found.append(at)
+        at = text.find(quote, at + 1)
+    if not found:
+        raise AnchorError("the quote does not occur verbatim on {}".format(where))
+    if len(found) > 1:
+        raise AnchorError("the quote occurs {} times on {}; quote more of the text".format(len(found), where))
+    return found[0]
 
 
 # ---- the diff ---------------------------------------------------------------------
@@ -196,24 +226,9 @@ def place_quote(text, path, quote, line, end_line=None):
     not there or is there more than once."""
     if not (quote or "").strip():
         raise AnchorError("the quote is empty")
-    lines = text.split("\n")
-    line = int(line)
-    end_line = int(end_line or line)
-    if not 1 <= line <= end_line <= len(lines):
-        raise AnchorError("lines {}-{} are outside {} ({} lines)".format(line, end_line, path, len(lines)))
-    starts = _line_starts(text)
-    lo = starts[line - 1]
-    hi = starts[end_line] - 1 if end_line < len(lines) else len(text)
-    found, at = [], text.find(quote, lo)
-    while 0 <= at and at + len(quote) <= hi:
-        found.append(at)
-        at = text.find(quote, at + 1)
-    where = "{}:{}".format(path, line if end_line == line else "{}-{}".format(line, end_line))
-    if not found:
-        raise AnchorError("the quote does not occur verbatim on {}".format(where))
-    if len(found) > 1:
-        raise AnchorError("the quote occurs {} times on {}; quote more of the text".format(len(found), where))
-    out = _range_anchor(text, path, found[0], found[0] + len(quote))
+    lo, hi, where = _block(text, path, int(line), int(end_line or line))
+    start = _on_lines(text, quote, lo, hi, where)
+    out = _range_anchor(text, path, start, start + len(quote))
     out["orig_line"] = out["line"]
     return out
 
@@ -289,9 +304,9 @@ def occurrences(text, words):
 
 def line_map(published, current):
     """For each line of `current` (1-based index; entry 0 unused), the line of
-    `published` it corresponds to, or 0 for a line that is new or changed beyond
-    recognition. Used to run forward search on an edited file against the
-    SyncTeX index of the published one.
+    `published` it is (the same text, kept in place by the diff), or 0 for a line
+    that is new or changed: no nearby line stands in for it. Used to run forward
+    search on an edited file against the SyncTeX index of the published one.
     """
     a = published.split("\n")
     b = current.split("\n")
@@ -301,7 +316,4 @@ def line_map(published, current):
         if tag == "equal":
             for k in range(j2 - j1):
                 out[j1 + k + 1] = i1 + k + 1
-        elif tag == "replace":
-            for k in range(j2 - j1):
-                out[j1 + k + 1] = min(i1 + k, i2 - 1) + 1
     return out

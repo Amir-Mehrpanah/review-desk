@@ -224,60 +224,48 @@ class Index:
             rows.sort()
         self.by_file = by_file
 
-    def forward(self, name, line, max_gap=40):
-        """Source position -> list of rects, first one is where to scroll.
+    def forward(self, name, line):
+        """Source line -> the rects of exactly that line, sorted by page, y, x.
 
-        Each rect: {"page": 1-based, "x", "y", "w", "h"} in PDF points from the
-        page's top-left. If the exact line produced no output (a comment, a
-        blank line, a macro definition), the nearest later line within
-        `max_gap` lines is used, else the nearest earlier one. Returns [] when
-        the file is not in the index.
+        Each rect: {"page": 1-based, "line", "x", "y", "w", "h"} in PDF points from
+        the page's top-left. [] when the line typeset nothing (a comment, a blank
+        line, a lone \\label) or the file is not in the index; no other line stands in.
         """
-        fid = self.file_id.get(name)
-        rows = self.by_file.get(fid)
+        rows = self.by_file.get(self.file_id.get(name))
         if not rows:
             return []
-        lines = [row[0] for row in rows]
-        i = bisect.bisect_left(lines, line)
-        if i < len(rows) and rows[i][0] - line <= max_gap:
-            target = rows[i][0]
-        elif i > 0:
-            target = rows[i - 1][0]
-            i = bisect.bisect_left(lines, target)
-        else:
-            target = rows[i][0]
+        i = bisect.bisect_left([row[0] for row in rows], line)
         rects = []
-        while i < len(rows) and rows[i][0] == target:
+        u = float(self.unit)
+        while i < len(rows) and rows[i][0] == line:
             _, p, off = rows[i]
             flat = self.pages[p]
-            u = float(self.unit)
-            rects.append({"page": p + 1, "line": target,
+            rects.append({"page": p + 1, "line": line,
                           "x": flat[off + 2] / u, "y": flat[off + 4] / u,
                           "w": (flat[off + 3] - flat[off + 2]) / u,
                           "h": (flat[off + 5] - flat[off + 4]) / u})
             i += 1
         rects.sort(key=lambda r: (r["page"], r["y"], r["x"]))
-        first_page = rects[0]["page"]
-        return [r for r in rects if r["page"] - first_page <= 1]
+        return rects
 
     def inverse(self, page, x, y):
-        """PDF position (1-based page, points from top-left) -> {"file", "line"} or None.
-
-        The smallest span containing the point wins; if none contains it, the
-        nearest span on the page (vertical distance weighted 3x).
+        """PDF position (1-based page, points from top-left) -> {"file", "line"} of the
+        span that holds the point (x1 <= x < x2, y1 <= y < y2), or None when no span
+        holds it. Spans nest (an inner hbox inside its line's run): the smallest
+        holding span, the innermost, wins.
         """
         if page < 1 or page > len(self.pages):
             return None
         flat = self.pages[page - 1]
         px, py = x * self.unit, y * self.unit
-        best, best_key = None, None
+        best, best_area = None, None
         for i in range(0, len(flat), 6):
             x1, x2, y1, y2 = flat[i + 2], flat[i + 3], flat[i + 4], flat[i + 5]
-            dx = 0 if x1 <= px <= x2 else min(abs(px - x1), abs(px - x2))
-            dy = 0 if y1 <= py <= y2 else min(abs(py - y1), abs(py - y2))
-            key = (dx + 3 * dy, (x2 - x1) * (y2 - y1))
-            if best_key is None or key < best_key:
-                best, best_key = i, key
+            if not (x1 <= px < x2 and y1 <= py < y2):
+                continue
+            area = (x2 - x1) * (y2 - y1)
+            if best_area is None or area < best_area:
+                best, best_area = i, area
         if best is None:
             return None
         return {"file": self.files[flat[best]], "line": flat[best + 1]}

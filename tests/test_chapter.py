@@ -2,6 +2,7 @@ import contextlib
 import io
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -129,6 +130,33 @@ BIB = """@article{alpha, author={Ann Alpha}, title={The first title}, journal={J
 PREAMBLE = {"bibtex": ("\\documentclass{book}\n", "\\bibliographystyle{plain}\n\\bibliography{refs/refs}\n"),
             "biber": ("\\documentclass{book}\n\\usepackage[backend=biber]{biblatex}\n\\addbibresource{refs/refs.bib}\n",
                       "\\printbibliography\n")}
+
+
+@unittest.skipUnless(TEX_BIN and shutil.which("pdftotext"), "no TeX or no pdftotext")
+class Reruns(unittest.TestCase):
+    def test_one_pass_unless_a_label_moved_then_its_new_number_and_other_chapters_still_resolve(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        src = os.path.join(tmp, "proj")
+        helpers.write(os.path.join(src, "main.tex"), "\\documentclass{book}\n\\usepackage{hyperref}\n\\usepackage{cleveref}\n"
+                      "\\begin{document}\n\\input{a}\n\\input{b}\n\\end{document}\n")
+        helpers.write(os.path.join(src, "b.tex"), "\\chapter{B}\\section{Bee}\\label{sec:b}\n")
+        helpers.write(os.path.join(src, "a.tex"), "\\chapter{A}\\section{One}\\subsection{X}\\section{Two}"
+                      "\\subsection{Y}\\label{sec:m} See \\cref{sec:m} and \\cref{sec:b}.\n")
+        project = {"id": "t", "main": "main.tex", "latex_root": src,
+                   "build": {"work_dir": os.path.join(tmp, "build"), "engine": "pdflatex", "commands": "auto", "path": TEX_PATH}}
+        with contextlib.redirect_stderr(io.StringIO()):
+            bundle.run_build(project, src)
+            self.assertEqual(bundle.run_build(project, src, "a.tex")["passes"], 1)   # nothing moved
+            helpers.write(os.path.join(src, "a.tex"), "\\chapter{A}\\section{One}\\subsection{X}\\subsection{Y}"
+                          "\\label{sec:m} See \\cref{sec:m} and \\cref{sec:b}.\n\\section{Two}\n")
+            out = bundle.run_build(project, src, "a.tex")
+        text = " ".join(subprocess.run(["pdftotext", out["pdf"], "-"], stdout=subprocess.PIPE).stdout.decode().split())
+        self.assertIn("See section 1.1.2 and section 2.1.", text)
+        self.assertEqual(out["passes"], 2)
+        self.assertEqual(len(out["commands"]), 2)
+        with open(os.path.join(project["build"]["work_dir"], "build.log"), "rb") as h:
+            self.assertNotIn(b"multiply defined", h.read())
 
 
 @unittest.skipUnless(TEX_BIN, helpers.NO_TEX)

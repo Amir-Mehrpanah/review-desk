@@ -29,7 +29,9 @@ example paper.
                                                    reviewdesk/texbuild.py when not
             "path": ["/path/to/tex/bin"],          optional: prepended to PATH; default:
                                                    the TeX already on PATH
-            "env": {"OSFONTDIR": "/path/to/fonts"}
+            "env": {"OSFONTDIR": "/path/to/fonts"},
+            "marks": true                          optional: false builds without the desk's
+                                                   position marks (bundle.run_build)
           },
           "agent": {                                 optional: Claude answers @claude requests
             "cwd": "/path/to/repo",                (agent.py has all its keys)

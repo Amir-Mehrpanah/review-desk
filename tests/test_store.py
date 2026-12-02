@@ -8,7 +8,7 @@ import threading
 import unittest
 import unittest.mock
 
-from reviewdesk import anchor, auth, cli, spot, store, util
+from reviewdesk import anchor, auth, cli, store, util
 
 from tests import helpers
 
@@ -65,22 +65,6 @@ class CommentsTest(unittest.TestCase):
         u = self.store.add_thread("Ann", legacy, "hi")
         self.assertEqual(self.store.place(u, text + text)["status"], "removed")
         self.assertEqual(self.store.thread(u["id"])["removed_reason"], "its text is no longer in the file")
-
-    def test_an_older_spot_src_gets_its_bundle_text_as_base(self):
-        text = "a\nthe spot line\nb\n"
-        directory = os.path.join(self.tmp.name, "bundles", "demo", "B1", "source")
-        os.makedirs(directory)
-        with open(os.path.join(directory, "f.tex"), "w") as handle:
-            handle.write(text)
-        src = anchor.make(text, "f.tex", 2, 2)
-        for key in ("base", "start", "end"):
-            src.pop(key)
-        target = {"type": "pdf", "page": 1, "x": 1, "y": 1, "bundle": "B1", "src": dict(src, dx=1.0, dy=2.0, nth=0)}
-        got = spot.base_of(self.tmp.name, "demo", target)
-        self.assertEqual((got["base"], got["start"], got["dx"]), (anchor.text_id(text), 2, 1.0))
-        self.assertEqual(self.store.blob(got["base"]), text)
-        target["src"]["before"] = "not what it was made with"
-        self.assertIsNone(spot.base_of(self.tmp.name, "demo", target))
 
     def test_thread_reply_resolve(self):
         t = self.store.add_thread("Ann", {"type": "plan", "node": "01-intro"}, " First. ")
@@ -149,6 +133,20 @@ class CommentsTest(unittest.TestCase):
         self.store.reply(chat["id"], store.CLAUDE, "x")
         self.store.reply(chat["id"], "Ann", "and why?")
         self.assertEqual(self.store.queue()[0]["model"], "fable")
+
+    def test_a_request_without_a_mention_asks_the_reviewers_default_model(self):
+        self.assertEqual(self.store.set_default_model("Ann", "Opus"), "opus")
+        self.assertRaises(store.StoreError, self.store.set_default_model, "Ann", "nosuch")
+        chat = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "what is this?", claude_chat=True)
+        others = [self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "@fable and this?"),
+                  self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "@claude and that?"),
+                  self.store.add_thread("Bob", {"type": "plan", "node": "n"}, "what is this?", claude_chat=True)]
+        models = lambda: {e["thread"]: e.get("model") for e in self.store.queue()}
+        self.assertEqual([models()[t["id"]] for t in [chat] + others], ["opus", "fable", None, None])
+        self.store.reply(chat["id"], store.CLAUDE, "x")
+        self.assertIsNone(self.store.set_default_model("Ann", "default"))
+        self.store.reply(chat["id"], "Ann", "and why?")      # a chat keeps the model of its last request
+        self.assertEqual(models()[chat["id"]], "opus")
 
     def test_claude_chat_queues_every_reviewer_message_without_a_mention(self):
         chat = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "what does this mean?", claude_chat=True)

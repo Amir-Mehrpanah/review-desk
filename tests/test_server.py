@@ -5,7 +5,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from reviewdesk import server, store
+from reviewdesk import anchor, server, store
 from tests import helpers
 from tests.helpers import Client
 
@@ -122,6 +122,17 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(server.App(d, config=cfg).store("x").models,
                              {"opus": "opus", "fable": "fable", "sonnet": "claude-sonnet-x"})
 
+    def test_settings_keep_each_reviewers_default_model(self):
+        client = self.ann()
+        self.assertEqual(client.call("/api/p/demo/settings")[1], {"default_model": None, "models": ["fable", "opus"]})
+        status, out, _ = client.call("/api/p/demo/settings", {"default_model": "opus"})
+        self.assertEqual((status, out["default_model"]), (200, "opus"))
+        self.assertEqual(client.call("/api/p/demo/settings", {"default_model": "gpt"})[0], 400)
+        self.assertEqual(client.call("/api/p/demo/settings")[1]["default_model"], "opus")
+        self.assertIsNone(store.Store(self.data, "demo").default_model("Bob"))
+        client.call("/api/p/demo/settings", {"default_model": "default"})
+        self.assertIsNone(client.call("/api/p/demo/settings")[1]["default_model"])
+
     def test_ask_claude_opens_a_claude_chat_queued_without_a_mention(self):
         client = self.ann()
         status, chat, _ = client.call("/api/p/demo/comments", {
@@ -190,13 +201,43 @@ class ServerTest(unittest.TestCase):
                                   open(os.path.join(self.data, "bundles", "demo", "current")).read().strip())
         path = os.path.join(bundle_dir, "commentmarks.json")
         self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
-        mark = {"file": "main.tex", "line": 3, "base": a["base"], "start": a["start"], "end": a["end"], "page": 1, "x": 72.0, "y": 700.5}
-        for made, want in ((mark, {"page": 1, "x": 72.0, "y": 700.5}), (dict(mark, start=a["start"] + 1), None),
+        mark = {"file": "main.tex", "line": 3, "base": a["base"], "start": a["start"], "end": a["end"], "page": 1, "x": 72.0, "y": 700.5,
+                "up": 8.4, "down": 3.6}
+        for made, want in ((mark, {"page": 1, "x": 72.0, "y": 700.5, "up": 8.4, "down": 3.6}), (dict(mark, start=a["start"] + 1), None),
                            (dict(mark, base="0" * 40), None)):
             with open(path, "w") as handle:
                 json.dump({"version": 1, "marks": {thread["id"]: made}, "skipped": []}, handle)
             listed = [t for t in client.call("/api/p/demo/comments")[1] if t["id"] == thread["id"]][0]
             self.assertEqual(listed.get("mark"), want)
+
+    def test_a_selection_in_the_pdf_comments_on_its_source_words(self):
+        import gzip
+        client = self.ann()
+        bundle_dir = os.path.join(self.data, "bundles", "demo",
+                                  open(os.path.join(self.data, "bundles", "demo", "current")).read().strip())
+        with open(os.path.join(bundle_dir, "source", "main.tex")) as handle:
+            text = handle.read()
+        start = text.index("\\input{sec/intro}")
+        words = {"version": 1, "files": [{"file": "main.tex", "base": anchor.text_id(text)}],
+                 "words": [[0, start, start + 17]], "marks": [[0, 1, 72.0, 700.0, 8.0, 3.0], [1, 1, 120.0, 700.0, 8.0, 3.0]]}
+        path = os.path.join(bundle_dir, "wordmarks.json.gz")
+        with gzip.open(path, "wt") as handle:
+            json.dump(words, handle)
+        self.addCleanup(os.remove, path)
+        status, got, _ = client.call("/api/p/demo/pdfwords", {"from": {"page": 1, "x": 80, "y": 702}, "to": {"page": 1, "x": 80, "y": 702}})
+        self.assertEqual(status, 200, got)
+        self.assertEqual((got["file"], got["line"], got["quote"], got["start"]), ("main.tex", 3, "\\input{sec/intro}", start))
+        status, err, _ = client.call("/api/p/demo/pdfwords", {"from": {"page": 1, "x": 80, "y": 500}, "to": {"page": 1, "x": 80, "y": 500}})
+        self.assertEqual(status, 409)
+        status, thread, _ = client.call("/api/p/demo/comments", {"anchor": {
+            "type": "source", "file": "main.tex", "base": got["base"], "start": got["start"], "end": got["end"]}, "text": "from the PDF"})
+        self.assertEqual(status, 200, thread)
+        self.assertEqual((thread["anchor"]["quote"], thread["anchor"]["start"]), ("\\input{sec/intro}", start))
+        status, _, _ = client.call("/api/p/demo/comments", {"anchor": {
+            "type": "source", "file": "main.tex", "base": "0" * 40, "start": 1, "end": 2}, "text": "stale"})
+        self.assertEqual(status, 409)
+        status, _, _ = client.call("/api/p/demo/comments", {"anchor": {"type": "pdf", "page": 1, "x": 1, "y": 1}, "text": "a spot"})
+        self.assertEqual(status, 400)   # no new comments on a PDF spot
 
     def test_source_comment_from_a_stale_editor_copy_is_refused(self):
         client = self.ann()

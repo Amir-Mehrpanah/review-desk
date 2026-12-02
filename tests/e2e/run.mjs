@@ -62,6 +62,15 @@ const commentOnLine = async () => {
   });
   await page.click('.sel-comment');
 };
+// the settings panel (gear): open it, act on a control in it, close it with Esc
+const inSettings = async (fn) => {
+  await page.click('#settings-btn');
+  await page.waitForSelector('#settings:popover-open');
+  await fn();
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#settings:not(:popover-open)', { state: 'attached' });
+};
+const settingClick = (sel) => inSettings(() => page.click(sel));
 const hlVisible = async () => {
   const a = await hlBox(); if (!a) return false;
   const b = await page.evaluate(() => { const r = document.getElementById('pdf').getBoundingClientRect(); return { top: r.top, bottom: r.bottom }; });
@@ -109,18 +118,53 @@ try {
   for (const p of plan.placed || []) {
     await page.evaluate((f) => window.reviewDesk.openFile(f), plan.otherFile);
     await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.otherFile);
-    await page.evaluate(() => window.reviewDesk.pdf.highlight([]));
+    await page.evaluate(() => { window.reviewDesk.pdf.highlight([]); document.getElementById('message').textContent = ''; });
     await page.click(`.plan-row[data-id="${p.node}"]`);
     await page.waitForFunction(([f, l]) => window.reviewDesk.S.current === f &&
       window.reviewDesk.cm.getCursor('from').line + 1 === l, [p.file, p.line], { timeout: 5000 }).catch(() => {});
-    await page.waitForFunction(() => (window.reviewDesk.pdf.rects || []).length > 0, null, { timeout: 5000 }).catch(() => {});
+    if (p.page) await page.waitForFunction(() => (window.reviewDesk.pdf.rects || []).length > 0, null, { timeout: 5000 }).catch(() => {});
+    else await page.waitForTimeout(500);
     s = await state();
     const notice = await page.locator('#detail .place-notice').count() ? await page.textContent('#detail .place-notice') : '';
     const how = await page.evaluate((id) => window.reviewDesk.S.plan.nodes[id].source.how, p.node);
-    check(`a plan node with no Source line (${p.how}) opens ${p.file}:${p.line} and forward-searches the PDF`,
-      how === p.how && s.file === p.file && s.line === p.line && s.hl[0] === p.page, `${how} ${s.file}:${s.line}, highlight p${s.hl[0]}`);
+    const said = await page.textContent('#message');
+    // a line that typesets nothing has no box: a \label alone on it goes to the label's exact place (p.label), else nothing
+    const hlLabel = await page.evaluate(() => ((window.reviewDesk.pdf.rects || [])[0] || {}).label || null);
+    check(`a plan node with no Source line (${p.how}) opens ${p.file}:${p.line} and ` +
+      (p.label ? `goes to the exact place of its line's \\label{${p.label}}` : p.page ? 'forward-searches the PDF' : 'says that line typesets nothing (no jump to a nearby line)'),
+      how === p.how && s.file === p.file && s.line === p.line && (p.label || null) === hlLabel &&
+      (p.page ? s.hl[0] === p.page : !s.hl.length && /typesets nothing/.test(said)), `${how} ${s.file}:${s.line}, highlight p${s.hl[0]} ${hlLabel} | ${said}`);
     check(p.notice ? 'its detail panel says it shows the parent section' : 'its detail panel shows no approximate notice',
       p.notice ? notice.includes(p.notice) : notice === '', notice);
+  }
+
+  // -- a plan node placed by its paragraph's marker: the whole paragraph, exact boxes only --
+  if (plan.paragraph) {
+    const P = plan.paragraph;
+    await page.evaluate(() => { window.reviewDesk.pdf.highlight([]); });
+    await page.click(`.plan-row[data-id="${P.node}"]`);
+    await page.waitForFunction(([f, l]) => window.reviewDesk.S.current === f && window.reviewDesk.cm.getCursor('from').line + 1 === l &&
+      (window.reviewDesk.pdf.rects || []).length > 0, [P.file, P.line], { timeout: 5000 }).catch(() => {});
+    const got = await page.evaluate((P) => {
+      const { S, cm, pdf, statusMarks } = window.reviewDesk;
+      const key = (r) => [r.page, r.x, r.y, r.w].join();
+      const want = new Set();
+      for (let l = P.line; l <= P.end; l++) for (const r of S.sync.forward(P.file, l)) want.add(key(r));
+      const from = cm.getCursor('from'), to = cm.getCursor('to'), mark = statusMarks.marks.find((m) => m.sel.id === P.node);
+      const first = S.sync.forward(P.file, P.line)[0];
+      return { how: S.plan.nodes[P.node].source.how, from: from.line + 1, fromCh: from.ch, to: to.line + 1, toEnd: to.ch === cm.getLine(to.line).length,
+               rects: (pdf.rects || []).map(key).sort().join('|'), want: [...want].sort().join('|'), pages: [...new Set((pdf.rects || []).map((r) => r.page))],
+               mark: mark && { line: mark.line, rect: mark.rect && key(mark.rect) }, first: first && key(first) };
+    }, P);
+    check('a plan node placed by its paragraph\'s marker selects the whole paragraph in the editor and highlights exactly its lines\' boxes in the PDF',
+      got.how === 'marker' && got.from === P.line && got.fromCh === 0 && got.to === P.end && got.toEnd && got.want.length > 0 &&
+      got.rects === got.want && got.pages.join() === String(P.page), JSON.stringify(got));
+    check('its status mark sits at the paragraph\'s first line: gutter line and the first exact box in the PDF',
+      !!got.mark && got.mark.line === P.line && got.mark.rect === got.first, JSON.stringify(got.mark));
+    await page.click(`.plan-row[data-id="${P.unplaced}"]`);
+    await page.waitForSelector('#detail .place-notice', { timeout: 3000 }).catch(() => {});
+    const why = await page.locator('#detail .place-notice').count() ? await page.textContent('#detail .place-notice') : '';
+    check('a plan node with no place still says why', why === 'No place: marker removed.', why);
   }
 
   // -- select a hitl item ------------------------------------------------------
@@ -193,6 +237,22 @@ try {
     await page.waitForSelector(bar, { timeout: 5000 }).catch(() => {});
     const barPage = await page.evaluate((sel) => { const b = document.querySelector(sel); return b && Number(b.closest('.page').dataset.pageNumber); }, bar);
     check('the PDF shows a change bar in the margin of the changed line', barPage === plan.hitlPage, `p${barPage}`);
+    if (barPage && args.project === 'paper') {
+      // the bar is where the build's line marks put it (linemarks.py), and that covers exactly the changed
+      // line's typeset text: the paragraph before and the one after are outside it
+      await page.waitForFunction((n) => document.querySelectorAll(`.page[data-page-number="${n}"] .textLayer span`).length > 0, barPage, { timeout: 30000 }).catch(() => {});
+      const exact = await page.evaluate(([sel, words]) => {
+        const { diff, pdf } = window.reviewDesk, el = document.querySelector(sel), bar = diff.bars.bars[Number(el.dataset.bar)];
+        const p = pdf.pageEl(bar.page).getBoundingClientRect(), box = pdf.pageBox(bar.page), r = el.getBoundingClientRect();
+        const mid = (w) => { const s = [...pdf.pageEl(bar.page).querySelectorAll('.textLayer span')].find((x) => x.textContent.includes(w));
+          if (!s) return null; const b = s.getBoundingClientRect(); return (b.top + b.bottom) / 2; };
+        const inside = words.map((w) => { const m = mid(w); return m === null ? null : m > r.top && m < r.bottom; });
+        return { tick: bar.tick, dTop: Math.abs(r.top - (p.top + (box[3] - bar.top) * pdf.scale)),
+                 dBottom: Math.abs(r.bottom - (p.top + (box[3] - bar.bottom) * pdf.scale)), inside };
+      }, [bar, ['in two sentences', 'second paragraph', 'short on purpose', 'third paragraph']]);
+      check('the change bar sits exactly at its lines: from the build\'s line marks, covering the changed line and nothing around it',
+        !exact.tick && exact.dTop <= 1 && exact.dBottom <= 1 && JSON.stringify(exact.inside) === '[false,true,true,false]', JSON.stringify(exact));
+    }
     if (barPage) {
       await page.click('.rd-diff-mark.modified');
       await page.click(bar);
@@ -241,6 +301,30 @@ try {
   s = await state();
   check('clicking a source line highlights its place in the PDF', s.line === plan.clickLine && s.hl[0] === plan.clickPage && await hlVisible(),
     `line ${s.line} -> p${s.hl[0]}`);
+
+  // a line typed since the build has no line in it: a click on it says so and jumps nowhere (no nearest line)
+  const fresh = await page.evaluate(async (line) => {
+    const { cm } = window.reviewDesk, end = cm.getLine(line - 1).length;
+    window.reviewDesk.keptRects = window.reviewDesk.pdf.rects;   // put back below: the inverse search uses it
+    window.reviewDesk.pdf.highlight([]);
+    document.getElementById('message').textContent = '';
+    cm.replaceRange('\nA line typed after the build.', { line: line - 1, ch: end });
+    cm.scrollIntoView({ line, ch: 0 }, 200);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const c = cm.charCoords({ line, ch: 3 }, 'window');
+    return { x: c.left + 2, y: (c.top + c.bottom) / 2 };
+  }, plan.clickLine);
+  await page.mouse.click(fresh.x, fresh.y);
+  await page.waitForTimeout(300);
+  const freshState = await page.evaluate((line) => {
+    const { cm, pdf } = window.reviewDesk, out = { message: document.getElementById('message').textContent, rects: (pdf.rects || []).length };
+    cm.replaceRange('', { line: line - 1, ch: cm.getLine(line - 1).length }, { line, ch: cm.getLine(line).length });
+    out.restored = !window.reviewDesk.S.docs.get(window.reviewDesk.S.current).dirty;
+    pdf.highlight(window.reviewDesk.keptRects);
+    return out;
+  }, plan.clickLine);
+  check('a line not in the last build: a click on it says so and highlights nothing in the PDF',
+    /is not in the last build/.test(freshState.message) && freshState.rects === 0 && freshState.restored, JSON.stringify(freshState));
 
   // -- inverse search: double-click the PDF -------------------------------------
   const box = await hlBox();
@@ -502,9 +586,9 @@ try {
     !unmarked.mark && unmarked.line, JSON.stringify(unmarked));
   // the Comments toggle hides the comment marks and pins, and shows them again
   const counts = () => page.evaluate(([id, sel]) => ({ pin: !!document.querySelector(`.pin[data-thread="${id}"]`), mark: !!document.querySelector(sel) }), [mine.id, iconSel]);
-  await page.click('#comments-toggle');
+  await settingClick('#comments-toggle');
   const hidden = await counts();
-  await page.click('#comments-toggle');
+  await settingClick('#comments-toggle');
   const back = await counts();
   check('the Comments toggle hides the comment marks in the source and the pins in the PDF, and shows them again',
     !hidden.pin && !hidden.mark && back.pin && back.mark, JSON.stringify({ hidden, back }));
@@ -541,41 +625,67 @@ try {
   await page.waitForSelector(cmtSel, { timeout: 5000 }).catch(() => {});
   await page.mouse.move(2, 2);
 
-  // -- comment on a PDF spot ----------------------------------------------------
-  await page.keyboard.down('Alt');   // selection comment: no button; Alt+click places a spot
-  await page.mouse.click(target.x + 30, target.y + 40);
-  await page.keyboard.up('Alt');
-  await page.fill('#detail textarea', 'This spot in the PDF looks cramped.');
-  await page.click('#detail form.composer button[type=submit]');
-  await page.waitForSelector('.pin');
-  const pinLook = await page.evaluate(() => { const el = document.querySelector('.pin'), g = (x) => x && [...x.querySelectorAll('svg path')].map((p) => p.getAttribute('d')).join('|');
-    return { glyph: !!g(el) && g(el) === g(document.querySelector('.sel-comment')), color: getComputedStyle(el).color, active: el.classList.contains('active') }; });
-  check('PDF spot comment leaves a pin on the page: the comment glyph in the comment blue (the accent while selected)',
-    (await page.locator('.pin').count()) >= 1 && pinLook.glyph && pinLook.color === await tokenColor(pinLook.active ? '--accent' : '--dot'), JSON.stringify(pinLook));
-  // the spot comment belongs to the source: the server records the source line under the spot,
-  // and the pin is drawn from that line's typeset box, where it was placed
-  const spotSrc = await page.waitForFunction(() => {
-    const { S, pdf } = window.reviewDesk, t = S.threads.find((x) => x.anchor.type === 'pdf' && x.messages[0].text.includes('cramped'));
-    const el = t && document.querySelector(`.pin[data-thread="${t.id}"]`);
-    return t && t.anchor.src && el && { file: t.anchor.src.file, line: t.at && t.at.line,
-      dx: Math.abs(parseFloat(el.style.left) - t.anchor.x * pdf.scale), dy: Math.abs(parseFloat(el.style.top) - t.anchor.y * pdf.scale) };
-  }, null, { timeout: 15000 }).then((x) => x.jsonValue(), () => null);
-  check('a PDF spot comment is anchored to the source line under it, and its pin is drawn there',
-    !!spotSrc && /\.tex$/.test(spotSrc.file) && spotSrc.line >= 1 && spotSrc.dx < 1 && spotSrc.dy < 1, JSON.stringify(spotSrc));
-  const spotPin = () => { const { S } = window.reviewDesk;
-    return [...document.querySelectorAll('.pin:not([data-thread="new"])')].find((el) => (S.threads.find((x) => x.id === el.dataset.thread) || {}).anchor?.type === 'pdf'); };
-  await page.waitForFunction(spotPin);
-  const pinAt = () => page.evaluate((f) => {
-    const { S, pdf } = window.reviewDesk, el = eval(f)();
-    const t = S.threads.find((x) => x.id === el.dataset.thread);
-    return { left: parseFloat(el.style.left), want: t.anchor.x * pdf.scale };
-  }, `(${spotPin})`);
-  await page.evaluate(() => window.reviewDesk.pdf.zoom(1.25));
-  const zoomedPin = await pinAt();
-  await page.evaluate(() => window.reviewDesk.pdf.fit());
-  const fittedPin = await pinAt();
-  check('the pins follow a zoom and a fit', Math.abs(zoomedPin.left - zoomedPin.want) < 0.5 && Math.abs(fittedPin.left - fittedPin.want) < 0.5 &&
-    Math.abs(zoomedPin.left - fittedPin.left) > 1, JSON.stringify([zoomedPin, fittedPin]));
+  // -- Alt+click on a word in the PDF: a comment on that source word; none away from the text --
+  if (plan.select) {
+    await page.evaluate((n) => window.reviewDesk.pdf.scrollTo(n), plan.select.page);
+    await page.waitForSelector(`.page[data-page-number="${plan.select.page}"] .textLayer span`, { timeout: 30000 });
+    const wordAt = await page.evaluate(([n, text]) => {
+      const span = [...document.querySelectorAll(`.page[data-page-number="${n}"] .textLayer span`)].find((e) => e.textContent.includes(text));
+      span.scrollIntoView({ block: 'center' });
+      const node = span.firstChild, i = node.data.indexOf(text), r = document.createRange();
+      r.setStart(node, i); r.setEnd(node, i + text.length);
+      const b = r.getBoundingClientRect(), p = span.closest('.page').getBoundingClientRect();
+      return { x: (b.left + b.right) / 2, y: (b.top + b.bottom) / 2, margin: { x: p.left + 4, y: (b.top + b.bottom) / 2 } };
+    }, [plan.select.page, plan.select.word]);
+    await page.evaluate(() => { window.reviewDesk.S.selected = null; document.getElementById('message').textContent = '';
+      document.getElementById('detail').textContent = ''; });
+    await page.keyboard.down('Alt');
+    await page.mouse.click(wordAt.margin.x, wordAt.margin.y);
+    await page.keyboard.up('Alt');
+    await page.waitForTimeout(300);
+    const offText = await page.evaluate(() => ({ message: document.getElementById('message').textContent,
+      composer: !!document.querySelector('#detail form.composer textarea[aria-label="Comment on these lines"]') }));
+    check('Alt+click in the PDF away from the text (a margin) makes no comment',
+      /No word there/.test(offText.message) && !offText.composer, JSON.stringify(offText));
+    await page.keyboard.down('Alt');
+    await page.mouse.click(wordAt.x, wordAt.y);
+    await page.keyboard.up('Alt');
+    await page.waitForFunction((f) => ((document.querySelector('#detail h2') || {}).textContent || '').startsWith(f + ':'),
+      plan.hitlFile, { timeout: 5000 }).catch(() => {});
+    const wordBox = await page.evaluate(() => ({ head: document.querySelector('#detail h2').textContent,
+      quote: (document.querySelector('#detail blockquote') || {}).textContent || '' }));
+    check('Alt+click on a word in the PDF opens the composer on that word in the source',
+      wordBox.head === `${plan.hitlFile}:${plan.select.line}` && wordBox.quote.trim() === plan.select.word + '.', JSON.stringify(wordBox));
+    await page.fill('#detail textarea', 'Is this the right word?');
+    await page.click('#detail form.composer button[type=submit]');
+    await page.waitForSelector('#detail .thread');
+    const wt = JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString())
+      .find((t) => t.messages[0].text === 'Is this the right word?');
+    check('the comment made on a PDF word is a source comment on that word',
+      wt && wt.anchor.type === 'source' && wt.anchor.file === plan.hitlFile && wt.anchor.line === plan.select.line &&
+      wt.anchor.quote === plan.select.word + '.', wt && JSON.stringify(wt.anchor));
+    const wordPin = `.pin[data-thread="${wt && wt.id}"]`;
+    await page.waitForSelector(wordPin, { timeout: 5000 }).catch(() => {});
+    const pinLook = await page.evaluate((sel) => { const el = document.querySelector(sel), g = (x) => x && [...x.querySelectorAll('svg path')].map((p) => p.getAttribute('d')).join('|');
+      const r = el && el.getBoundingClientRect(), icon = document.createElement('span');
+      icon.className = 'rd-cmt-icon'; document.body.append(icon); const want = icon.getBoundingClientRect().width; icon.remove();
+      return el && { glyph: !!g(el) && g(el) === g(document.querySelector('.sel-comment')), color: getComputedStyle(el).color,
+                     active: el.classList.contains('active'), size: [r.width, r.height], want }; }, wordPin);
+    check('its PDF pin is the comment glyph in the comment blue (the accent while selected), at the editor icon\'s size (13 px)',
+      !!pinLook && pinLook.glyph && pinLook.color === await tokenColor(pinLook.active ? '--accent' : '--dot') &&
+      pinLook.size[0] === 13 && pinLook.size[1] === 13 && pinLook.want === 13, JSON.stringify(pinLook));
+    const pinAt = () => page.evaluate((sel) => {
+      const { pdf } = window.reviewDesk, el = document.querySelector(sel), p = pdf.pins.find((x) => x.id === el.dataset.thread);
+      return { left: parseFloat(el.style.left), want: p.x * pdf.scale, width: el.getBoundingClientRect().width };
+    }, wordPin);
+    await page.evaluate(() => window.reviewDesk.pdf.zoom(1.25));
+    const zoomedPin = await pinAt();
+    await page.evaluate(() => window.reviewDesk.pdf.fit());
+    const fittedPin = await pinAt();
+    check('the pins follow a zoom and a fit, their size fixed on screen', Math.abs(zoomedPin.left - zoomedPin.want) < 0.5 &&
+      Math.abs(fittedPin.left - fittedPin.want) < 0.5 && Math.abs(zoomedPin.left - fittedPin.left) > 1 &&
+      zoomedPin.width === 13 && fittedPin.width === 13, JSON.stringify([zoomedPin, fittedPin]));
+  }
 
   // -- selection comment: a PDF text selection shows the icon; its composer queues @claude --
   if (plan.select) {
@@ -600,20 +710,23 @@ try {
     });
     check('selection comment: selecting text in the PDF shows the icon just above the selection\'s end',
       pdfIcon.shown && pdfIcon.above && pdfIcon.near && pdfIcon.text.includes(plan.select.word), JSON.stringify(pdfIcon));
+    await page.evaluate(() => { window.reviewDesk.S.selected = null; document.getElementById('detail').textContent = ''; });
     await page.click('.sel-comment');
-    await page.waitForSelector('#detail textarea');
+    await page.waitForFunction((f) => ((document.querySelector('#detail h2') || {}).textContent || '').startsWith(f + ':'),
+      plan.hitlFile, { timeout: 5000 }).catch(() => {});
     const pdfComposer = await page.evaluate(() => ({ head: document.querySelector('#detail h2').textContent,
       quote: (document.querySelector('#detail blockquote') || {}).textContent || '', focused: document.activeElement === document.querySelector('#detail textarea') }));
-    check('selection comment: the icon opens the composer on the PDF spot with the selected text',
-      pdfComposer.head === `PDF page ${plan.select.page}` && pdfComposer.quote.includes(plan.select.word) && pdfComposer.focused, JSON.stringify(pdfComposer));
+    check('selection comment: the icon opens the composer on the source words the PDF selection holds',
+      pdfComposer.head === `${plan.hitlFile}:${plan.select.line}` && pdfComposer.quote.includes(plan.select.word) && pdfComposer.focused,
+      JSON.stringify(pdfComposer));
     await page.fill('#detail textarea', '@claude is this wording right?');
     await page.click('#detail form.composer button[type=submit]');
     await page.waitForSelector('#detail .thread');
     const pq = JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString());
     const pt = JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString())
       .find((t) => t.messages[0].text === '@claude is this wording right?');
-    check('selection comment: the @claude comment from a PDF selection is stored with its page and text and lands in the queue',
-      pt && pt.anchor.type === 'pdf' && pt.anchor.page === plan.select.page && pt.anchor.quote.includes(plan.select.word) &&
+    check('selection comment: the @claude comment from a PDF selection is stored on its source words and lands in the queue',
+      pt && pt.anchor.type === 'source' && pt.anchor.file === plan.hitlFile && pt.anchor.quote.includes(plan.select.word) &&
       pq.some((q) => q.thread === pt.id), pt && JSON.stringify(pt.anchor));
     // the Ctrl+Alt+M shortcut opens the composer for an editor selection
     await page.evaluate((line) => { const { cm } = window.reviewDesk; cm.focus();
@@ -628,6 +741,13 @@ try {
     check('selection comment: Ctrl+Alt+M opens the composer for the selection', viaKey.focused && /^\S+:\d+/.test(viaKey.head),
       JSON.stringify([before, viaKey]));
     // -- ask Claude: a sparkles icon beside the comment icon opens a chat with Claude (no @claude needed) --
+    // for the default model chosen in the settings panel (kept on the server for this reviewer)
+    await inSettings(() => page.selectOption('#default-model', 'opus'));
+    await page.waitForFunction(() => window.reviewDesk.S.defaultModel === 'opus', null, { timeout: 5000 }).catch(() => {});
+    const savedModel = JSON.parse(fs.readFileSync(path.join(args.data, 'review', args.project, 'settings',
+      args.user.replace(/[^A-Za-z0-9._-]/g, '_') + '.json'), 'utf8'));
+    check('settings: the default model chosen in the panel is saved on the server for the reviewer', savedModel.default_model === 'opus',
+      JSON.stringify(savedModel));
     await page.evaluate((n) => window.reviewDesk.pdf.scrollTo(n), plan.select.page);
     const sp2 = await page.evaluate(([n, text]) => {
       const span = [...document.querySelectorAll(`.page[data-page-number="${n}"] .textLayer span`)].find((e) => e.textContent.includes(text));
@@ -652,14 +772,16 @@ try {
     check('ask Claude: a text selection shows the comment icon and a sparkles "Ask Claude" icon side by side, no circle, same hit area',
       pair.both && pair.side && /Ask Claude/.test(pair.label) && /Ask Claude/.test(pair.title) && pair.svg && pair.clear && pair.hit, JSON.stringify(pair));
     await page.click('.sel-ask');
-    await page.waitForSelector('#detail form.composer.ask-claude textarea', { timeout: 3000 }).catch(() => {});
+    await page.waitForSelector('#detail form.composer.ask-claude textarea', { timeout: 5000 }).catch(() => {});
     const askBox = await page.evaluate(() => { const t = document.querySelector('#detail form.composer.ask-claude textarea');
       return { ok: !!t, focused: !!t && document.activeElement === t, placeholder: t && t.placeholder,
                badge: !!document.querySelector('#detail form.ask-claude .claude-badge svg'),
+               model: (document.querySelector('#detail form.ask-claude .ask-model') || {}).textContent || '',
+               title: document.querySelector('.sel-ask').title,
                quote: ((document.querySelector('#detail blockquote') || {}).textContent || ''),
                hidden: document.querySelector('.sel-ask').hidden && document.querySelector('.sel-comment').hidden }; });
     check('ask Claude: the sparkles opens the composer on the selection, marked as a Claude chat and focused; the icons hide',
-      askBox.ok && askBox.focused && askBox.badge && /Ask Claude about this/.test(askBox.placeholder) &&
+      askBox.ok && askBox.focused && askBox.badge && /Ask Claude about this/.test(askBox.placeholder) && /Opus/.test(askBox.model) && /Opus/.test(askBox.title) &&
       askBox.quote.includes(plan.select.word) && askBox.hidden, JSON.stringify(askBox));
     const askText = 'What does this wording mean here?';
     await page.fill('#detail form.ask-claude textarea', askText);
@@ -668,9 +790,13 @@ try {
     const aq = JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString());
     const at = JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString())
       .find((t) => t.messages[0].text === askText);
-    check('ask Claude: submitting makes a claude_chat thread on the PDF spot whose request is in the queue (no @claude typed)',
-      at && at.claude_chat === true && at.anchor.type === 'pdf' && at.anchor.quote.includes(plan.select.word) &&
+    check('ask Claude: submitting makes a claude_chat thread on the selected source words whose request is in the queue (no @claude typed)',
+      at && at.claude_chat === true && at.anchor.type === 'source' && at.anchor.quote.includes(plan.select.word) &&
       aq.some((q) => q.thread === at.id && q.text === askText), at && JSON.stringify(at.anchor));
+    check('ask Claude: the request asks the default model from the settings (opus), no mention typed',
+      aq.some((q) => q.thread === (at && at.id) && q.model === 'opus'), JSON.stringify(aq.filter((q) => q.thread === (at && at.id))));
+    await inSettings(() => page.selectOption('#default-model', 'default'));
+    await page.waitForFunction(() => window.reviewDesk.S.defaultModel === null, null, { timeout: 5000 }).catch(() => {});
     check('ask Claude: the thread view shows the sparkles badge',
       await page.locator('#detail .thread h2 .claude-badge svg').count() === 1);
     // -- delete a message of one's own: trash icon, inline confirmation (Esc or Cancel keeps it) --
@@ -801,12 +927,12 @@ try {
     check('grounding: the editor shows the same icons right after the \\cite (the changed one not checked)',
       em.length === 1 && em[0].verdict === 'grounded' && em[0].before.endsWith('\\cite{knuth84}') && em[0].shown && em[0].svg &&
       es.length === 1 && es[0].state === 'unchecked' && es[0].stale === 'true', JSON.stringify([em, es]));
-    await page.click('#grounding-toggle');
+    await settingClick('#grounding-toggle');
     const off = await page.evaluate(() => ({ n: document.querySelectorAll('.gr-pdf, .CodeMirror .gr-mark').length,
       pressed: document.getElementById('grounding-toggle').getAttribute('aria-pressed'), kept: localStorage.getItem('rd-grounding') }));
-    await page.click('#grounding-toggle');
+    await settingClick('#grounding-toggle');
     const on = await page.evaluate(() => document.querySelectorAll('.gr-pdf, .CodeMirror .gr-mark').length);
-    check('grounding: the toolbar toggle hides and shows the icons and is remembered', off.n === 0 && off.pressed === 'false' &&
+    check('grounding: the settings toggle hides and shows the icons and is remembered', off.n === 0 && off.pressed === 'false' &&
       off.kept === 'off' && on > 0, JSON.stringify([off, on]));
     await shot('13-grounding');
     // live: a grounding run rewrites cited_papers/grounding.json; the icons follow without a reload or republish
@@ -1225,18 +1351,75 @@ try {
     check('status marks: clicking a mark (PDF or gutter) selects its node and keeps the layout; the PDF marks are focusable buttons',
       before === 'plan,editor,pdf' && afterPdf === before && noPdf === 'plan,editor' && afterGutter === noPdf && focusable,
       `${before} | ${afterPdf} | ${noPdf} | ${afterGutter}`);
-    // the toolbar toggle hides them (remembered) and shows them again
-    await page.click('#status-marks');
+    // the settings toggle hides them (remembered) and shows them again
+    await settingClick('#status-marks');
     gm = await gutterMarks();
     const off = { pressed: await page.getAttribute('#status-marks', 'aria-pressed'), pdf: await page.locator('.status-mark').count(), gutter: gm.length,
                   stored: await page.evaluate(() => localStorage.getItem('rd-status-marks')) };
-    await page.click('#status-marks');
+    await settingClick('#status-marks');
     await page.waitForSelector(`.status-mark[data-kind="plan"][data-id="${plan.node}"]`);
     const on = { pressed: await page.getAttribute('#status-marks', 'aria-pressed'), gutter: (await gutterMarks()).length };
-    check('status marks: the toolbar toggle hides them in the gutter and the PDF (remembered) and shows them again',
+    check('status marks: the settings toggle hides them in the gutter and the PDF (remembered) and shows them again',
       off.pressed === 'false' && off.pdf === 0 && off.gutter === 0 && off.stored === 'off' && on.pressed === 'true' && on.gutter > 0,
       JSON.stringify([off, on]));
     await shot('12-status-marks');
+  }
+
+  // exact places: a lone \label line has its label's place from the build (labels.json); no
+  // other line stands in for a line that typesets nothing, and no nearest box for a PDF point
+  if (plan.label) {
+    const L = plan.label;
+    await page.evaluate((n) => window.reviewDesk.pdf.scrollTo(n, 0), L.page);
+    await page.waitForSelector(`.page[data-page-number="${L.page}"][data-loaded]`, { timeout: 60000 });
+    await page.waitForSelector(`.page[data-page-number="${L.page}"] .status-mark[data-kind="plan"][data-id="${L.node}"]`);
+    const placed = await page.evaluate((L) => {
+      const { S, pdf, statusMarks } = window.reviewDesk;
+      const e = S.labels.at(L.file, L.line, L.key);
+      const el = document.querySelector(`.page[data-page-number="${L.page}"] .status-mark[data-kind="plan"][data-id="${L.node}"]`);
+      const r = el.getBoundingClientRect(), p = pdf.pageEl(L.page).getBoundingClientRect();
+      const out = { label: e, boxes: S.sync.forward(L.file, L.line).length, markMid: ((r.top + r.bottom) / 2 - p.top) / pdf.scale };
+      // without the label's place the node has no mark: no heading above, no next text line
+      const kept = S.labels;
+      S.labels = new kept.constructor(null);
+      statusMarks.update();
+      out.without = { rect: (statusMarks.marks.find((m) => m.sel.id === L.node) || {}).rect || null,
+                      shown: !!document.querySelector(`#pdf .status-mark[data-kind="plan"][data-id="${L.node}"]`) };
+      S.labels = kept;
+      statusMarks.update();
+      return out;
+    }, L);
+    check('a lone \\label line: the build gives the label its exact PDF place, and the plan node\'s PDF mark is level with it',
+      placed.label && placed.label.page === L.page && placed.boxes === 0 && Math.abs(placed.markMid - placed.label.y) < 0.5,
+      JSON.stringify(placed));
+    check('a plan node whose label has no exact place gets no PDF mark (no heading above or next text stands in)',
+      placed.without.rect === null && !placed.without.shown, JSON.stringify(placed.without));
+    // forward search on a comment line: nothing, and it says so (no gap search to a later line)
+    await page.evaluate((f) => window.reviewDesk.openFile(f), L.commentFile);
+    await page.waitForFunction((f) => window.reviewDesk.S.current === f, L.commentFile);
+    const comment = await page.evaluate(async (line) => {
+      const { cm, pdf } = window.reviewDesk;
+      pdf.highlight([]);
+      cm.scrollIntoView({ line: line - 1, ch: 0 }, 200);
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const c = cm.charCoords({ line: line - 1, ch: 3 }, 'window');
+      return { x: c.left + 2, y: (c.top + c.bottom) / 2 };
+    }, L.commentLine);
+    await page.mouse.click(comment.x, comment.y);
+    await page.waitForTimeout(300);
+    const commentState = await page.evaluate(() => ({ line: window.reviewDesk.cm.getCursor().line + 1,
+                                                      rects: (window.reviewDesk.pdf.rects || []).length }));
+    check('a click on a line that typesets nothing highlights nothing in the PDF (no later or earlier line stands in)',
+      commentState.line === L.commentLine && commentState.rects === 0, JSON.stringify(commentState));
+    // inverse search on a page margin: no box holds the point, so no source place
+    const before = await page.evaluate(() => window.reviewDesk.S.current);
+    await page.evaluate((n) => window.reviewDesk.pdf.scrollTo(n, 0), L.page);
+    const margin = await page.evaluate((n) => { const p = window.reviewDesk.pdf.pageEl(n).getBoundingClientRect();
+      return { x: p.left + 6, y: p.top + 40 }; }, L.page);
+    await page.mouse.dblclick(margin.x, margin.y);
+    await page.waitForTimeout(300);
+    const inv = await page.evaluate(() => ({ file: window.reviewDesk.S.current, message: document.getElementById('message').textContent }));
+    check('a double-click in the PDF outside every typeset box says there is no source place (no nearest box)',
+      inv.file === before && /No source place here/.test(inv.message), JSON.stringify(inv));
   }
 
   // status edit: a right-click on a mark opens the status menu; a pick goes through the plans
@@ -1359,23 +1542,34 @@ try {
   check('forward search follows the edit (line moved by one, same PDF place)', s.line === plan.clickLine + 1 && s.hl[0] === plan.clickPage, `line ${s.line} -> p${s.hl[0]}`);
   await shot('6-edit-saved');
 
-  // -- header: the PDF's build facts behind an (i) button, on hover and on keyboard focus --
+  // -- top bar: one thin row; the gear opens the settings panel (build facts, theme, model, marks, account) --
   {
-    const tip = () => page.evaluate(() => { const t = document.getElementById('bundle-tip');
-      return { shown: getComputedStyle(t).display !== 'none', text: t.textContent }; });
-    const hidden = await tip();
-    await page.hover('#bundle-facts');
-    const hovered = await tip();
-    await page.mouse.move(5, 500);
-    const away = await tip();
-    await page.focus('#bundle-facts');
-    const focused = await tip();
-    const described = await page.getAttribute('#bundle-facts', 'aria-describedby');
-    await page.evaluate(() => document.activeElement.blur());
+    const bar = await page.evaluate(() => { const top = document.getElementById('top'), r = top.getBoundingClientRect();
+      return { h: r.height, toggles: top.querySelectorAll('.pane-toggle').length, rows: document.querySelectorAll('body > #layoutbar').length,
+               info: !!document.getElementById('bundle-tip') || !!document.querySelector('.info-btn') }; });
+    check('top bar: one thin row holding the pane toggles and the gear; no separate layout row, no (i) icon',
+      bar.h <= 36 && bar.toggles === 5 && bar.rows === 0 && !bar.info, JSON.stringify(bar));
+    const panel = () => page.evaluate(() => { const p = document.getElementById('settings');
+      return { open: p.matches(':popover-open'), expanded: document.getElementById('settings-btn').getAttribute('aria-expanded'),
+               inside: p.contains(document.activeElement), gear: document.activeElement === document.getElementById('settings-btn'),
+               facts: document.getElementById('bundle-facts').textContent, role: p.getAttribute('role'),
+               models: [...document.querySelectorAll('#default-model option')].map((o) => o.value).join(),
+               user: document.getElementById('user-name').textContent,
+               has: ['theme', 'status-marks', 'grounding-toggle', 'comments-toggle', 'logout'].every((id) => p.contains(document.getElementById(id))) }; });
+    const closed = await panel();
+    await page.focus('#settings-btn');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('#settings:popover-open');
+    const opened = await panel();
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.getElementById('settings').matches(':popover-open'));
+    const shut = await panel();
     const info = await page.textContent('#bundle-info');
-    check('the build facts are behind the (i) button: shown on hover and on focus, not in the header text',
-      !hidden.shown && hovered.shown && !away.shown && focused.shown && described === 'bundle-tip' &&
-      /PDF built .* from [0-9a-f]{8}/.test(hovered.text) && !/PDF built/.test(info), `${JSON.stringify(hovered)} | ${info}`);
+    check('settings: the gear opens a dialog from the keyboard with the build facts, theme, default model (default + config models), mark toggles and account; focus moves in',
+      !closed.open && opened.open && opened.expanded === 'true' && opened.inside && opened.role === 'dialog' && opened.has &&
+      /PDF built .* from [0-9a-f]{8}/.test(opened.facts) && opened.models === 'default,fable,opus' && opened.user === args.user &&
+      !/PDF built/.test(info), JSON.stringify(opened));
+    check('settings: Esc closes the panel and focus returns to the gear', !shut.open && shut.gear && shut.expanded === 'false', JSON.stringify(shut));
   }
 
   // -- compile: rebuild from the saved edits, in the background, keeping the place --
@@ -1430,23 +1624,38 @@ try {
     await page.mouse.click(at3.x, at3.y);
     await page.waitForFunction((l) => (window.reviewDesk.pdf.rects || []).some((r) => r.line === l), plan.clickLine + 1);
     check('forward search works on the compiled edit (new line numbers in the index)', (await state()).hl[0] === plan.clickPage);
-    // the compile marked the start of the comment's text (commentmarks.py): its pin's tail is there, and that is
-    // where the text layer has the text's first word
+    // the compile marked the end of the comment's text (commentmarks.py): its icon sits just after it, at the editor
+    // icon's size, centred on that typeset line, where the text layer has the text's last word
     await page.waitForFunction((id) => { const t = window.reviewDesk.S.threads.find((x) => x.id === id); return t && t.mark; },
       mine.id, { timeout: 10000 }).catch(() => {});
     const atMark = await page.evaluate(([id, words]) => {
       const { S, pdf } = window.reviewDesk, t = S.threads.find((x) => x.id === id), el = document.querySelector(`.pin[data-thread="${id}"]`);
       if (!t || !t.mark || !el) return { mark: !!(t && t.mark), el: !!el };
-      const box = pdf.pageBox(t.mark.page), p = pdf.pageEl(t.mark.page).getBoundingClientRect(), b = el.getBoundingClientRect();
-      const want = { x: p.left + (t.mark.x - box[0]) * pdf.scale, y: p.top + (box[3] - t.mark.y) * pdf.scale };
-      const tail = { x: b.left + 3, y: b.top + 18 };   // app.css .pin: margin -18px 0 0 -3px puts the tail at (left, top)
-      const span = [...pdf.pageEl(t.mark.page).querySelectorAll('.textLayer span')].find((x) => x.textContent.startsWith(words));
-      const s = span && span.getBoundingClientRect();
-      return { dx: Math.abs(tail.x - want.x), dy: Math.abs(tail.y - want.y), line: el.classList.contains('on-line'),
-               text: s ? { dx: Math.abs(s.left - want.x), inside: want.y >= s.top && want.y <= s.bottom } : null };
-    }, [mine.id, 'The third paragraph']);
-    check('after a compile, a source comment pin has its tail at the build\'s mark (within 2 px), the start of its text in the PDF',
-      atMark.dx <= 2 && atMark.dy <= 2 && !atMark.line && atMark.text && atMark.text.dx <= 2 && atMark.text.inside, JSON.stringify(atMark));
+      const m = t.mark, box = pdf.pageBox(m.page), p = pdf.pageEl(m.page).getBoundingClientRect(), b = el.getBoundingClientRect();
+      const end = { x: p.left + (m.x - box[0]) * pdf.scale, y: p.top + (box[3] - (m.y + (m.up - m.down) / 2)) * pdf.scale };
+      const mid = (b.top + b.bottom) / 2;
+      // the text layer's span of that line (holding the pin's middle) with the text's last word
+      const span = [...pdf.pageEl(m.page).querySelectorAll('.textLayer span')].find((x) => {
+        const r = x.getBoundingClientRect();
+        return x.textContent.includes(words) && mid >= r.top && mid <= r.bottom;
+      });
+      let s = null;
+      if (span) {
+        const node = span.firstChild, i = node.data.lastIndexOf(words), r = document.createRange();
+        r.setStart(node, i); r.setEnd(node, i + words.length);
+        s = r.getBoundingClientRect();
+      }
+      return { size: [b.width, b.height], dx: Math.round((b.left - end.x) * 10) / 10, dy: Math.round(Math.abs(mid - end.y) * 10) / 10,
+               line: el.classList.contains('on-line'),
+               text: s ? { inside: mid >= s.top && mid <= s.bottom } : null };
+    }, [mine.id, 'page.']);
+    // the build checked the mark against the PDF's own word boxes (pdftotext): at the end of a word, on its line
+    const bundleDir = path.join(args.data, 'bundles', args.project, fs.readFileSync(path.join(args.data, 'bundles', args.project, 'current'), 'utf8').trim());
+    const built = JSON.parse(fs.readFileSync(path.join(bundleDir, 'commentmarks.json'), 'utf8'));
+    atMark.built = built.check && { off: built.check.off, ends: !!built.marks[mine.id] };
+    check('after a compile, a source comment\'s icon sits just after its text in the PDF (the build\'s end mark), 13 px, centred on that line',
+      atMark.size && atMark.size[0] === 13 && atMark.size[1] === 13 && atMark.dx >= 0 && atMark.dx <= 3 && atMark.dy <= 2 &&
+      atMark.line && atMark.text && atMark.text.inside && atMark.built && atMark.built.off === 0 && atMark.built.ends, JSON.stringify(atMark));
     await shot('9-compiled');
   }
 
@@ -1542,7 +1751,7 @@ try {
   const look = () => page.evaluate(() => {
     const css = (el, p) => getComputedStyle(el)[p];
     const muted = document.querySelector('#bundle-info') || document.body;
-    return { theme: document.documentElement.dataset.theme || 'system', label: document.getElementById('theme').textContent,
+    return { theme: document.documentElement.dataset.theme || 'system', label: document.getElementById('theme').value,
              bg: css(document.body, 'backgroundColor'), text: css(document.body, 'color'), panel: css(document.getElementById('left'), 'backgroundColor'),
              muted: css(muted, 'color'), editor: css(document.querySelector('.CodeMirror'), 'backgroundColor'),
              canvas: css(document.getElementById('pdf'), 'backgroundColor'),
@@ -1556,19 +1765,18 @@ try {
   await page.waitForSelector('.page[data-loaded]', { timeout: 60000 });
   const light = await look();
   check('light theme by default is the original look', light.theme === 'system' && light.bg === 'rgb(246, 246, 244)' && light.editor === 'rgb(255, 255, 255)', light.bg);
-  await page.click('#theme');   // system -> light
-  await page.click('#theme');   // light -> dark
+  await inSettings(() => page.selectOption('#theme', 'dark'));
   const dark = await look();
   const ratios = [contrast(dark.text, dark.panel), contrast(dark.muted, dark.panel)];
-  check('the theme toggle switches to dark: background, editor and PDF canvas change, the page stays white',
-    dark.theme === 'dark' && dark.label === 'Theme: dark' && dark.bg !== light.bg && dark.editor !== light.editor &&
+  check('the theme choice switches to dark: background, editor and PDF canvas change, the page stays white',
+    dark.theme === 'dark' && dark.label === 'dark' && dark.bg !== light.bg && dark.editor !== light.editor &&
     dark.canvas !== light.canvas && dark.page === 'rgb(255, 255, 255)', `${light.bg} -> ${dark.bg} ${JSON.stringify([light, dark])}`);
   check('dark theme: body and muted text meet WCAG AA (4.5:1)', ratios.every((r) => r >= 4.5), ratios.map((r) => r.toFixed(2)).join(', '));
   await page.reload();
   await page.waitForSelector('.plan-row');
   await page.waitForSelector('.page[data-loaded]', { timeout: 60000 });
   const again = await look();
-  check('the dark choice survives a reload', again.theme === 'dark' && again.bg === dark.bg && again.label === 'Theme: dark', again.bg);
+  check('the dark choice survives a reload', again.theme === 'dark' && again.bg === dark.bg && again.label === 'dark', again.bg);
   await page.fill('#filter', plan.nodeFilter);
   await page.click(`.plan-row[data-id="${plan.node}"]`);
   await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.nodeFile);
@@ -1577,7 +1785,7 @@ try {
   await page.fill('#filter', '');
   check('dark theme: the SyncTeX highlight is shown on the page', await hlVisible());
   await shot('8-dark');
-  await page.click('#theme');   // dark -> system
+  await inSettings(() => page.selectOption('#theme', 'system'));
   await page.emulateMedia({ colorScheme: 'dark' });
   const sysDark = await look();
   await page.emulateMedia({ colorScheme: 'light' });
@@ -1606,7 +1814,7 @@ try {
     return out;
   });
   let L = await lay();
-  check('layout toolbar: a toggle per pane, pressed for the shown panes; the file explorer starts hidden',
+  check('pane toggles in the top bar: a toggle per pane, pressed for the shown panes; the file explorer starts hidden',
     L.shown.join() === 'plan,editor,pdf,side' && Object.entries(L.pressed).every(([k, v]) => v === L.shown.includes(k)) && L.dividers === 3,
     L.shown.join());
   const toggleNotes = [];
@@ -1860,6 +2068,95 @@ try {
     await page.evaluate((f) => { const e = window.reviewDesk.S.docs.get(f); e.doc.setValue(e.saved); }, file);
     fs.writeFileSync(srcPath, original);
     await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, original, { timeout: 15000 });
+  }
+
+  // -- plan markers: the paragraph changes on disk, one click each; two nodes on one paragraph is only shown --
+  if (plan.markers) {
+    const M = plan.markers;
+    const srcPath = path.join(args.source, args.prefix, M.file);
+    const planFile = (id) => path.join(`${args.data}-plans`, args.project, id + '.md');
+    await setPanes(page, ['plan', 'editor', 'pdf', 'side']);
+    await page.click('.tabs button[data-tab=plan]');
+    await page.fill('#filter', '');
+    await page.evaluate(() => window.reviewDesk.refreshPlanCheck());
+    // each unplanned paragraph row and the plan node it is listed under (the closest row above it, one level up)
+    const paraRows = () => page.evaluate((f) => [...document.querySelectorAll(`#list .para-row[data-file="${f}"]`)].map((r) => {
+      const pad = parseFloat(r.style.paddingLeft);
+      let up = r.previousElementSibling;
+      while (up && !(up.classList.contains('plan-row') && parseFloat(up.style.paddingLeft) < pad)) up = up.previousElementSibling;
+      return { line: +r.dataset.line, under: up && up.dataset.id, add: !!r.querySelector('button.add-node') };
+    }), M.file);
+    let rows = await paraRows();
+    check('plan markers: each paragraph with no marker is listed as unplanned under the node whose section holds it, with Add node',
+      JSON.stringify(rows) === JSON.stringify(M.lines.map((l) => ({ line: l, under: M.parent, add: true }))), JSON.stringify(rows));
+    // a click on the row selects the paragraph's lines in the editor
+    await page.click(`#list .para-row[data-line="${M.lines[0]}"] .row-main`);
+    await page.waitForFunction(([f, l]) => window.reviewDesk.S.current === f && window.reviewDesk.cm.getCursor('from').line + 1 === l,
+      [M.file, M.lines[0]], { timeout: 5000 }).catch(() => {});
+    let sel = await page.evaluate(() => { const { cm } = window.reviewDesk; return [cm.getCursor('from').line + 1, cm.getCursor('to').line + 1]; });
+    check('a click on an unplanned paragraph selects its lines in the editor', sel.join() === `${M.lines[0]},${M.lines[0] + 3}`, sel.join());
+    // b. a node whose marker is gone: "No place: marker removed", with Remove node
+    await page.click(`.plan-row[data-id="${M.removed}"]`);
+    await page.waitForSelector('#detail .place-notice', { timeout: 3000 }).catch(() => {});
+    const removedView = await page.evaluate((id) => ({
+      notice: (document.querySelector('#detail .place-notice') || {}).textContent,
+      button: !!document.querySelector('#detail button.remove-node'),
+      chip: (document.querySelector(`.plan-row[data-id="${id}"] .chip.warn`) || {}).textContent }), M.removed);
+    check('a node whose marker was removed says "No place: marker removed", with a Remove node button and a chip in its row',
+      removedView.notice === 'No place: marker removed.' && removedView.button && removedView.chip === 'marker removed', JSON.stringify(removedView));
+    // Remove node asks first: dismissed, nothing is deleted; accepted, the plan file goes
+    let asked = '';
+    page.once('dialog', (d) => { asked = d.message(); d.dismiss(); });
+    await page.click('#detail button.remove-node');
+    await page.waitForTimeout(500);
+    const kept = fs.existsSync(planFile(M.removed));
+    page.once('dialog', (d) => d.accept());
+    await page.click('#detail button.remove-node');
+    await page.waitForFunction(() => /^Removed plan node/.test(document.getElementById('message').textContent), null, { timeout: 10000 }).catch(() => {});
+    check('Remove node asks for confirmation; dismissed nothing is deleted, accepted its plan file is deleted and the node leaves the plan pane',
+      /Remove plan node/.test(asked) && kept && !fs.existsSync(planFile(M.removed)) &&
+      (await page.locator(`.plan-row[data-id="${M.removed}"]`).count()) === 0, JSON.stringify({ asked, kept, msg: await page.textContent('#message') }));
+    // a. Add node: the marker line above the paragraph (saved to the working tree) and a new plan file
+    const before = fs.readFileSync(srcPath, 'utf8');
+    await page.click(`#list .para-row[data-line="${M.lines[0]}"] button.add-node`);
+    await page.waitForFunction(() => /^Added plan node/.test(document.getElementById('message').textContent), null, { timeout: 10000 }).catch(() => {});
+    const after = fs.readFileSync(srcPath, 'utf8');
+    const node = fs.existsSync(planFile(M.newNode)) ? fs.readFileSync(planFile(M.newNode), 'utf8') : '';
+    const want = before.split('\n'); want.splice(M.lines[0] - 1, 0, `% plan: ${M.newNode}`);
+    check('Add node inserts the marker line above the paragraph in the source and writes the new plan node file (parent, status of the parent, title, Source)',
+      after === want.join('\n') && node.includes(`parent: ${M.parent}\n`) && node.includes(`status: ${M.status}\n`) &&
+      node.includes(`title: ${M.title}`) && node.includes('place: marker\n') && node.includes(`**Source:** \`${M.file}\``),
+      node.split('\n').slice(0, 9).join(' | '));
+    await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, after, { timeout: 15000 }).catch(() => {});
+    rows = await paraRows();
+    check('the editor shows the file with its new marker; the paragraph is no longer unplanned',
+      (await page.evaluate(() => window.reviewDesk.cm.getValue())) === after &&
+      JSON.stringify(rows.map((r) => r.line)) === JSON.stringify(M.lines.slice(1).map((l) => l + 1)), JSON.stringify(rows));
+    await page.click(`.plan-row[data-id="${M.newNode}"]`);
+    await page.waitForFunction((l) => window.reviewDesk.cm.getCursor('from').line + 1 === l, M.lines[0] + 1, { timeout: 5000 }).catch(() => {});
+    sel = await page.evaluate(() => { const { cm } = window.reviewDesk; return [cm.getCursor('from').line + 1, cm.getCursor('to').line + 1]; });
+    check('the new node goes to its paragraph, below its marker', sel.join() === `${M.lines[0] + 1},${M.lines[0] + 4}`, sel.join());
+    // c. a marker moved onto a paragraph that has one: both nodes say so, nothing is fixed
+    const moved = after.replace(`% plan: ${M.newNode}\n`, '').replace(`% plan: ${M.node}\n`, `% plan: ${M.newNode}\n% plan: ${M.node}\n`);
+    fs.writeFileSync(srcPath, moved);
+    await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, moved, { timeout: 15000 }).catch(() => {});
+    await page.waitForFunction((id) => { const c = window.reviewDesk.S.planCheck; return c && c.nodes[id] && c.nodes[id].conflict; },
+      M.node, { timeout: 15000 }).catch(() => {});
+    const both = [];
+    for (const id of [M.newNode, M.node]) {
+      await page.click(`.plan-row[data-id="${id}"]`);
+      await page.waitForSelector('#detail .place-notice', { timeout: 3000 }).catch(() => {});
+      both.push(await page.evaluate((i) => ({ notice: (document.querySelector('#detail .place-notice') || {}).textContent,
+        chip: (document.querySelector(`.plan-row[data-id="${i}"] .chip.warn`) || {}).textContent,
+        buttons: document.querySelectorAll('#detail button.remove-node, #detail button.add-node').length }), id));
+    }
+    rows = await paraRows();
+    check('two nodes on one paragraph shows on both nodes, with no button; the paragraph left without a marker is unplanned again',
+      both.every((b) => b.notice === `No place: two nodes on one paragraph: ${M.newNode}, ${M.node} above ${M.file}:${M.conflictLine}.` &&
+        b.chip === 'two nodes, one paragraph' && b.buttons === 0) && rows.some((r) => r.line === M.lines[0]) &&
+      fs.readFileSync(srcPath, 'utf8') === moved, JSON.stringify({ both, rows }));
+    fs.writeFileSync(srcPath, after);
+    await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, after, { timeout: 15000 }).catch(() => {});
   }
 
   // the session ends (401): logging in again keeps the project and the unsaved edits

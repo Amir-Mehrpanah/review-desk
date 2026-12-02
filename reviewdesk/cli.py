@@ -82,6 +82,8 @@ def cmd_publish(args):
         manifest["plan"]["nodes"], manifest["hitl"]["items"], g["docs"], g["nodes"]))
     if manifest.get("build"):
         print("  build: {} s, peak memory {} MB".format(manifest["build"]["seconds"], manifest["build"]["peak_rss_mb"]))
+        if manifest["build"].get("marks_dropped"):
+            print("  built without marks: the build with marks failed ({})".format(manifest["build"]["marks_dropped"]))
 
 
 def cmd_activate(args):
@@ -295,8 +297,6 @@ def _stated_place(cfg, st, args):
     (anchor.place_quote); nothing else is tried. -> (file text, anchor)"""
     thread = st.thread(args.thread)
     target = thread["anchor"]
-    if target.get("type") == "pdf" and isinstance(target.get("src"), dict):
-        target = target["src"]
     if target.get("type") != "source":
         raise store.StoreError("--quote: thread {} is not on source text".format(args.thread))
     src = source.Source.at(cfg.project(args.project)["latex_root"])
@@ -396,7 +396,7 @@ def build_parser():
     p.add_argument("--to", metavar="HOST:DATA_DIR", help="send the bundle to another machine's data directory (rsync, ssh)")
     p.add_argument("--remote-command", help="the review-desk command on that machine (default: review-desk)")
     p.add_argument("--chapter", metavar="FILE", help="build only the top-level part of the document holding FILE "
-                   "(one pass, references from the last full build)")
+                   "(engine passes until its labels settle, references from the last full build)")
     p.set_defaults(func=cmd_publish)
 
     p = sub.add_parser("activate", help="serve a bundle already in the data directory (used by publish --to)")

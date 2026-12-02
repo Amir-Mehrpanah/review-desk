@@ -6,7 +6,6 @@
 //   data-theme=dark    dark whatever the system says
 (function () {
   var THEME_KEY = 'rd-theme', DIM_KEY = 'rd-pdf-dim', ORDER = ['system', 'light', 'dark'];
-  var LABEL = { system: 'Theme: system', light: 'Theme: light', dark: 'Theme: dark' };
   var root = document.documentElement;
 
   function load(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
@@ -28,15 +27,13 @@
   applyDim(load(DIM_KEY) === '1');
 
   function wire() {
-    var button = document.getElementById('theme');
-    if (button) {
-      var show = function () { button.textContent = LABEL[theme]; button.dataset.theme = theme; };
-      show();
-      button.addEventListener('click', function () {
-        theme = ORDER[(ORDER.indexOf(theme) + 1) % ORDER.length];
+    var choice = document.getElementById('theme');   // the settings panel's Theme select
+    if (choice) {
+      choice.value = theme;
+      choice.addEventListener('change', function () {
+        theme = ORDER.indexOf(choice.value) >= 0 ? choice.value : 'system';
         store(THEME_KEY, theme === 'system' ? null : theme);
         applyTheme(theme);
-        show();
       });
     }
     var dim = document.getElementById('pdf-dim');

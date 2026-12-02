@@ -21,13 +21,18 @@ moves it to done/.
 A thread with `claude_chat: true` (opened with "Ask Claude") queues every
 reviewer message in it, with or without an @claude mention.
 
-Which model answers: @claude asks Claude's default model; @opus, @fable (the
+Which model answers: @claude asks the claude CLI's own default model; @opus, @fable (the
 mention -> model table: MODELS, or the project's "agent": {"models": {...}},
 config.py) ask that model. Mentions are whole words, any case; the first one in
 a message counts. The queued request and the thread record the mention as
 `model` (absent for @claude); a message in a Claude chat without a mention
 asks the model of the thread's last request. Claude's answer carries the
 `model` of the request it answers.
+
+A request without a mention (and, in a chat, without a model from its last
+request) asks the reviewer's default model: settings/<reviewer>.json,
+{"default_model": a name of the mention -> model table}; none or "default"
+leaves the choice to the claude CLI (no --model).
 
 A verdict on a hitl item (approve, revise) is a message with a `verdict`
 field on the item's thread, queued for Claude like an @claude message;
@@ -200,6 +205,8 @@ class Store:
         if queued:
             if not mentioned and thread.get("claude_chat"):
                 model = thread.get("model")     # a chat: the model of its last request
+            if not mentioned and not model:
+                model = self.default_model(author)   # default model
             thread.pop("model", None)
             if model:
                 thread["model"] = model
@@ -238,6 +245,24 @@ class Store:
             self._append(thread, author, text, verdict)
         return thread
 
+    # ---- default model: a reviewer's setting -------------------------------
+    def _settings_path(self, author):
+        return os.path.join(self.root, "settings", util.safe_name(author) + ".json")
+
+    def default_model(self, author):
+        """The model `author` asks without a mention: a name of self.models, or None (the CLI's own)."""
+        return (util.read_json(self._settings_path(author)) or {}).get("default_model")
+
+    def set_default_model(self, author, model):
+        """Set it: a name of self.models, or None / "default" for the CLI's own. -> the name or None"""
+        model = None if model in (None, "", "default") else str(model).lower()
+        if model is not None and model not in self.models:
+            raise StoreError("unknown model: {} (one of default, {})".format(model, ", ".join(sorted(self.models))))
+        with self._locked():
+            util.write_json(self._settings_path(author), {"default_model": model})
+        return model
+    # ---- end default model ---------------------------------------------------
+
     # ---- versions of source files (anchor bases) -----------------------
     def put_blob(self, text):
         """Keep `text` under its id (anchor.text_id). -> the id."""
@@ -262,16 +287,14 @@ class Store:
             return None
 
     def place(self, thread, text):
-        """Place a source comment, or the source place of a PDF spot comment, in
-        `text`, the current text of its file (anchor.relocate). When the text is
+        """Place a source comment in `text`, the current text of its file (anchor.relocate). When the text is
         not the anchor's base, the anchor is rebased on it and stored (and the
         thread in hand updated), so the next diff starts from this version. A
         comment stays on its text while the text is edited; one all of whose
         text was deleted is removed with it, once: status
         "removed", removed_at, removed_reason; the file is kept, its @claude
         requests leave the queue. -> thread["at"]."""
-        target = thread["anchor"]
-        src = target.get("src") if target.get("type") == "pdf" else target
+        target = src = thread["anchor"]
         base_text = self.blob(src.get("base")) if src.get("base") else None
         at, rebased = anchor_mod.relocate(text, src, base_text)
         if at["status"] == "removed":
@@ -286,18 +309,14 @@ class Store:
             self.put_blob(text)
             with self._locked():
                 stored = self.thread(thread["id"])
-                now = stored["anchor"].get("src") if stored["anchor"].get("type") == "pdf" else stored["anchor"]
-                if (now or {}).get("base") == src.get("base"):   # nobody rebased it meanwhile
-                    if target.get("type") == "pdf":
-                        stored["anchor"] = clean_anchor(dict(stored["anchor"], src=rebased))
-                    else:
-                        stored["anchor"] = clean_anchor(rebased)
+                if stored["anchor"].get("base") == src.get("base"):   # nobody rebased it meanwhile
+                    stored["anchor"] = clean_anchor(rebased)
                     util.write_json(self._thread_path(thread["id"]), stored)
                 thread["anchor"] = stored["anchor"]
         return at
 
     def reanchor(self, thread_id, text, new):
-        """Put a source comment, or the source place of a PDF spot comment, on
+        """Put a source comment on
         `new` (an anchor in `text`, anchor.place_quote): the text Claude just
         wrote in answer to the thread. `text` is kept as the new base. A thread
         removed meanwhile is open again. -> the thread"""
@@ -305,10 +324,7 @@ class Store:
         with self._locked():
             thread = self.thread(thread_id)
             target = thread["anchor"]
-            if target.get("type") == "pdf" and isinstance(target.get("src"), dict):
-                keep = {k: target["src"][k] for k in ("dx", "dy", "nth") if k in target["src"]}
-                thread["anchor"] = clean_anchor(dict(target, src=dict(new, **keep)))
-            elif target.get("type") == "source":
+            if target.get("type") == "source":
                 thread["anchor"] = clean_anchor(new)
             else:
                 raise StoreError("thread {} is not on source text".format(thread_id))
@@ -316,14 +332,6 @@ class Store:
                 thread["status"] = "open"
                 thread.pop("removed_at", None)
                 thread.pop("removed_reason", None)
-            util.write_json(self._thread_path(thread_id), thread)
-        return thread
-
-    def set_anchor_src(self, thread_id, src):
-        """Record the source place of a comment on a PDF spot (spot.py)."""
-        with self._locked():
-            thread = self.thread(thread_id)
-            thread["anchor"] = clean_anchor(dict(thread["anchor"], src=src))
             util.write_json(self._thread_path(thread_id), thread)
         return thread
 
@@ -661,12 +669,7 @@ def clean_anchor(anchor):
             out = {"type": "pdf", "page": int(anchor["page"]),
                    "x": round(float(anchor["x"]), 1), "y": round(float(anchor["y"]), 1),
                    "bundle": str(anchor.get("bundle", ""))[:80],
-                   "quote": str(anchor.get("quote") or "")[:1000]}   # selection comment: the selected PDF text
-            if isinstance(anchor.get("src"), dict):   # its source place (spot.py), set by the server
-                src = dict(clean_anchor(dict(anchor["src"], type="source")))
-                src.update(dx=round(float(anchor["src"].get("dx", 0)), 1), dy=round(float(anchor["src"].get("dy", 0)), 1),
-                           nth=int(anchor["src"].get("nth", 0)))
-                out["src"] = src
+                   "quote": str(anchor.get("quote") or "")[:1000]}   # an older comment on a PDF spot: shown there only
             return out
         if kind == "plan":
             return {"type": "plan", "node": str(anchor["node"])[:300]}

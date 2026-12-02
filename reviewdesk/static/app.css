@@ -69,20 +69,36 @@ a { color: var(--accent); }
 .pad { padding: 8px 10px; }
 [hidden] { display: none !important; }
 
-#top { display: flex; align-items: center; gap: 10px; padding: 5px 10px; background: var(--panel);
+/* the top bar: one thin row; the pane toggles and the gear sit at its right end */
+#top { display: flex; align-items: center; gap: 8px; padding: 2px 8px; background: var(--panel); min-height: 30px;
        border-bottom: 1px solid var(--line); flex: 0 0 auto; white-space: nowrap; }
+#top button { padding: 1px 8px; font-size: 12px; }
+#top select { padding: 1px 4px; font-size: 12px; }
 .brand { font-weight: 650; }
-#theme { padding: 1px 8px; font-size: 12px; }
-#message { overflow: hidden; text-overflow: ellipsis; max-width: 45vw; }
+#message { overflow: hidden; text-overflow: ellipsis; max-width: 45vw; min-width: 0; flex: 0 1 auto; }
 .badge { padding: 2px 8px; border-radius: 10px; font-size: 12px; }
 .badge.warn { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn-line); }
 
-/* layout toolbar: pane toggles (js/layout.js) */
-#layoutbar { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 3px 10px; background: var(--panel);
-             border-bottom: 1px solid var(--line); flex: 0 0 auto; }
-#layoutbar button { padding: 1px 8px; font-size: 12px; }
-#layoutbar .group-label { color: var(--muted); font-size: 12px; margin-right: 2px; }
-#layoutbar .sep { width: 1px; align-self: stretch; background: var(--line); margin: 1px 8px; }
+/* pane toggles (js/layout.js), in the top bar */
+#layoutbar { display: flex; align-items: center; gap: 4px; flex: none; background: var(--panel); }
+#top button.gear { border: 0; background: none; padding: 3px; line-height: 0; color: var(--muted); border-radius: 4px; }
+#top button.gear:hover, #top button.gear[aria-expanded=true] { color: var(--accent); }
+
+/* settings: the gear's popover (main.js wireSettings places it under the gear) */
+#settings { position: fixed; inset: auto; margin: 0; width: min(320px, calc(100vw - 16px)); max-height: calc(100vh - 48px); overflow: auto;
+            padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text);
+            box-shadow: 0 6px 20px rgba(0,0,0,.22); }
+#settings h2 { font-size: 14px; margin: 0 0 4px; }
+#settings h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 3px; font-weight: 600; }
+#settings section { padding: 8px 0; border-top: 1px solid var(--row-line); display: flex; flex-direction: column; gap: 6px; }
+#settings .facts { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+#settings .field { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#settings .field select { padding: 2px 4px; border: 1px solid var(--line); border-radius: 4px; min-width: 120px; }
+#settings p { margin: 0; }
+#settings .marks { display: flex; gap: 4px; flex-wrap: wrap; }
+#settings .marks button { padding: 1px 8px; font-size: 12px; }
+#settings .account { flex-direction: row; align-items: center; justify-content: space-between; }
+.ask-model { font-weight: normal; }
 
 /* Panes share the row by weight (--grow, set by layout.js), so a hidden pane's space goes to the others. */
 #panes { flex: 1; display: flex; min-height: 0; }
@@ -159,6 +175,9 @@ details[open] > .tree-dir .twist::before { content: '▾'; }
 @media (prefers-reduced-motion: reduce) { .request-chip .spinner { animation: none; opacity: 0.6; } }
 .thread-row.resolved .row-title { color: var(--muted); }
 .section-head { padding: 6px 8px 3px; font-weight: 600; background: var(--hover); border-bottom: 1px solid var(--line); }
+/* plan markers: an unplanned paragraph under its section's node, with its Add node button */
+.para-row .row-title { font-style: italic; }
+.para-row .add-node, .remove-node { flex: 0 0 auto; align-self: center; font-size: 11.5px; padding: 1px 8px; }
 .section-note { padding: 3px 8px; color: var(--muted); font-size: 12px; }
 
 /* detail */
@@ -253,10 +272,11 @@ div.CodeMirror span.CodeMirror-nonmatchingbracket { color: var(--cm-nomatch); }
 }
 /* hyperref links: hidelinks PDFs show no box of their own, so outline them on hover (one colour: the page is white) */
 #pdf .annotationLayer .linkAnnotation > a:hover { opacity: 1; background: rgba(31, 95, 168, .08); box-shadow: none; outline: 1px solid rgba(31, 95, 168, .6); }
-/* PDF comment pins: the comment glyph (selcomment.js), its tail on the spot; blue, grey once resolved */
-.pin { position: absolute; z-index: 5; width: 20px; height: 20px; margin: -18px 0 0 -3px; padding: 0; border: 0; background: none;
+/* PDF comment pins: the comment glyph (selcomment.js) at the editor's size (.rd-cmt-icon), fixed on
+   screen whatever the zoom; blue, grey once resolved */
+.pin { position: absolute; z-index: 5; width: 13px; height: 13px; margin: -12px 0 0 -2px; padding: 0; border: 0; background: none;
        color: var(--dot); cursor: pointer; line-height: 0; filter: drop-shadow(0 0 1px #fff) drop-shadow(0 1px 2px rgba(0,0,0,.45)); }
-.pin.on-line { margin: -10px 0 0 0; }   /* a source comment: centred on its typeset line's middle (pdfview.js) */
+.pin.on-line { margin: -6.5px 0 0 1px; }   /* a source comment: just after its text, centred on its typeset line (pdfview.js) */
 .pin svg { width: 100%; height: 100%; }
 .pin.resolved { color: var(--dot-resolved); }
 .pin.active { color: var(--accent); }
@@ -266,14 +286,6 @@ div.CodeMirror span.CodeMirror-nonmatchingbracket { color: var(--cm-nomatch); }
 #build-status.running { color: var(--muted); text-decoration: none; }
 #build-status.failed { color: var(--err); }
 #build-status .full-icon { display: inline-block; vertical-align: -2px; margin-right: 4px; line-height: 0; color: var(--warn); }
-/* the (i) button by the project: the PDF's build facts on hover or keyboard focus */
-.info-wrap { position: relative; display: inline-flex; }
-.info-btn { border: 0; background: none; padding: 2px; color: var(--muted); line-height: 0; border-radius: 50%; cursor: help; }
-.info-btn:hover, .info-btn:focus-visible { color: var(--accent); }
-#bundle-tip { display: none; position: absolute; top: calc(100% + 6px); left: 0; z-index: 60; padding: 6px 9px; border-radius: 6px;
-              background: var(--panel); color: var(--text); border: 1px solid var(--line); box-shadow: 0 3px 10px rgba(0,0,0,.18);
-              font-size: 12px; white-space: nowrap; flex-direction: column; gap: 2px; }
-.info-wrap:hover #bundle-tip, .info-wrap:focus-within #bundle-tip { display: flex; }
 dialog#build-dialog { width: min(900px, 92vw); max-height: 85vh; padding: 12px 16px; border: 1px solid var(--line); border-radius: 8px;
                       background: var(--panel); color: var(--text); display: none; flex-direction: column; gap: 6px; }
 dialog#build-dialog[open] { display: flex; }
@@ -300,6 +312,7 @@ button[aria-pressed=true] { background: var(--accent-bg); border-color: var(--ac
 @media (max-width: 760px) {
   #top { flex-wrap: wrap; white-space: normal; }
   #message { max-width: 100%; }
+  #layoutbar { flex-wrap: wrap; }
   #panes { flex-direction: column; overflow-y: auto; }
   .pane { flex: 0 0 auto; height: 75vh; min-height: 320px; border-bottom: 4px solid var(--line); }
   .vsplit { display: none; }

@@ -17,10 +17,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import anchor, auth as auth_mod, bundle, compile as compile_mod, diff as diff_mod, repo, store, util
 from . import config as config_mod, source as source_mod   # commit
 from . import statusedit   # status edit
+from . import plantree, planmarks   # plan markers: paragraph changes and their one-click actions
 from . import grounding as grounding_mod   # live grounding
 from . import citemarks as citemarks_mod   # exact citation positions
 from . import commentmarks   # exact comment positions
-from . import spot   # the source place of a PDF spot comment
+from . import linemarks   # exact line positions: the PDF change bars
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 MAX_BODY = 4 * 1024 * 1024
@@ -54,6 +55,8 @@ class App:
         self.grounding_roots = {}
         self.grounding_cache = {}
         self.grounding_live = {}   # per project: the records with their editor places in the files on disk
+        self.words_lock = threading.Lock()   # a bundle's word marks (commentmarks.Words), by bundle directory
+        self.words_cache = {}
 
     def source(self, project):   # commit: the project's own git repository, from the config only
         if not self.config:
@@ -84,6 +87,25 @@ class App:
         if data is None:
             data, sha = published, repo.blob_sha(published)
         return data.decode("utf-8", errors="replace"), sha, published.decode("utf-8", errors="replace")
+
+    def words(self, directory):
+        """The word marks of the bundle at `directory` (commentmarks.Words), read once."""
+        with self.words_lock:
+            words = self.words_cache.get(directory)
+            if words is None:
+                words = commentmarks.Words(commentmarks.load_words(os.path.join(directory, "wordmarks.json.gz")))
+                self.words_cache = {directory: words}   # only the current bundle's
+            return words
+
+    def published_text(self, manifest, directory, path):
+        """The text the bundle's build compiled for `path` (its source copy), or None."""
+        if path not in {f["path"] for f in manifest["source"]["files"]}:
+            return None
+        try:
+            with open(os.path.join(directory, "source", path), "rb") as handle:
+                return handle.read().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
 
     def grounding(self, project, directory, manifest):
         """Live grounding records: the project's cited_papers/grounding.json as it is
@@ -368,6 +390,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not os.path.isfile(path):
                     return self.send_json({})
                 return self.send_file(path, "application/json", {"Cache-Control": "no-cache"})
+            if get and what == "labels" and not rest:   # the labels' exact places (bundle.label_marks_read); none in an older bundle
+                path = os.path.join(directory, "labels.json")
+                if not os.path.isfile(path):
+                    return self.send_json({"version": 1, "labels": []})
+                return self.send_file(path, "application/json", {"Cache-Control": "no-cache"})
             if get and what in ("plan", "hitl", "goals") and not rest:
                 return self.send_file(os.path.join(directory, what + ".json"), "application/json",
                                       {"Cache-Control": "no-cache"})
@@ -395,10 +422,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.verdict(project, directory, user)
             if post and what == "status" and not rest:   # status edit
                 return self.set_status(project, user)
+            if get and what == "plancheck" and not rest:   # plan markers: the paragraph changes on disk now
+                return self.send_json(self.plan_check(project, directory, manifest)["out"])
+            if post and what == "plannode" and not rest:   # plan markers: Add node / Remove node
+                return self.plan_node(project, directory, manifest, user)
+            if post and what == "pdfwords" and not rest:   # a PDF selection -> its source words
+                return self.pdf_words(directory, manifest)
             if what == "comments":
                 return self.comments(project, directory, manifest, rest, user)
             if what == "angles":
                 return self.angles(project, rest, user)
+            if what == "settings" and not rest:   # default model: the reviewer's settings
+                st = self.app.store(project)
+                if post:
+                    st.set_default_model(user.name, (self.read_json() or {}).get("default_model"))
+                return self.send_json({"default_model": st.default_model(user.name), "models": sorted(st.models)})
         raise HttpError(404 if get or post else 405, "not found")
 
     def static(self, rest):
@@ -481,8 +519,12 @@ class Handler(BaseHTTPRequestHandler):
             old = work.show(rev, path)
         out = {"path": path, "base": base, "rev": rev, "new_file": old is None, "hunks": diff_mod.hunks(old, text),
                "can_commit": bool(source) and base == "HEAD"}   # commit
-        if text != published:     # saved edits since the build: lines of the PDF's file, for the PDF bars
-            out["line_map"] = anchor.line_map(published, text)
+        # the PDF change bars from the build's line marks; saved edits since the build: only
+        # the lines the build had (anchor.line_map) have marks
+        line_map = anchor.line_map(published, text) if text != published else None
+        marks = linemarks.load(os.path.join(directory, "linemarks.json"))
+        for hunk, bars in zip(out["hunks"], linemarks.bars(out["hunks"], marks, path, line_map)):
+            hunk["bars"] = bars
         return self.send_json(out)
 
     def commit(self, project, directory, manifest, user):   # commit
@@ -515,10 +557,7 @@ class Handler(BaseHTTPRequestHandler):
         kind, node, status = body.get("kind"), body.get("node"), body.get("status")
         if kind not in ("plan", "goal") or not isinstance(node, str) or not isinstance(status, str) or not node:
             raise HttpError(400, "kind (plan or goal), node and status are required")
-        try:
-            entry = self.app.config.project(project) if self.app.config else None
-        except config_mod.ConfigError:
-            entry = None
+        entry = self.plan_entry(project)
         if not entry:
             raise HttpError(400, "the project is not in the server's config")
         try:
@@ -532,13 +571,132 @@ class Handler(BaseHTTPRequestHandler):
         self.log_message("status edit: %s set %s %s%s to %s (changed: %s)", user.name, kind,
                          (str(body.get("doc")) + ":") if kind == "goal" else "", node, status,
                          ", ".join("{} {}->{}".format(c["id"], c["was"], c["status"]) for c in changed) or "none")
-        bundle_id = None
+        return self.send_json({"changed": changed, "bundle": self.reread_plan(entry, "status edit"), "by": user.name})
+
+    def reread_plan(self, entry, what):
+        """A new bundle with the plan and goal trees read again (publish --plan-only), or
+        None while a build runs (it rereads them itself). -> the bundle id or None"""
         if util.lock_is_free(bundle.build_lock_path(self.app.data_dir)):   # a running build rereads the plan itself
             try:
-                bundle_id = bundle.publish(entry, self.app.data_dir, plan_only=True)[1]["bundle_id"]
+                return bundle.publish(entry, self.app.data_dir, plan_only=True)[1]["bundle_id"]
             except bundle.PublishError as error:
-                self.log_message("status edit: plan reread failed: %s", error)
-        return self.send_json({"changed": changed, "bundle": bundle_id, "by": user.name})
+                self.log_message("%s: plan reread failed: %s", what, error)
+        return None
+
+    def plan_entry(self, project):
+        try:
+            return self.app.config.project(project) if self.app.config else None
+        except config_mod.ConfigError:
+            return None
+
+    def plan_check(self, project, directory, manifest):
+        """The plan tree placed in the source files as they are on disk now, and its
+        paragraph changes (planmarks.check). -> {"out": {"unplanned", "conflicts",
+        "removed", "files", "nodes" (the marker places and the no-places of marker
+        nodes, by id), "shas" (the blob id of each file checked)}, "tree", "entry",
+        "texts" ({file: (text, sha)}), "markers"}"""
+        entry = self.plan_entry(project)
+        empty = {"unplanned": [], "conflicts": [], "removed": [], "files": [], "nodes": {}, "shas": {}}
+        if not entry or not entry.get("plan_dir") or not os.path.isdir(entry["plan_dir"]):
+            return {"out": empty, "tree": None, "entry": entry, "texts": {}, "markers": None}
+        names = [f["path"] for f in manifest["source"]["files"]]
+        texts = {}
+
+        def read(name):
+            if name not in texts:
+                try:
+                    text, sha, _ = self.app.file_text(project, manifest, directory, name)
+                except HttpError:
+                    text, sha = None, None
+                texts[name] = (text, sha)
+            return texts[name][0]
+
+        markers = planmarks.Markers(names, read)
+        tree = plantree.resolve_sources(plantree.load(entry["plan_dir"]), read, files=names,
+                                        main=manifest["main"], markers=markers)
+        out = planmarks.check(tree, names, read, manifest["main"], markers)
+        out["nodes"] = {i: n["source"] for i, n in tree["nodes"].items()
+                        if (n.get("source") or {}).get("how") == "marker" or (n.get("source") or {}).get("conflict")
+                        or (n.get("source") or {}).get("removed")}
+        out["shas"] = {name: texts[name][1] for name in out["files"]}
+        return {"out": out, "tree": tree, "entry": entry, "texts": texts, "markers": markers}
+
+    def plan_node(self, project, directory, manifest, user):
+        """One click on a paragraph change (planmarks.py):
+          {"action": "add", "file", "line", "sha"}: the unplanned paragraph starting at
+            that line of the file whose blob id on disk is `sha` gets a new plan node
+            `<parent>-p<N>` (planmarks.new_node) and its marker line above it, saved
+            to the working tree like a desk save (409 when the file changed on disk);
+          {"action": "remove", "node"}: a node whose marker was removed loses its
+            plan file.
+        Nothing is guessed: a paragraph, parent or node that is not exactly so is a 409.
+        Then the plan is read again into a new bundle. -> {"node", "file", "sha", "bundle"}"""
+        body = self.read_json() or {}
+        action = body.get("action")
+        if action not in ("add", "remove"):
+            raise HttpError(400, "action (add or remove) is required")
+        with self.app.lock(project):
+            got = self.plan_check(project, directory, manifest)
+            entry, tree = got["entry"], got["tree"]
+            if not entry:
+                raise HttpError(400, "the project is not in the server's config")
+            if tree is None:
+                raise HttpError(400, "the project has no plan directory")
+            plan_dir = entry["plan_dir"]
+            if action == "remove":
+                node_id = str(body.get("node") or "")
+                node = tree["nodes"].get(node_id)
+                if not node:
+                    raise HttpError(404, "no plan node {}".format(node_id))
+                if not (node.get("source") or {}).get("removed"):
+                    raise HttpError(409, "{} is not a node whose marker was removed; nothing was deleted".format(node_id))
+                if node["children"]:
+                    raise HttpError(409, "{} has child nodes ({}); nothing was deleted".format(node_id, ", ".join(node["children"])))
+                os.unlink(os.path.join(plan_dir, os.path.basename(node["file"])))
+                self.log_message("plan node: %s removed %s (its marker was removed)", user.name, node_id)
+                out = {"node": node_id, "file": None, "sha": None}
+            else:
+                out = self.add_plan_node(project, got, body, user)
+        out["bundle"] = self.reread_plan(entry, "plan node")
+        return self.send_json(out)
+
+    def add_plan_node(self, project, got, body, user):
+        """`plan_node`'s add, under the project's lock."""
+        try:
+            path, line = str(body["file"]), int(body["line"])
+        except (KeyError, TypeError, ValueError):
+            raise HttpError(400, "file and line are required")
+        source = self.app.source(project)
+        if not source:
+            raise HttpError(400, "the project's sources are not in a git repository the server knows (config), so the desk cannot save")
+        text, sha = got["texts"].get(path, (None, None))
+        if text is None:
+            raise HttpError(404, "no such file")
+        if str(body.get("sha") or "") != sha:
+            raise HttpError(409, "{} changed on disk since it was checked; reload it and try again".format(path))
+        para = next((u for u in got["out"]["unplanned"] if u["file"] == path and u["line"] == line), None)
+        if para is None:
+            raise HttpError(409, "no unplanned paragraph starts at {}:{}".format(path, line))
+        if not para["parent"]:
+            raise HttpError(409, "the paragraph at {}:{} has no plan node to go under: {}".format(path, line, para["reason"]))
+        plan_dir, nodes = got["entry"]["plan_dir"], got["tree"]["nodes"]
+        parent = nodes[para["parent"]]
+        node_id = planmarks.next_id(plan_dir, parent["id"], set(got["markers"].by_id) | set(nodes))
+        with open(os.path.join(plan_dir, parent["file"]), encoding="utf-8", errors="replace") as handle:
+            project_field = plantree.split_front_matter(handle.read())[0].get("project")
+        new = planmarks.node_text(node_id, parent["id"], planmarks.title_number(parent["title"]), para["words"], path,
+                                  project_field if isinstance(project_field, str) else None, parent["status"])
+        try:
+            planmarks.create_file(plan_dir, node_id + ".md", new)
+        except FileExistsError:
+            raise HttpError(409, "a plan file {}.md exists already; nothing was written".format(node_id))
+        try:
+            saved = source.save(path, planmarks.insert_marker(text, line, node_id), sha)
+        except BaseException:
+            os.unlink(os.path.join(plan_dir, node_id + ".md"))
+            raise
+        self.log_message("plan node: %s added %s at %s:%s", user.name, node_id, path, line)
+        return {"node": node_id, "file": path, "sha": saved["sha"]}
 
     def verdict(self, project, directory, user):
         """Approve or revise a hitl item, or withdraw the verdict (store.verdict)."""
@@ -560,16 +718,8 @@ class Handler(BaseHTTPRequestHandler):
             texts = {}
             for thread in threads:
                 target = thread["anchor"]
-                if target["type"] == "pdf" and "src" not in target:   # an older spot comment: place it once
-                    src = spot.source_of(self.app.data_dir, project, target)
-                    if src:
-                        thread["anchor"] = target = st.set_anchor_src(thread["id"], src)["anchor"]
-                if target["type"] == "pdf" and target.get("src") and not target["src"].get("base"):
-                    src = spot.base_of(self.app.data_dir, project, target)   # an older src: its bundle's text
-                    if src:
-                        thread["anchor"] = target = st.set_anchor_src(thread["id"], src)["anchor"]
-                if target["type"] == "pdf" and target.get("src"):
-                    target = target["src"]
+                if target["type"] == "pdf":   # an older comment on a PDF spot: shown at its spot, no source place
+                    target.pop("src", None)
                 if target["type"] == "source":
                     name = target["file"]
                     if name not in texts:
@@ -597,15 +747,8 @@ class Handler(BaseHTTPRequestHandler):
             target = body.get("anchor")
             if isinstance(target, dict) and target.get("type") == "source":
                 target = self.source_anchor(project, directory, manifest, target)
-            elif isinstance(target, dict) and target.get("type") == "pdf":   # the source under the spot
-                target = dict(target, bundle=target.get("bundle") or manifest["bundle_id"])
-                target.pop("src", None)
-                try:
-                    src = spot.source_of(self.app.data_dir, project, target)
-                except (KeyError, TypeError, ValueError):
-                    src = None
-                if src:
-                    target["src"] = src
+            elif isinstance(target, dict) and target.get("type") == "pdf":
+                raise HttpError(400, "a comment made in the PDF is on its source words: select them (pdfwords)")
             return self.send_json(st.add_thread(user.name, target, body.get("text"),
                                                 claude_chat=body.get("ask_claude") is True))
         if len(rest) == 2 and rest[1] == "reply":
@@ -621,11 +764,44 @@ class Handler(BaseHTTPRequestHandler):
                 raise HttpError(409, str(error))
         raise HttpError(404, "not found")
 
+    def pdf_words(self, directory, manifest):
+        """The source range of a selection in the PDF (commentmarks.Words.select): body
+        {"from": {"page", "x", "y"}, "to": {...}} in PDF points from the page's bottom
+        left. -> {"file", "base", "start", "end", "line", "ch", "end_line", "quote"}, or
+        409 with the reason there is none."""
+        body = self.read_json()
+        try:
+            a, b = body["from"], body["to"]
+            points = [{"page": int(p["page"]), "x": float(p["x"]), "y": float(p["y"])} for p in (a, b)]
+        except (KeyError, TypeError, ValueError):
+            raise HttpError(400, "from and to need page, x and y")
+        got = self.app.words(directory).select(points[0], points[1],
+                                               lambda name: self.app.published_text(manifest, directory, name))
+        if "error" in got:
+            raise HttpError(409, got["error"])
+        text = self.app.published_text(manifest, directory, got["file"])
+        made = anchor.make_range(text, got["file"], got["start"], got["end"])
+        return self.send_json(dict(got, line=made["line"], end_line=made["end_line"],
+                                   ch=got["start"] - text.rfind("\n", 0, got["start"]) - 1, quote=made["quote"]))
+
     def source_anchor(self, project, directory, manifest, target):
         """Build the stored anchor from the saved file, not from what the client
         claims. The client's line, column and quote are of its editor's copy of
         the file: `sha` names that copy and `dirty` says it has unsaved edits.
-        Unless the copy is the file on disk, 409: no guessing where it is."""
+        Unless the copy is the file on disk, 409: no guessing where it is.
+        A range from the PDF's words (pdf_words: `base`, `start`, `end`) is of the
+        text the current bundle was built from: it must be that text (else 409)."""
+        if target.get("base") is not None and "start" in target:
+            path = str(target.get("file") or "")
+            text = self.app.published_text(manifest, directory, path)
+            try:
+                start, end = int(target["start"]), int(target["end"])
+            except (TypeError, ValueError):
+                raise HttpError(400, "start and end must be numbers")
+            if text is None or anchor.text_id(text) != str(target["base"]) or not 0 <= start < end <= len(text):
+                raise HttpError(409, "{}: the PDF was rebuilt since the words were selected; select them again".format(path))
+            self.app.store(project).put_blob(text)
+            return anchor.make_range(text, path, start, end)
         try:
             path = str(target["file"])
             line = int(target["line"])

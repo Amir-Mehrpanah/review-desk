@@ -161,7 +161,7 @@ class EndpointTest(unittest.TestCase):
         body = self.get("sec/new.tex", self.first)[1]
         self.assertTrue(body["new_file"])
         self.assertEqual(body["hunks"], [{"kind": "added", "start": 1, "count": 2, "old_start": 1, "old": [],
-                                          "new": ["fresh", "lines"]}])
+                                          "new": ["fresh", "lines"], "bars": []}])
 
     def test_bad_revisions_are_refused(self):
         for bad in ("--output=/tmp/x", "-p", "HEAD;rm", "a..b", "$(id)", "no-such-branch", "HEAD~999"):

@@ -1,12 +1,15 @@
 // Plan-status marks beside the text: the status icon of the plan pane (green tick
 // done, half circle trial, ...) at the place of each plan node and goal-tree node.
 // - Editor: a CodeMirror gutter (`rd-status`, left of the diff gutter and the line
-//   numbers) marks the node's line: a plan node placed by its \label or its heading
-//   (plan.json source.how "label" or "heading"; inherited and approximate places get
-//   no mark), a goal-tree node at its marker line `% wf:<doc>:<node>`.
-// - PDF: a small button in the left margin of the page, level with the start of the
-//   node's text (SyncTeX forward search of the heading, or of the first text line
-//   after a goal marker). It sits left of the diff change bars (diff.js puts them
+//   numbers) marks the node's line: a plan node placed by its \label, its heading or
+//   its paragraph's marker (plan.json source.how "label", "heading" or "marker": the
+//   paragraph's first line; inherited places get no mark), a goal-tree node at its
+//   marker line `% wf:<doc>:<node>`.
+// - PDF: a small button in the left margin of the page, level with the node's exact
+//   place only: a plan node's line's SyncTeX boxes, or, for a \label line that typesets
+//   nothing, that label's place from the build (labels.json); a goal-tree node's text
+//   line, the line right after its marker. No other line stands in: a node without an
+//   exact place has no PDF mark. It sits left of the diff change bars (diff.js puts them
 //   6 + 2.5 pt left of the leftmost changed text; these go 11 pt left of the page's
 //   leftmost text).
 // The title says node, status and note; a click selects the node as the plan pane
@@ -26,7 +29,8 @@ const GAP = 11;      // points between the page's leftmost text and the icon's r
 
 const same = (a, b) => !!a && !!b && a.kind === b.kind && a.id === b.id && (a.doc || null) === (b.doc || null);
 
-// app: {cm, pdf, S, select(sel), curLineOf(path, pubLine), planMark(n) -> [mark, cls], goalMark(n) -> [mark, cls], goalTitle(n)}
+// app: {cm, pdf, S, select(sel), curLineOf(path, pubLine), placeOf(path, pubLine, labelKey) -> {rects},
+//       planMark(n) -> [mark, cls], goalMark(n) -> [mark, cls], goalTitle(n)}
 export class StatusMarks {
   constructor(app) {
     this.app = app;
@@ -86,8 +90,8 @@ export class StatusMarks {
   update() {
     const { S } = this.app;
     const key = S.manifest ? S.manifest.bundle_id : null;
-    if (key !== this.key || S.plan !== this.plan || S.goals !== this.goals || S.sync !== this.sync) {
-      this.key = key; this.plan = S.plan; this.goals = S.goals; this.sync = S.sync;
+    if (key !== this.key || S.plan !== this.plan || S.goals !== this.goals || S.sync !== this.sync || S.labels !== this.labels) {
+      this.key = key; this.plan = S.plan; this.goals = S.goals; this.sync = S.sync; this.labels = S.labels;
       this.marks = this.compute();
     }
     this.draw();
@@ -97,34 +101,28 @@ export class StatusMarks {
 
   // [{sel, file, line (published), mark, cls, label, rect: {page, x, y, h} | null}]
   compute() {
-    const { S, planMark, goalMark, goalTitle } = this.app;
+    const { S, planMark, goalMark, goalTitle, placeOf } = this.app;
     const out = [];
-    const rectOf = (file, lines) => {
-      for (const [line, gap] of lines) {
-        if (line < 1) continue;
-        const rects = S.sync.forward(file, line, gap);
-        if (rects.length) return rects[0];
-      }
-      return null;
-    };
+    const rectOf = (file, line, key) => placeOf(file, line, key).rects[0] || null;
     for (const n of Object.values(S.plan.nodes || {})) {
       const src = n.source;
-      if (!src || src.missing || !src.line || !S.files.has(src.file) || (src.how !== 'label' && src.how !== 'heading')) continue;
+      if (!src || src.missing || !src.line || !S.files.has(src.file) || !['label', 'heading', 'marker'].includes(src.how)) continue;
       const [mark, cls] = planMark(n);
-      // a heading: its own line; a \label: its line, else the heading just above it, else the next text
-      const lines = src.how === 'heading' ? [[src.line, 0], [src.line, 40]] : [[src.line, 0], [src.line - 1, 0], [src.line, 40]];
+      // a heading, a marker's paragraph (its first line): its line's boxes; a \label: its line's boxes,
+      // else (a line that typesets nothing) the label's place
       out.push({ sel: { kind: 'plan', id: n.id }, file: src.file, line: src.line, mark, cls,
-                 label: [n.title, n.status || 'no status', n.note].filter(Boolean).join(' · '), rect: rectOf(src.file, lines) });
+                 label: [n.title, n.status || 'no status', n.note].filter(Boolean).join(' · '),
+                 rect: rectOf(src.file, src.line, src.how === 'label' ? src.label : null) });
     }
     for (const d of S.goals.docs || []) {
       for (const n of Object.values(d.nodes)) {
         const src = n.source;
         if (!src || !src.line || !S.files.has(src.file)) continue;
         const [mark, cls] = goalMark(n);
-        // the marker line has no output: forward search goes on to the first text line after it
+        // the marker line `% wf:<doc>:<node>` typesets nothing; src.text: the text starts on the line right after it
         out.push({ sel: { kind: 'goal', doc: d.doc, id: n.id }, file: src.file, line: src.line, mark, cls,
                    label: [goalTitle(n), n.status || 'no status', `${d.doc}:${n.id}`].filter(Boolean).join(' · '),
-                   rect: src.text ? rectOf(src.file, [[src.line, 40]]) : null });
+                   rect: src.text ? rectOf(src.file, src.line + 1, null) : null });
       }
     }
     return out;
@@ -147,7 +145,9 @@ export class StatusMarks {
     const byLine = new Map();
     for (const m of this.marks) {
       if (m.file !== S.current) continue;
-      const line = Math.min(curLineOf(m.file, m.line), cm.lineCount()) - 1;
+      const at = curLineOf(m.file, m.line);
+      if (!at) continue;   // that line of the last build is not in the file as it is now: no mark
+      const line = Math.min(at, cm.lineCount()) - 1;
       if (!byLine.has(line)) byLine.set(line, []);
       byLine.get(line).push(m);
     }

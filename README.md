@@ -13,8 +13,15 @@ human-in-the-loop items and citation checks drawn on both. It runs on
 - **PDF and source side by side**, linked by SyncTeX: a click on a source line
   highlights its output in the PDF, a double-click in the PDF opens the source
   line.
-- **Comments anchored to the source** (a selection, a PDF spot, a plan node or
-  an item); they follow the text through later edits.
+- **Comments anchored to the source** (a selection in the editor or in the PDF,
+  a plan node or an item); they follow the text through later edits. Words
+  selected in the PDF (or Alt+clicked) map to their source words through
+  marks the build puts at each word, and each comment's icon shows in the PDF
+  just after its text. The marks go only in prose (paragraphs, the items of
+  lists, headings; never in a table, math, a float or any other environment)
+  and change nothing typeset; when a build with them fails, the desk builds
+  again at once without them, publishes that PDF and says so in the build
+  status.
 - **Ask Claude**: the sparkles button on a selection opens a chat with Claude,
   and `@claude` in any comment queues a request for it. The mention picks the
   model: `@claude` the default model, `@opus` or `@fable` that model (more in
@@ -25,6 +32,12 @@ human-in-the-loop items and citation checks drawn on both. It runs on
 - **Plan status marks**: each plan node's status (done, trial, draft, redo,
   stale, ...) beside its heading in the editor and the PDF; a right-click
   changes it.
+- **Paragraph nodes by marker**: the line `% plan: <node id>` directly above a
+  paragraph places that plan node there (a label first, then the marker, then
+  a heading). In a file with markers the plan pane lists each paragraph
+  without one under its section's node, with **Add node** (writes the marker
+  and a new plan file), a node whose marker is gone with **Remove node**, and
+  two nodes on one paragraph; nothing is written without a click.
 - **Human-in-the-loop items** to decide, review or approve, each opening its
   lines and page; verdicts are queued for Claude
   ([format](docs/hitl-format.md)).
@@ -34,8 +47,8 @@ human-in-the-loop items and citation checks drawn on both. It runs on
   each citation, from `cited_papers/grounding.json`
   ([format](docs/grounding-format.md)); hovering shows the claim, the quote
   from the cited paper with its page, and a **Redo check** button.
-- **Compile chapter** (one fast pass for the open file's chapter) and a full
-  **Compile**.
+- **Compile chapter** (fast engine passes for the open file's chapter, until
+  its labels settle) and a full **Compile**.
 - **Live reload**: a file or a grounding record changed on disk shows in the
   page within seconds, without a reload.
 
@@ -100,7 +113,18 @@ press **Commit**; builds run in a copy under `var/build/`.
 python3 -m unittest discover -s tests -t .      # about 40 s
 tests/e2e/run.sh paper chromium [BROWSER]       # real browser, see below
 tests/e2e/run.sh <project> firefox              # your own project, see below
+python3 tests/thesis_check.py --config review-desk.local.json --project thesis \
+    --chapter chapters/introduction.tex --scratch /tmp/thesis-check   # marks change nothing
 ```
+
+`tests/thesis_check.py` checks that the desk's marks change nothing in a real
+project's PDF. In a scratch directory (it writes nowhere else, and waits while
+the live desk builds) it builds the project with marks (a comment at every word
+of the chapter too) and without any (`"marks": false`), each as a full build
+and as a chapter build, and compares every word box of every page (pdftotext
+`-bbox`, 0.01 pt), the `.toc` and `.out` files and the PDF outline. It prints
+the marks placed, the build seconds and the PDF sizes, and PASS (exit 0) only
+when all four builds succeeded with their marks and everything is identical.
 
 The tests that run TeX use the bin directory in `$REVIEW_DESK_TEX` when it is
 set, else the `pdflatex` on `PATH`, and skip when there is neither
@@ -133,7 +157,7 @@ account, starts a server on a free port and drives the page with Playwright
 file, line and page, click → PDF highlight, double-click and Ctrl+click →
 source line, a drag over PDF text selects it (one line, across lines, zoomed
 in with Dim on) and Ctrl+C copies it while a single click does not jump, comments on a source range (with `@claude`, its queued and working chips, claimed and answered by the CLI),
-a PDF spot, a plan node and a hitl item, angles, the goal tree (rows, node →
+words selected or Alt+clicked in the PDF, a plan node and a hitl item, angles, the goal tree (rows, node →
 source below its marker and PDF, ranked current round, choice, edit, own
 angle and comment read back by `angles status`), an edit saved with Ctrl+S into the
 clone's working tree (no Save button, no commit, no branch) and a save over a change
@@ -153,7 +177,7 @@ in the dark theme, and the page with `localStorage` blocked, which starts at the
 no Source line (one placed by its heading, one by its parent, with the
 notice), the PDF keeping its place while its pane is hidden, pins following a
 zoom, a reply being typed surviving another post, comment highlights (light blue, hover popover, click opens the thread; resolved: the grey comment glyph), grounding icons above-right of the hyperref label and following a rewritten grounding.json live, logging in again after the session ended keeping unsaved
-edits, a JSON hitl item selecting exactly its resolved lines with the whole range highlighted in the PDF and its detail panel, Approve and Revise (Esc cancels, feedback sent) landing in the queue, settled items leaving the list and coming back with show settled, a withdrawn verdict, the diff gutter in the editor and the PDF change bars with their old text, Commit from the editor's change view (prefilled message, Esc cancels, the commit lands in a throwaway clone of the example made by `run.sh` and the mark goes), the changed word of a modified line marked with the word class, and no console errors: 153 checks. Screenshots of the example go to
+edits, a JSON hitl item selecting exactly its resolved lines with the whole range highlighted in the PDF and its detail panel, Approve and Revise (Esc cancels, feedback sent) landing in the queue, settled items leaving the list and coming back with show settled, a withdrawn verdict, the diff gutter in the editor and the PDF change bars with their old text, Commit from the editor's change view (prefilled message, Esc cancels, the commit lands in a throwaway clone of the example made by `run.sh` and the mark goes), the changed word of a modified line marked with the word class, the PDF change bar exactly at its changed line's typeset text, plan markers (unplanned paragraphs under their section's node, Add node writing the marker and the plan file, Remove node after a confirmation, two nodes on one paragraph shown on both), and no console errors: 187 checks. Screenshots of the example go to
 `docs/screenshots/`; screenshots of your own project go to
 `docs/screenshots/private/`, which git ignores. `run.sh paper` builds the
 example with the TeX on `PATH`. `run.sh <project>` takes the project from

@@ -5,9 +5,12 @@
 //   opens a line widget under the hunk with the old lines (red) and the new (green),
 //   the changed words of a modified hunk in a stronger colour (like VS Code);
 //   a second click, the close button or Esc closes it.
-// - PDF: a thin bar in the page margin beside the SyncTeX rects of each hunk, for the
-//   open file and the files of the selected hitl item. A click opens a popover with
-//   the same old and new lines; a second click, Esc or a click elsewhere closes it.
+// - PDF: a thin bar in the page margin beside each hunk's lines, for the open file and
+//   the files of the selected hitl item, exactly where the build typeset them: the
+//   server gives each hunk its bars from the build's line marks (reviewdesk/linemarks.py;
+//   one per page, a short tick for a deletion or a hunk with no marked line). A click
+//   opens a popover with the same old and new lines; a second click, Esc or a click
+//   elsewhere closes it.
 // The base of a file is the selected hitl item's `base` for the item's own lines when
 // the file is one of its places (the whole file when a place has no lines), and HEAD
 // (the source repository's HEAD now) for every other line. Hunks come from GET /api/p/P/diff
@@ -206,6 +209,7 @@ class DiffGutter {
 
 const GAP = 6;      // points between the text and the bar
 const WIDTH = 2.5;  // bar width in points
+const TICK = 4;     // a tick's height in points
 
 class ChangeBars {
   constructor(pdf) {
@@ -226,7 +230,8 @@ class ChangeBars {
     };
   }
 
-  // bars: [{hunk, base, path, actions, page, x, y, h}] in PDF points (actions: see DiffGutter.set)
+  // bars: [{hunk, base, path, actions, page, left, top, bottom, tick}]: PDF points, y up
+  // (linemarks.bars; actions: see DiffGutter.set)
   set(bars) {
     const shown = this.shown;
     this.bars = bars;
@@ -240,19 +245,21 @@ class ChangeBars {
   draw() {
     for (const old of this.pdf.el.querySelectorAll('.change-bar')) old.remove();
     const scale = this.pdf.scale;
-    const left = new Map();        // page -> the leftmost text of its bars: one margin line per page
-    for (const b of this.bars) left.set(b.page, Math.min(left.has(b.page) ? left.get(b.page) : b.x, b.x));
+    const left = new Map();        // page -> the leftmost text block of its bars: one margin line per page
+    for (const b of this.bars) left.set(b.page, Math.min(left.has(b.page) ? left.get(b.page) : b.left, b.left));
     this.bars.forEach((bar, i) => {
-      const page = this.pdf.pageEl(bar.page);
-      if (!page) return;
-      const el = h('button', { type: 'button', class: 'change-bar ' + bar.hunk.kind, dataset: { bar: i, file: bar.path, line: bar.hunk.start },
+      const page = this.pdf.pageEl(bar.page), box = this.pdf.pageBox(bar.page);
+      if (!page || !box) return;
+      const el = h('button', { type: 'button', class: `change-bar ${bar.hunk.kind}${bar.tick ? ' tick' : ''}`, dataset: { bar: i, file: bar.path, line: bar.hunk.start },
         'aria-label': `${WHAT[bar.hunk.kind]} in ${bar.path}, ${hunkLines(bar.hunk)}: show the old text`,
         title: `${WHAT[bar.hunk.kind]} against ${bar.base}: click to see the old text`,
         'aria-expanded': String(this.shown === bar), 'aria-controls': 'change-pop' });
-      el.style.left = (Math.max(1, left.get(bar.page) - GAP - WIDTH) * scale) + 'px';
-      el.style.top = (bar.y * scale) + 'px';
+      // a tick: TICK points tall, centred on the top of the line it marks
+      const top = box[3] - bar.top - (bar.tick ? TICK / 2 : 0);
+      el.style.left = (Math.max(1, left.get(bar.page) - box[0] - GAP - WIDTH) * scale) + 'px';
+      el.style.top = (top * scale) + 'px';
       el.style.width = (WIDTH * scale) + 'px';
-      el.style.height = (Math.max(bar.h, 4) * scale) + 'px';
+      el.style.height = ((bar.tick ? TICK : bar.top - bar.bottom) * scale) + 'px';
       el.addEventListener('click', (ev) => { ev.stopPropagation(); this.toggle(bar, el, ev.detail === 0); });
       el.addEventListener('dblclick', (ev) => ev.stopPropagation());
       page.appendChild(el);
@@ -292,7 +299,7 @@ class ChangeBars {
   }
 }
 
-// app: {cm, pdf, S, api, places(item), hitlBase(path), pubLineOf(path, line)}.
+// app: {cm, pdf, S, api, places(item), hitlBase(path), hitlLines(path)}.
 // update() after anything that can change the files, their bases or their text.
 export class DiffDesk {
   constructor(app) {
@@ -375,8 +382,7 @@ export class DiffDesk {
     return this.cache.get(key).then((data) => {
       const rev = data.rev || '';
       const base = !rev || rev.startsWith(t.base) ? t.base : `${t.base} (${rev.slice(0, 8)})`;
-      return { path: t.path, base, hunks: data.hunks || [], lineMap: data.line_map,
-               actions: data.can_commit ? this.actions(t.path) : null };
+      return { path: t.path, base, hunks: data.hunks || [], actions: data.can_commit ? this.actions(t.path) : null };
     });
   }
 
@@ -391,34 +397,9 @@ export class DiffDesk {
     };
   }
 
-  // a saved line of the file -> its line in the file the PDF was built from
-  pubLine(r, line) {
-    const { S, pubLineOf } = this.app;
-    if (S.docs.has(r.path)) return pubLineOf(r.path, line);
-    const map = r.lineMap;
-    if (!map) return line;
-    for (let n = Math.min(line, map.length - 1); n >= 1; n--) if (map[n]) return map[n];
-    return 1;
-  }
-
-  // one bar per hunk and page, spanning the SyncTeX rects of the hunk's lines
+  // the hunks' bars as the server placed them (reviewdesk/linemarks.py bars)
   barsOf(r) {
-    const sync = this.app.S.sync, out = [];
-    for (const hunk of r.hunks) {
-      const from = hunk.kind === 'deleted' ? Math.max(1, hunk.start - 1) : hunk.start;
-      const to = hunk.kind === 'deleted' ? from : hunk.start + hunk.count - 1;
-      const lo = this.pubLine(r, from), hi = Math.max(lo, this.pubLine(r, to));
-      const byPage = new Map();
-      for (let line = lo; line <= hi; line++) {
-        for (const rect of sync.forward(r.path, line, 0)) {
-          if (rect.line < lo || rect.line > hi) continue;
-          const b = byPage.get(rect.page) || { hunk, base: hunk.base || r.base, path: r.path, actions: 'actions' in hunk ? hunk.actions : r.actions, page: rect.page, x: rect.x, y: rect.y, bottom: rect.y + rect.h };
-          b.x = Math.min(b.x, rect.x); b.y = Math.min(b.y, rect.y); b.bottom = Math.max(b.bottom, rect.y + rect.h);
-          byPage.set(rect.page, b);
-        }
-      }
-      for (const b of byPage.values()) out.push({ ...b, h: b.bottom - b.y });
-    }
-    return out;
+    return r.hunks.flatMap((hunk) => (hunk.bars || []).map((b) => (
+      { ...b, hunk, base: hunk.base || r.base, path: r.path, actions: 'actions' in hunk ? hunk.actions : r.actions })));
   }
 }

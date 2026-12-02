@@ -61,11 +61,11 @@ class ParseTest(unittest.TestCase):
         self.assertEqual([round(r["y"]) for r in rects], [90, 110])
         self.assertTrue(all(r["page"] == 1 for r in rects))
 
-    def test_forward_falls_to_next_line_with_output_then_previous(self):
-        self.assertEqual(self.index.forward("sec/a.tex", 6)[0]["line"], 9)
-        self.assertEqual(self.index.forward("sec/a.tex", 6)[0]["page"], 2)
-        self.assertEqual(self.index.forward("sec/a.tex", 50)[0]["line"], 9)
-        self.assertEqual(self.index.forward("sec/a.tex", 1)[0]["line"], 3)
+    def test_forward_is_the_exact_line_only(self):
+        """A line that typeset nothing has no place: no later or earlier line stands in."""
+        for line in (1, 6, 7, 8, 50):
+            self.assertEqual(self.index.forward("sec/a.tex", line), [])
+        self.assertEqual({r["line"] for r in self.index.forward("sec/a.tex", 9)}, {9})
 
     def test_forward_unknown_file(self):
         self.assertEqual(self.index.forward("nope.tex", 1), [])
@@ -76,9 +76,10 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(self.index.inverse(1, 200, 115), {"file": "sec/a.tex", "line": 5})
         self.assertEqual(self.index.inverse(2, 100, 116), {"file": "main.tex", "line": 12})
 
-    def test_inverse_outside_any_box_takes_the_nearest(self):
-        self.assertEqual(self.index.inverse(1, 100, 300), {"file": "sec/a.tex", "line": 4})
-        self.assertEqual(self.index.inverse(1, 10, 95), {"file": "sec/a.tex", "line": 3})
+    def test_inverse_outside_every_box_is_no_place(self):
+        """A point that no box holds maps to no source line: no nearest box."""
+        self.assertIsNone(self.index.inverse(1, 100, 300))
+        self.assertIsNone(self.index.inverse(1, 10, 95))
 
     def test_inverse_bad_page(self):
         self.assertIsNone(self.index.inverse(3, 10, 10))

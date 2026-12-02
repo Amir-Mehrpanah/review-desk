@@ -28,13 +28,16 @@ KEEP_LOGS = 10
 ERROR_LINE = re.compile(r"^(! .*|.*:\d+: .*|.*(?:Error|error):.*)$")
 # bundle.run_build's line when a chapter build turns into a full one
 FULL_INSTEAD = re.compile(r"^publish: chapter build: (.*); running the full build instead$", re.M)
+# bundle.run_build's line when the build with marks failed and runs again without them
+MARKS_DROPPED = re.compile(r"^publish: marks dropped: (.*); building again without marks$", re.M)
 
 
-def full_build_reason(path):
-    """Why a chapter build became a full build, from its publish log; None if it did not."""
+def full_build_reason(path, line=FULL_INSTEAD):
+    """Why a chapter build became a full build, from its publish log; None if it did
+    not. `line`: MARKS_DROPPED for why the marks were dropped."""
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
-            m = FULL_INSTEAD.search(handle.read(256 * 1024))
+            m = line.search(handle.read(256 * 1024))
     except OSError:
         return None
     return m.group(1) if m else None
@@ -178,6 +181,7 @@ class Builds:
         done["latex_errors"] = latex_errors(status["build_log"])
         if status.get("chapter"):
             done["full_build"] = full_build_reason(log_path)
+        done["marks_dropped"] = full_build_reason(log_path, MARKS_DROPPED)
         if code != 0:
             lines = [l for l in done["log_tail"] if l.strip()]
             done["message"] = (lines[-1] if lines else "the build failed (exit {})".format(code))[:300]

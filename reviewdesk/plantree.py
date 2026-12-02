@@ -8,11 +8,14 @@ that is a prefix of its own id up to a dash (`02-kappa-c2` under `02-kappa`).
 
 A node may name its source with a line such as
     **Source:** `chapters/background/attribution.tex`, label `sec:background-attribution`
+A paragraph's node is placed by a marker line `% plan: <node id>` directly above
+the paragraph in the source (planmarks.py); `place: marker` in its front matter
+says it has no other place, so a node whose marker is gone says so.
 """
 import os
 import re
 
-from . import headings
+from . import headings, planmarks
 
 _ITEM = re.compile(r"^[ \t]+-[ \t]+(.*)$")
 _SOURCE = re.compile(r"^\*\*Source:\*\*(.*)$", re.M)
@@ -83,7 +86,7 @@ def _order_key(node):
 
 def load(plan_dir):
     """-> {"roots": [id...], "nodes": {id: node}}; node has id, parent, children,
-    status, title, note, order, source, body, file."""
+    status, title, note, order, source, place, body, file."""
     nodes = {}
     for name in sorted(os.listdir(plan_dir)):
         path = os.path.join(plan_dir, name)
@@ -102,6 +105,7 @@ def load(plan_dir):
             "note": fields.get("note") or "",
             "order": fields.get("order") or "",
             "source": parse_source(body),
+            "place": fields.get("place") if isinstance(fields.get("place"), str) else None,
             "body": body,
             "file": name,
             "children": [],
@@ -137,27 +141,41 @@ def load(plan_dir):
     return {"roots": roots, "nodes": nodes}
 
 
-def resolve_sources(tree, read_file, files=None, main=None):
-    """Give every node a place in the sources, in node["source"].
+def resolve_sources(tree, read_file, files=None, main=None, markers=None):
+    """Give every node its place in the sources, in node["source"]. Nothing is
+    searched for and no closest match is taken: a place is exact or there is none.
 
     `read_file(path)` returns the text or None (it should cache: files are
-    asked for more than once); `files` lists the source
-    files and `main` is the main file; both are optional. The place is
-    found, in this order (source["how"]):
+    asked for more than once); `files` lists the source files and `main` is
+    the main file; both are optional (markers are looked for in `files` and the
+    named files; `markers`, a planmarks.Markers of them, is made when not given).
+    The rules, in this order (source["how"]):
 
-    - "label": the line of the node's `\\label{...}` in its **Source:** file;
-    - "heading": the line of the `\\chapter` ... `\\paragraph` heading whose
-      title is the node's title without its number (`heading_place`); a
-      node with a Source file but no label found looks in that file first;
-    - "file": line 1 of the node's Source file when neither is found
-      (approximate);
-    - "inherited": the place of the nearest ancestor that has one
-      (approximate; source["from"] names the ancestor that was found by
-      label, heading or file).
+    - "label": the node's **Source:** names a file and a label, and
+      `\\label{<label>}` occurs exactly once in that file: its line;
+    - "marker": a marker line `% plan: <node id>` in the sources is directly
+      above a paragraph's first line, and it is the only marker line with that
+      id and the only marker above that paragraph: the paragraph, from its
+      first line to the line before the next blank line (source["line"] ..
+      source["end_line"]; source["marker_line"] is the marker's line); the id
+      on several marker lines, a marker not directly above a paragraph or two
+      markers above one paragraph is no place (source["conflict"]); a node
+      with `place: marker` and no marker line is no place, "marker removed"
+      (source["removed"]);
+    - "heading": the node's title without its number is the title of exactly
+      one `\\chapter` ... `\\paragraph` heading in its scope (`heading_place`);
+    - "inherited": a node that names no Source and whose title is the title
+      of no heading in its scope shows its parent's place, as a rule, not a
+      guess: source["from"] is the parent, source["reason"] why the node has
+      no place of its own.
 
-    A node with none of these keeps source None, or, when it names a file
-    that is not among the sources, source["missing"] = True. A node placed
-    elsewhere than its named file keeps that in source["declared"].
+    Otherwise the node has no place: source = {"how": "none", "missing": True,
+    "reason", "file", "label"} (the file and label it names, else None): a
+    named file that is not among the sources, a label that does not occur
+    exactly once, a marker that does not place it (above), a named file
+    without a label in which no heading has the
+    node's title, a title shared by several headings in the scope, or no
+    place of its own and a parent without one.
     """
     declared_files = [n["source"]["file"] for n in tree["nodes"].values() if n.get("source")]
     index = None
@@ -166,42 +184,54 @@ def resolve_sources(tree, read_file, files=None, main=None):
         nonlocal index
         if index is None:
             index = headings.Index(list(files or []) + declared_files, read_file, main)
+            # the document: the headings reached from the main file; without one, all the sources
+            index.document = (([h for h in index.headings if h["reached"]], "the document")
+                              if main and read_file(main) is not None else (index.headings, "the sources"))
         return index
 
+    if markers is None:
+        markers = planmarks.Markers(list(files or []) + declared_files, read_file)
     nodes = tree["nodes"]
     for node_id in _top_down(tree):
         node = nodes[node_id]
         declared = node.get("source")
-        place = None
-        if declared:
-            text = read_file(declared["file"])
-            if text is not None and declared.get("label"):
-                needle = "\\label{" + declared["label"] + "}"
-                for number, line in enumerate(text.splitlines(), 1):
-                    if needle in line:
-                        place = dict(declared, line=number, how="label")
-                        break
-        if place is None:
-            found = heading_place(node, nodes, get_index(),
-                                  prefer_file=declared["file"] if declared and read_file(declared["file"]) is not None else None)
-            if found:
-                place = dict(found, how="heading")
-        if place is None and declared and read_file(declared["file"]) is not None:
-            place = dict(declared, line=1, how="file", approximate=True)
-        if place is None:
-            ancestor = _placed_ancestor(node, nodes)
-            if ancestor:
-                src = ancestor["source"]
-                place = {"file": src["file"], "line": src["line"], "how": "inherited", "approximate": True,
-                         "from": src.get("from") or ancestor["id"]}
-        if place is not None:
-            if declared and (place["file"] != declared["file"] or place["how"] == "inherited"):
-                place["declared"] = {"file": declared["file"], "label": declared.get("label")}
-            place.setdefault("label", declared.get("label") if declared and place["file"] == declared["file"] else None)
-            node["source"] = place
-        elif declared:
-            node["source"] = dict(declared, line=1, missing=True, how="missing")
+        node["source"] = _place(node, declared, nodes, read_file, get_index, markers)
     return tree
+
+
+def _place(node, declared, nodes, read_file, get_index, markers):
+    """The node's place by the rules of `resolve_sources`."""
+    none = {"file": declared["file"] if declared else None, "label": declared.get("label") if declared else None,
+            "how": "none", "missing": True}
+    if declared:
+        text = read_file(declared["file"])
+        if text is None:
+            return dict(none, reason="{} is not among the sources".format(declared["file"]))
+        if declared.get("label"):
+            needle = "\\label{" + declared["label"] + "}"
+            lines = [number for number, line in enumerate(text.splitlines(), 1) for _ in range(line.count(needle))]
+            if len(lines) == 1:
+                return dict(declared, line=lines[0], how="label")
+            return dict(none, reason="\\label{{{}}} occurs {} in {}".format(
+                declared["label"], "nowhere" if not lines else "{} times".format(len(lines)), declared["file"]))
+    by_marker = markers.place(node["id"])
+    if by_marker:
+        return by_marker
+    if node.get("place") == "marker":
+        return planmarks.removed(declared["file"] if declared else None)
+    found, reason, count = heading_place(node, nodes, get_index(), declared["file"] if declared else None)
+    if found:
+        return dict(found, how="heading", label=None)
+    if declared or count:                  # a named file without the heading, or a title of several headings
+        return dict(none, reason=reason)
+    parent = nodes.get(node.get("parent") or "")
+    src = parent and parent.get("source")
+    if src and not src.get("missing") and src.get("line"):
+        return {"file": src["file"], "line": src["line"], "how": "inherited", "from": parent["id"],
+                "label": None, "reason": reason}
+    if parent:
+        reason += "; its parent {} has no place".format(parent["id"])
+    return dict(none, reason=reason)
 
 
 def _top_down(tree):
@@ -219,86 +249,44 @@ def _top_down(tree):
     return out
 
 
-def _ancestors(node, nodes):
-    seen = {node["id"]}
-    parent = node.get("parent")
-    while parent and parent in nodes and parent not in seen:
-        seen.add(parent)
-        yield nodes[parent]
-        parent = nodes[parent].get("parent")
-
-
-def _placed_ancestor(node, nodes):
-    for ancestor in _ancestors(node, nodes):
-        src = ancestor.get("source")
-        if src and not src.get("missing") and src.get("line"):
-            return ancestor
-    return None
-
-
-def _scopes(node, nodes, index, prefer_file):
-    """Scopes to look in, nearest first: lists of headings. The node's own
-    Source file; then for each placed ancestor, the headings inside its
-    section (or, when it sits at the top of a file, inside that file and the
-    files it inputs). None at the end means "anywhere": only when no
-    ancestor has a place."""
-    scopes = []
-    if prefer_file:
-        scopes.append(("file", index.in_files(index.closure(prefer_file))))
-    any_placed = False
-    for ancestor in _ancestors(node, nodes):
-        src = ancestor.get("source")
-        if not src or src.get("missing") or not src.get("line"):
-            continue
-        any_placed = True
-        head = index.containing(src["file"], src["line"]) if src.get("how") != "file" else None
+def _scope(node, nodes, index, declared_file):
+    """The headings a node's title is looked up among, and their name:
+    the node's named file and the files it inputs; else its parent's section
+    (the headings inside the heading that holds the parent's place;
+    the parent's file and the files it inputs when no heading holds it);
+    else, for a node without a placed parent, the document (the headings
+    reached from the main file through \\input, \\include and \\subfile;
+    without a main file, every heading in the sources)."""
+    if declared_file:
+        return index.in_files(index.closure(declared_file)), declared_file
+    parent = nodes.get(node.get("parent") or "")
+    src = parent and parent.get("source")
+    if src and not src.get("missing") and src.get("line"):
+        head = index.containing(src["file"], src["line"])
         if head is not None:
-            scopes.append(("ancestor", index.extent(head)))
-        else:
-            scopes.append(("ancestor", index.in_files(index.closure(src["file"]))))
-    if not any_placed:
-        scopes.append(("anywhere", index.headings))
-    return scopes
+            return index.extent(head), "the section of its parent {}".format(parent["id"])
+        return index.in_files(index.closure(src["file"])), "{}, the file of its parent {}".format(src["file"], parent["id"])
+    return index.document
 
 
-FUZZY = 0.6
-
-
-def heading_place(node, nodes, index, prefer_file=None):
-    """The heading that names this node, or None. -> {file, line, heading,
-    level, match, candidates}.
+def heading_place(node, nodes, index, declared_file=None):
+    """The one heading whose title is the node's title, in the node's scope
+    (`_scope`). -> (place {file, line, heading, level}, None, 1), or
+    (None, reason, n) when n != 1 headings have that title.
 
     The node's title loses its number ("1.1 Motivation" -> "Motivation") and
-    is compared, normalised, with each heading's title and short title: the
-    whole title first (match "exact"), then the parts before " -- " or ": "
-    on either side ("partial"), then, inside the nearest scope only, by
-    shared content words ("fuzzy", Dice >= 0.6; never when the
-    scope is the whole document). Scopes are tried nearest
-    first (see `_scopes`). Ties go to document order.
-    """
+    is compared, normalised (`headings.normalise`: case, markup and
+    punctuation), with each heading's title and short title, whole."""
     keys = headings.title_keys(node.get("title"))
     if not keys:
-        return None
-    for depth, (where, scope) in enumerate(_scopes(node, nodes, index, prefer_file)):
-        scope = [h for h in scope if h["level"] in headings.MATCHED]
-        exact = [h for h in scope if keys[0] in h["keys"]]
-        partial = [h for h in scope if any(k in h["keys"] or k in h["parts"] for k in keys)] if not exact else []
-        group, how = (exact, "exact") if exact else (partial, "partial")
-        scores = {}
-        if not group and depth == 0 and where != "anywhere":
-            for h in scope:
-                best = max(headings.similarity(k, hk) for k in keys for hk in h["keys"] + h["parts"]) \
-                    if h["keys"] else 0.0
-                if best >= FUZZY:
-                    scores[id(h)] = best
-            group, how = [h for h in scope if id(h) in scores], "fuzzy"
-        if not group:
-            continue
-        best = min(group, key=lambda h: (-scores.get(id(h), 0.0), h["order"]))
-        out = {"file": best["file"], "line": best["line"], "heading": best["title"], "level": best["level"],
-               "match": how}
-        if len(group) > 1:
-            out["candidates"] = len(group)
-        return out
-    return None
-
+        return None, "its title is empty", 0
+    scope, where = _scope(node, nodes, index, declared_file)
+    group = [h for h in scope if h["level"] in headings.MATCHED and keys[0] in h["keys"]]
+    if len(group) == 1:
+        best = group[0]
+        return {"file": best["file"], "line": best["line"], "heading": best["title"], "level": best["level"]}, None, 1
+    title = headings.split_title(node.get("title"))
+    if group:
+        return None, "several headings ({}) are titled “{}” in {}".format(
+            ", ".join("{}:{}".format(h["file"], h["line"]) for h in group), title, where), len(group)
+    return None, "no heading is titled “{}” in {}".format(title, where), 0

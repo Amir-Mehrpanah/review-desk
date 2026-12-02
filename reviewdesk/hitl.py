@@ -224,17 +224,24 @@ def parse_json(data):
 
 
 def _derive(item):
-    """`refs` and `pages` (the shape the text format gives) from `where`."""
+    """`refs` and `pages` (the shape the text format gives) from `where`;
+    a lost place gives its file only."""
     item["refs"] = [{"file": w["file"], "lines": [w["lines"]] if w["lines"] else []} for w in item["where"]]
-    pages = [w["page"] for w in item["where"] if w.get("page")]
+    pages = [w["page"] for w in item["where"] if w.get("page") and w.get("how") != "lost"]
     item["pages"] = [min(pages), max(pages)] if pages else None
 
 
 def resolve(data, read_source):
-    """Locate each `where` place that has an anchor in the sources:
-    `read_source(file)` -> text or None. An anchor found verbatim exactly once sets
-    lines to [its line, its line + (last - first)] and `how` to "anchor";
-    otherwise the place keeps its `lines`. -> warnings, one string each."""
+    """Place each `where` place that has an anchor: `read_source(file)` -> text
+    or None. Nothing is searched for beyond the anchor's verbatim text.
+
+    An anchor that occurs exactly once in its file sets lines to [its line,
+    its line + (last - first of the stated lines)] (without stated lines, the
+    anchor's own lines), `how` to "anchor" and `anchor_status` to "found".
+    Otherwise the anchor is lost: `how` is "lost", `anchor_status` says why
+    ("no file", "not found", "ambiguous"), the stated lines move to
+    `stated_lines` (information only) and `lines` is None, so the place is
+    not placed at all. -> warnings, one string each."""
     warnings = []
     for item in data["items"]:
         for place in item.get("where", []):
@@ -242,25 +249,22 @@ def resolve(data, read_source):
                 continue
             short = " ".join(place["anchor"].split())[:60]
             text = read_source(place["file"])
-            fallback = ("; using lines {}-{}".format(*place["lines"]) if place["lines"] else "; no lines given")
-            if text is None:
-                place["anchor_status"] = "no file"
-                warnings.append('item "{}": {} is not among the sources{}'.format(item["id"], place["file"], fallback))
+            hits = anchor_mod.occurrences(text, place["anchor"]) if text is not None else []
+            if len(hits) == 1:
+                first = hits[0][0]
+                span = place["lines"][1] - place["lines"][0] if place["lines"] else hits[0][1] - hits[0][0]
+                place["anchor_status"] = "found"
+                if place["lines"] and place["lines"][0] != first:
+                    place["moved_from"] = place["lines"]
+                place["lines"] = [first, first + span]
+                place["how"] = "anchor"
                 continue
-            hits = anchor_mod.occurrences(text, place["anchor"])
-            if len(hits) != 1:
-                place["anchor_status"] = "not found" if not hits else "ambiguous"
-                warnings.append('item "{}": anchor "{}" {} in {}{}'.format(
-                    item["id"], short, "not found" if not hits else "found {} times".format(len(hits)),
-                    place["file"], fallback))
-                continue
-            first = hits[0][0]
-            span = place["lines"][1] - place["lines"][0] if place["lines"] else hits[0][1] - hits[0][0]
-            place["anchor_status"] = "found"
-            if place["lines"] and place["lines"][0] != first:
-                place["moved_from"] = place["lines"]
-            place["lines"] = [first, first + span]
-            place["how"] = "anchor"
+            place["anchor_status"] = "no file" if text is None else "not found" if not hits else "ambiguous"
+            place["stated_lines"], place["lines"], place["how"] = place["lines"], None, "lost"
+            warnings.append('item "{}": anchor lost: {}'.format(item["id"], (
+                "{} is not among the sources".format(place["file"]) if text is None else
+                'anchor "{}" {} in {}'.format(short, "not found" if not hits else "found {} times".format(len(hits)),
+                                              place["file"]))))
         if "where" in item:
             _derive(item)
     return warnings

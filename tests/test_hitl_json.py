@@ -92,7 +92,7 @@ class AnchorResolveTest(unittest.TestCase):
         rewrapped = INTRO.replace("Explainability methods have", "Explainability\n   methods  have")
         hitl.resolve(data, lambda name: rewrapped if name == "intro.tex" else None)
         place = data["items"][0]["where"][0]
-        self.assertEqual((place["anchor_status"], place["lines"]), ("not found", [3, 4]))
+        self.assertEqual((place["anchor_status"], place["how"], place["lines"]), ("not found", "lost", None))
 
     def test_anchor_sets_the_line_range(self):
         place = self.items["c1-p1"]["where"][0]
@@ -100,14 +100,15 @@ class AnchorResolveTest(unittest.TestCase):
         self.assertEqual((place["how"], place["anchor_status"], place["moved_from"]), ("anchor", "found", [3, 4]))
         self.assertEqual(self.items["c1-p1"]["refs"], [{"file": "intro.tex", "lines": [[6, 7]]}])
 
-    def test_not_found_ambiguous_or_missing_file_reports_and_keeps_lines(self):
-        self.assertEqual(self.items["c1-p2"]["where"][0]["lines"], [8, 8])
-        self.assertEqual(self.items["c1-p2"]["where"][0]["anchor_status"], "not found")
-        self.assertEqual(self.items["c3"]["where"][0]["anchor_status"], "ambiguous")
-        self.assertIsNone(self.items["c3"]["where"][0]["lines"])
-        self.assertEqual(self.items["c4"]["where"][0]["anchor_status"], "no file")
+    def test_not_found_ambiguous_or_missing_file_is_lost_and_its_lines_never_place_it(self):
+        lost = lambda i: {k: v for k, v in self.items[i]["where"][0].items() if k in ("how", "anchor_status", "lines", "stated_lines")}
+        self.assertEqual(lost("c1-p2"), {"how": "lost", "anchor_status": "not found", "lines": None, "stated_lines": [8, 8]})
+        self.assertEqual(lost("c3"), {"how": "lost", "anchor_status": "ambiguous", "lines": None, "stated_lines": None})
+        self.assertEqual(lost("c4"), {"how": "lost", "anchor_status": "no file", "lines": None, "stated_lines": [1, 2]})
+        self.assertEqual(self.items["c4"]["refs"], [{"file": "gone.tex", "lines": []}])
         self.assertEqual(len(self.warnings), 3)
-        self.assertTrue(any('"c1-p2"' in w and "not found" in w and "using lines 8-8" in w for w in self.warnings))
+        self.assertTrue(any('"c1-p2"' in w and "anchor lost" in w and "not found" in w for w in self.warnings))
+        self.assertFalse(any("using lines" in w for w in self.warnings))
         self.assertTrue(any('"c3"' in w and "found 2 times" in w for w in self.warnings))
 
     def test_text_items_are_left_alone(self):

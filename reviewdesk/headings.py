@@ -23,7 +23,6 @@ _INPUT = re.compile(r"\\(input|include|subfile)\s*\{([^{}]+)\}")
 _DROP = re.compile(r"\\(?:label|ref|cref|Cref|eqref|autoref|cite[a-z]*|footnote|index|hspace|vspace)\*?"
                    r"(?:\[[^\]]*\])*\{[^{}]*\}")
 _DEFINING = re.compile(r"(?:\\(?:[gex]?def|let|(?:re)?newcommand\*?|providecommand\*?|DeclareRobustCommand\*?)\s*\{?\s*)$")
-_STOP = frozenset("a an and the of for in on to is it its as by vs with from via what why how our".split())
 
 
 def strip_comments(text):
@@ -78,18 +77,6 @@ def title_keys(title):
         if key and key not in keys:
             keys.append(key)
     return keys
-
-
-def tokens(key):
-    return {t for t in key.split() if t not in _STOP}
-
-
-def similarity(a, b):
-    """Dice coefficient of the content words of two normalised keys."""
-    x, y = tokens(a), tokens(b)
-    if not x or not y:
-        return 0.0
-    return 2.0 * len(x & y) / (len(x) + len(y))
 
 
 def _group(text, pos, opening, closing):
@@ -163,6 +150,7 @@ class Index:
         self._events = {}
         self.files = list(dict.fromkeys(list(files or []) + ([main] if main else [])))
         self.includes = {}                            # file -> files it inputs, in order
+        self.entry = {}                               # file -> the heading in force where it is first input
         self.headings = []
         reached = []
         if main and self._read(main) is not None:
@@ -227,6 +215,8 @@ class Index:
                 if child:
                     if child not in children:
                         children.append(child)
+                    if child not in self.entry:
+                        self.entry[child] = out[-1] if out else None
                     self._walk(child, out, stack, depth + 1)
 
     # -- queries ---------------------------------------------------------------
@@ -248,6 +238,25 @@ class Index:
             if h["line"] <= line:
                 best = h
         return best
+
+    def section_at(self, name, line):
+        """The heading whose section holds `line` of `name` in the document: the
+        last heading of the file at or before the line, else the heading in force
+        where the file is first input (None for neither)."""
+        return self.containing(name, line) or self.entry.get(name)
+
+    def enclosing(self, heading):
+        """The heading whose section holds `heading` (one level up), else None:
+        in document order for a reached heading, in its file for another."""
+        rank = LEVELS[heading["level"]]
+        if heading["reached"]:
+            before = [h for h in self.headings[:heading["order"]] if h["reached"]]
+        else:
+            before = [h for h in self._by_file.get(heading["file"], []) if h["line"] < heading["line"]]
+        for h in reversed(before):
+            if LEVELS[h["level"]] < rank:
+                return h
+        return None
 
     def extent(self, heading):
         """The headings inside `heading`'s section, in document order."""
