@@ -170,10 +170,6 @@ def find_file(roots):
     return None
 
 
-def _norm(text):
-    return " ".join(str(text or "").split())
-
-
 def _source_name(name, files, project_root, latex_root):
     """A record's file (relative to the project root, or to the LaTeX root) ->
     the path among the bundle's sources, or None."""
@@ -188,13 +184,35 @@ def _source_name(name, files, project_root, latex_root):
 
 
 def _paragraph(lines, line):
-    """The text of the paragraph (blank-line delimited) holding 1-based `line`."""
+    """The paragraph (blank-line delimited) holding 1-based `line` -> (its text, the
+    0-based index of its first line)."""
     lo = hi = line - 1
     while lo > 0 and lines[lo - 1].strip():
         lo -= 1
     while hi + 1 < len(lines) and lines[hi + 1].strip():
         hi += 1
-    return "\n".join(lines[lo:hi + 1])
+    return "\n".join(lines[lo:hi + 1]), lo
+
+
+def _claim_spans(lines, line, claim):
+    """Every place of `claim` in the paragraph holding 1-based `line`, whitespace runs
+    matching any whitespace run (the claim is in the paragraph with whitespace collapsed): [[start, end]],
+    each {"line" (1-based), "ch" (UTF-16 units, the editor's columns)}. The record's
+    claim is unchanged while one of them is; none: the claim changed."""
+    words = str(claim or "").split()
+    if not words:
+        return []
+    text, lo = _paragraph(lines, line)
+    starts, at = [], 0
+    for row in text.split("\n"):
+        starts.append(at)
+        at += len(row) + 1
+
+    def pos(offset):
+        row = max(i for i, s in enumerate(starts) if s <= offset)
+        return {"line": lo + row + 1, "ch": len(text[starts[row]:offset].encode("utf-16-le")) // 2}
+    pattern = re.compile(r"\s+".join(re.escape(w) for w in words))
+    return [[pos(m.start()), pos(m.end())] for m in pattern.finditer(text)]
 
 
 def _keys(match):
@@ -264,9 +282,10 @@ def find_cite(record, text, against="build"):
             c = inside[0]
             out = _placed("a", c, key)
             out["anchor_status"] = "found" if c["line"] == int(record.get("line") or 0) else "moved"
-            claim = _norm(record.get("claim"))
-            if claim and claim not in _norm(_paragraph(text.split("\n"), c["line"])):
-                out.update(stale=True, stale_reason="claim changed since the check")
+            if str(record.get("claim") or "").split():
+                out["claim_spans"] = _claim_spans(text.split("\n"), c["line"], record.get("claim"))
+                if not out["claim_spans"]:
+                    out.update(stale=True, stale_reason="claim changed since the check")
             return out
     status = "ambiguous" if len(hits) > 1 else "no cite in anchor" if hits else "not found"
     holding = [c for c in cites if key in c["keys"]]
@@ -292,6 +311,7 @@ def locate(record, text):
     out = find_cite(record, text)
     out.pop("from")
     out.pop("ch")
+    out.pop("claim_spans", None)
     if out["cite"] is None:
         out.pop("cite")
     return out
@@ -299,12 +319,15 @@ def locate(record, text):
 
 def editor_place(record, text, sha):
     """Where the editor draws `record`'s icon in `text`, the file as it is on disk
-    now (blob id `sha`): {"sha", "rule", "line" (1-based), "from", "ch", "stale",
-    "stale_reason"}, line and ch None for rule c. The page draws it only while its
+    now (blob id `sha`): {"sha", "rule", "line" (1-based), "from", "ch", "key_index" (the
+    key's place in the \\cite's key list), "claim_spans"
+    (rule a: _claim_spans, where the claim stands; the page tells while the text is
+    edited whether it still does), "stale", "stale_reason"}, line and ch None for rule c. The page draws it only while its
     copy of the file is exactly that blob."""
     out = find_cite(record, text, "disk")
     return {"sha": sha, "rule": out["rule"], "line": out["line"], "from": out["from"], "ch": out["ch"],
-            "stale": out["stale"], "stale_reason": out["stale_reason"]}
+            "key_index": out["cite"]["key_index"] if out["cite"] else None,
+            "claim_spans": out.get("claim_spans", []), "stale": out["stale"], "stale_reason": out["stale_reason"]}
 
 
 def pdf_reason(c, editor):

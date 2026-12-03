@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkPlacement } from './grounding_place.mjs';
-import { checkEditKeepsIcons } from './grounding_edit.mjs';
+import { checkEditKeepsIcons, checkUnsavedKeepsOthers } from './grounding_edit.mjs';
 
 const args = {};
 for (let i = 2; i < process.argv.length; i += 2) args[process.argv[i].replace(/^--/, '')] = process.argv[i + 1];
@@ -1020,6 +1020,8 @@ try {
     }
     // editing near and inside a \cite in the editor: its icon stays, or goes until the save is placed
     await checkEditKeepsIcons(page, g.file, gdata.citations.find((c) => c.file === g.file).key, check);
+    // unsaved edits: an icon goes only when its own \cite is edited, also across a switch to another file
+    if (g.real) await checkUnsavedKeepsOthers(page, g.real.file, g.real.key, g.file, check);
     // every icon at the top right of its own label: a key cited twice on a page and on a line,
     // a key list, a \cite at the end of a rendered line and at the start of a source line
     const placed = await checkPlacement(page);

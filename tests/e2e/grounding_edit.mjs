@@ -1,8 +1,8 @@
 // Editing near and inside a citation keeps the editor's grounding icons exact (used by run.mjs):
 // typing away from a \cite leaves its icon drawn the whole time (sampled every 10 ms: during
 // the 300 ms debounce, after the save and before the live poll brings the new blob's places,
-// and after); typing inside a \cite removes its icon at once, and the icon is back at that
-// \cite once the saved text is placed. Each edit is undone in the editor and saved again.
+// and after); a character typed into a \cite's key turns its icon "not checked" at once, and
+// the server's item of the new key is at that \cite once the saved text is placed. Each edit is undone in the editor and saved again.
 
 // file: a file with a grounded record (`key`) placed in the editor; check(name, ok, detail)
 export async function checkEditKeepsIcons(page, file, key, check) {
@@ -68,22 +68,135 @@ export async function checkEditKeepsIcons(page, file, key, check) {
   await save();
   await placed('checked');
 
-  // 2. a space typed inside the \cite's braces (the key unchanged, the record's anchor not): its icon
-  // goes at once and is back after the save is placed, now "not checked" (the text changed)
-  await typeAt(where.line, where.brace + 1, ' ');
-  const gone = await state();
+  // 2. a character typed into the \cite's key (another key): its icon is "not checked" at once,
+  // and after the save the server's "not checked" item of the new key is right after that \cite
+  const xsel = `.CodeMirror .gr-mark[data-key="x${key}"]`;
+  const xstate = () => page.evaluate((sel) => { const el = document.querySelector(sel); return el && { shown: !!el.offsetParent, state: el.dataset.state }; }, xsel);
+  await typeAt(where.line, where.brace + 1, 'x');
+  const grey = await xstate();
+  const greyOld = await state();
   await page.waitForTimeout(400);
-  const goneDebounce = await state();
+  const greyDebounce = await xstate();
   await save();
-  const goneBeforePoll = await state();
-  const back = await placed('unchecked');
+  const back = await page.waitForFunction(([f, sel]) => {
+    const { S, grounding } = window.reviewDesk, e = S.docs.get(f), el = document.querySelector(sel);
+    return !e.dirty && grounding.placedFor(f, e.sha) && !!el && el.dataset.state === 'unchecked' && el.dataset.unsaved === 'false';
+  }, [file, xsel], { timeout: 15000 }).then(() => true, () => false);
   const at = await page.evaluate((key) => { const { cm } = window.reviewDesk;
-    const m = cm.getAllMarks().find((x) => x.replacedWith && x.replacedWith.dataset.key === key); const p = m && m.find();
+    const m = cm.getAllMarks().find((x) => x.replacedWith && x.replacedWith.dataset.key === 'x' + key); const p = m && m.find();
     return p && cm.getRange({ line: p.line, ch: 0 }, p); }, key);
-  check('grounding edit: typing inside a \\cite removes its icon until the saved text is placed, then it is back right after that \\cite',
-    !gone.shown && !goneDebounce.shown && !goneBeforePoll.shown && !goneBeforePoll.placed && back && !!at && at.endsWith(`\\cite{ ${key}}`),
-    JSON.stringify({ gone, goneDebounce, goneBeforePoll, back, at }));
+  check('grounding edit: a key changed inside a \\cite turns its icon "not checked" at once, and after the save the new key\'s "not checked" icon is right after that \\cite',
+    !!grey && grey.shown && grey.state === 'unchecked' && !greyOld.shown && !!greyDebounce && greyDebounce.state === 'unchecked' &&
+    back && !!at && at.endsWith(`\\cite{x${key}}`), JSON.stringify({ grey, greyOld, greyDebounce, back, at }));
   await removeAt(where.line, where.brace + 1, 1);
   await save();
   check('grounding edit: both edits undone and saved: the verdict icon is back', await placed('checked'), '');
+}
+
+// While the text has unsaved edits each icon shows its citation's state as the text reads now
+// (used by run.mjs); each state held past the 300 ms redraw and a grounding reload (the live
+// poll's): (a) a sentence replaced in another paragraph than the record's \cite: every icon as
+// before; (c) only a line break and spaces added in the record's claim: its verdict kept; (b) a
+// word of its claim replaced: "not checked", and the word back: the verdict again; (d) its key
+// changed to a placeholder key: the placeholder icon; (e) to another key: "not checked"; the
+// other icons never change; (f) another file shown and this one again: the icons as they were;
+// (g) the saved text back: every icon at the server's places, as at the start.
+// file: a file with a grounded record (`key`, its claim starting at the start of its \cite's
+// line) and an earlier paragraph with a line that starts with a sentence without a \cite;
+// other: another source file
+export async function checkUnsavedKeepsOthers(page, file, key, other, check) {
+  const list = () => page.evaluate(() => window.reviewDesk.cm.getAllMarks()
+    .filter((m) => m.type === 'bookmark' && m.replacedWith && m.replacedWith.classList.contains('gr-mark'))
+    .map((m) => { const p = m.find(), d = m.replacedWith.dataset;
+      return { key: d.key, state: d.state, verdict: d.verdict, line: p.line, ch: p.ch, shown: !!m.replacedWith.offsetParent }; }));
+  const kinds = (marks, but) => marks.filter((m) => m.key !== but).map((m) => `${m.key}|${m.state}|${m.verdict}|${m.shown}`).sort().join();
+  const settle = async () => {    // past the 300 ms redraw, then the reload the live poll makes
+    await page.waitForTimeout(400);
+    await page.evaluate(() => window.reviewDesk.grounding.load(window.reviewDesk.S.project));
+    await page.waitForTimeout(300);
+    const dirty = await page.evaluate(() => { const { S } = window.reviewDesk; return !!S.docs.get(S.current).dirty; });
+    return { dirty, marks: await list() };
+  };
+  const edit = (from, to, text) => page.evaluate(([from, to, text]) => {
+    const { cm } = window.reviewDesk; cm.focus(); cm.setSelection(from, to); cm.replaceSelection(text, 'end', '+input');
+  }, [from, to, text]);
+  const citeOf = (k) => page.evaluate((k) => {   // the \cite of the icon of key k: its line, the key's columns
+    const { cm } = window.reviewDesk;
+    const m = cm.getAllMarks().find((x) => x.type === 'bookmark' && x.replacedWith && x.replacedWith.dataset.key === k);
+    const p = m.find(), brace = cm.getLine(p.line).lastIndexOf('{', p.ch);
+    return { line: p.line, from: brace + 1, to: p.ch - 1 };
+  }, k);
+  await page.evaluate((f) => window.reviewDesk.openFile(f), file);
+  await page.waitForFunction(([f, key]) => window.reviewDesk.S.current === f &&
+    !!document.querySelector(`.CodeMirror .gr-mark[data-key="${key}"][data-state="checked"]`), [file, key], { timeout: 15000 });
+  const before = await list();
+  const own = before.find((m) => m.key === key && m.state === 'checked');
+  const where = await page.evaluate((line) => {
+    const { cm } = window.reviewDesk;
+    let away = -1;   // a line of an earlier paragraph (a blank line between) that starts with a sentence without a \cite
+    for (let l = line - 1, gap = false; l >= 0 && away < 0; l--) {
+      const t = cm.getLine(l);
+      if (!t.trim()) gap = true;
+      else if (gap && /^[A-Z][^\\.]*\.\s/.test(t)) away = l;
+    }
+    const text = cm.getLine(line);
+    const word = text.indexOf(' '), end = text.indexOf(' ', word + 1);   // the first space, the claim's second word
+    return { away, sentence: away < 0 ? 0 : cm.getLine(away).indexOf('.') + 1, word, second: text.slice(word + 1, end) };
+  }, own.line);
+  if (where.away < 0 || where.word < 0 || !where.second) { check('grounding unsaved: a paragraph before the record\'s with a sentence to edit', false, JSON.stringify(where)); return; }
+  const mine = (r) => r.marks.filter((m) => m.line === own.line);
+  const others = kinds(before, key);
+  const log = (r) => JSON.stringify({ dirty: r.dirty, mine: mine(r), n: r.marks.length });
+
+  // (a) a sentence replaced in another paragraph
+  await edit({ line: where.away, ch: 0 }, { line: where.away, ch: where.sentence }, 'A sentence rewritten in the editor, not saved.');
+  const a = await settle();
+  check('grounding unsaved (a): a sentence replaced in another paragraph leaves every icon as it was',
+    a.dirty && kinds(a.marks) === kinds(before), log(a));
+  // (c) only a line break and spaces added in the record's claim (after its first word)
+  await edit({ line: own.line, ch: where.word }, { line: own.line, ch: where.word + 1 }, '\n   ');
+  const c = await settle();
+  const ownC = c.marks.find((m) => m.key === key);
+  check('grounding unsaved (c): only a line break and spaces added in the record\'s claim keep its verdict',
+    c.dirty && !!ownC && ownC.state === 'checked' && ownC.shown && kinds(c.marks, key) === others, log(c));
+  // undo (c): the claim's line as it was (the record's line again)
+  await edit({ line: own.line, ch: where.word }, { line: own.line + 1, ch: 3 }, ' ');
+  // (b) a word of the record's claim (its second) replaced, then back
+  const w = where.word + 1;
+  await edit({ line: own.line, ch: w }, { line: own.line, ch: w + where.second.length }, 'reworded');
+  const b = await settle();
+  const ownB = b.marks.find((m) => m.key === key);
+  await edit({ line: own.line, ch: w }, { line: own.line, ch: w + 'reworded'.length }, where.second);
+  const b2 = await settle();
+  const ownB2 = b2.marks.find((m) => m.key === key);
+  check('grounding unsaved (b): a word of the record\'s claim replaced turns its icon "not checked"; the word back, its verdict again',
+    b.dirty && !!ownB && ownB.state === 'unchecked' && ownB.shown && kinds(b.marks, key) === others &&
+    !!ownB2 && ownB2.state === 'checked' && kinds(b2.marks, key) === others, JSON.stringify({ b: log(b), b2: log(b2) }));
+  // (d) the key changed to a placeholder key
+  let cite = await citeOf(key);
+  await edit({ line: cite.line, ch: cite.from }, { line: cite.line, ch: cite.to }, 'todo-e2e');
+  const d = await settle();
+  const ownD = d.marks.find((m) => m.key === 'todo-e2e');
+  check('grounding unsaved (d): the key changed to a placeholder key shows the placeholder icon',
+    d.dirty && !!ownD && ownD.state === 'placeholder' && ownD.shown && !d.marks.some((m) => m.key === key) && kinds(d.marks, 'todo-e2e') === others, log(d));
+  // (e) the key changed to another key
+  cite = await citeOf('todo-e2e');
+  await edit({ line: cite.line, ch: cite.from }, { line: cite.line, ch: cite.to }, 'other99');
+  const e = await settle();
+  const ownE = e.marks.find((m) => m.key === 'other99');
+  check('grounding unsaved (e): the key changed to another key shows "not checked"',
+    e.dirty && !!ownE && ownE.state === 'unchecked' && ownE.shown && kinds(e.marks, 'other99') === others, log(e));
+  // (f) another file shown, then this one again
+  const kept = await list();
+  await page.evaluate((f) => window.reviewDesk.openFile(f), other);
+  await page.waitForTimeout(400);
+  await page.evaluate((f) => window.reviewDesk.openFile(f), file);
+  const f = await settle();
+  check('grounding unsaved (f): another file shown and this one again keeps its icons as they were',
+    f.dirty && JSON.stringify(f.marks) === JSON.stringify(kept), log(f));
+  // (g) the saved text back: not dirty, every icon at the server's places
+  await page.evaluate((f) => { const { cm, S } = window.reviewDesk; cm.setValue(S.docs.get(f).saved); }, file);
+  const g = await settle();
+  check('grounding unsaved (g): the saved text back: every icon at the server\'s places, as at the start',
+    !g.dirty && JSON.stringify(g.marks) === JSON.stringify(before), log(g));
 }

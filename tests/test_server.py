@@ -465,7 +465,8 @@ class LiveGroundingTest(unittest.TestCase):
         self.assertEqual(c["stale_reason"],   # placed on disk, not in the build's source: the PDF is older
                          "Not in the current PDF: it was built before this citation was added. Rebuild to place it.")
         self.assertEqual(c["editor"], {"sha": live["files"]["sec/intro.tex"], "rule": "b", "line": 5,
-                                       "from": len("Second paragraph~"), "ch": len("Second paragraph~\\cite{k}"), "stale": True,
+                                       "from": len("Second paragraph~"), "ch": len("Second paragraph~\\cite{k}"),
+                                       "key_index": 0, "claim_spans": [], "stale": True,
                                        "stale_reason": "the sentence changed since the check"})
         with open(intro, "w") as handle:
             handle.write(helpers.INTRO + "Third~\\cite{k}.\n\nFourth~\\cite{k}.\n")

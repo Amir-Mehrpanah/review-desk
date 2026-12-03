@@ -10,10 +10,12 @@
 // - Editor: a CodeMirror bookmark widget at the record's `editor` place (the server's,
 //   in the file on disk), right after its \cite. Nothing is searched for here. While
 //   the editor's text is not the blob placed (unsaved edits, or saved and the new
-//   placements not yet polled) the bookmarks drawn stay: CodeMirror moves them with the
-//   text. An edit whose changed range touches a \cite's own span (the server's columns
-//   `from`..`ch`, carried along with the bookmark) drops that \cite's icons until the
-//   placements of the saved text arrive.
+//   placements not yet polled) the icons drawn stay and move with the text, and each
+//   shows its citation's state as the text reads now (restate): its \cite (the server's
+//   columns `from`..`ch`) and the record's claim (the server's `claim_spans`) are tracked
+//   as text marks and compared with all whitespace removed; a key changed to a
+//   placeholder shows "placeholder", to another key or the claim's words changed "not
+//   checked". Each open file (CodeMirror doc) keeps its own icons while another is shown.
 // Both places follow grounding.py's find_cite rules; a record with no place has no icon.
 // Green shield grounded, yellow warning partial, red danger ungrounded or unavailable,
 // drawn only where the record grounds the text as it reads now (rule a, claim unchanged).
@@ -56,6 +58,9 @@ const PATHS = {
   redo: '<path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" ' +
         'd="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5"/>',
 };
+// a whole \cite command (grounding.py's CITE); its group 1 the key list
+const CITE = /^\\[A-Za-z]*cite[A-Za-z]*\*?(?:\s*\[[^\]]*\]){0,2}\s*\{([^}]*)\}$/;
+const squeeze = (text) => text.replace(/\s+/g, '');
 const svg = (kind) => `<svg viewBox="0 0 24 24" width="100%" height="100%" aria-hidden="true" focusable="false">${PATHS[kind]}</svg>`;
 
 // app: {cm, pdf, S, api, redo(record) -> promise, openThread(id)}
@@ -64,8 +69,8 @@ export class Grounding {
     this.app = app;
     this.cites = [];
     this.unchecked = { pdf: [], editor: [] };
-    this.marks = [];            // the editor's bookmarks: {bm (bookmark), len (its \cite's length)}
-    this.marksDoc = null;       // the CodeMirror doc they are in
+    this.marks = new WeakMap(); // per CodeMirror doc, its icons: [{item, shows, bm (bookmark), cite, claims (text marks), ...}]
+    this.watched = new WeakSet(); // the docs whose change event runs restate
     this.pageSeq = new Map();   // per page, the latest drawPage (it awaits the page's links)
     this.on = true;
     try { this.on = localStorage.getItem(KEY) !== 'off'; } catch (e) { /* storage blocked: shown */ }
@@ -82,7 +87,6 @@ export class Grounding {
     document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && !this.pop.hidden) this.hidePop(); });
     const { cm, pdf } = app;
     cm.on('swapDoc', () => this.drawEditor());
-    cm.on('beforeChange', (_, ch) => this.dropTouched(ch));
     cm.on('changes', () => { clearTimeout(this.editTimer); this.editTimer = setTimeout(() => this.drawEditor(), 300); });
     pdf.bus.on('textlayerrendered', (e) => this.drawPage(e.pageNumber));
     pdf.bus.on('pagerendered', (e) => this.drawPage(e.pageNumber));
@@ -119,7 +123,7 @@ export class Grounding {
       : `${v.label.toLowerCase()}${c.accepted ? ' (accepted by ' + c.accepted.by + ')' : ''}`;
     const el = h(tag, { class: `gr-mark gr-${c.state || c.verdict}`, tabindex: '0', 'aria-label': `Citation ${c.key}: ${label}`,
       dataset: { id: c.state ? c.ident : (c.id || ''), key: c.key, state: c.state || 'checked', verdict: c.state ? '' : c.verdict,
-        stale: c.state && c.previous ? 'true' : 'false' }, ...extra });
+        stale: c.state && c.previous ? 'true' : 'false', unsaved: c.unsaved ? 'true' : 'false' }, ...extra });
     if (tag === 'button') el.type = 'button';
     el.innerHTML = svg(v.icon);
     el.addEventListener('mouseenter', () => {
@@ -219,6 +223,7 @@ export class Grounding {
   // "Ground this citation" / "Suggest citations" for an unchecked item: a Claude chat on
   // exactly its \cite (the server checks that the file on disk is the text it was found in)
   askButton(c) {
+    if (c.unsaved) return h('p', { class: 'muted' }, 'The text has unsaved edits: save it, then ask Claude about this citation.');
     const pending = this.pendingRedo(c);
     const suggest = c.state === 'placeholder';
     const label = pending ? `${suggest ? 'Suggestions' : 'Grounding'} ${pending.request.state === 'working' ? 'in progress' : 'queued'}: open thread`
@@ -286,29 +291,57 @@ export class Grounding {
   // blob, no unsaved edits); no place (rule c) or another text: no icon. A record shows its
   // verdict only where it grounds the text as it reads now (rule a, not stale); the
   // unchecked items of the file on disk (the earlier records among them) show "not checked".
-  // While the editor's text is not the blob placed (unsaved edits, or saved and the
-  // server's places still for the earlier blob) the bookmarks drawn stay where CodeMirror
-  // moved them (dropTouched removes those whose \cite an edit changed).
+  // The icons are kept per CodeMirror doc (one per open file): a doc keeps its own when
+  // another file is shown and has them again when it is shown again. While a doc's text is
+  // not the blob placed (unsaved edits, or saved and the server's places still for the
+  // earlier blob) the icons drawn in it stay where CodeMirror moved them, each showing its
+  // state in the edited text (restate).
   drawEditor() {
     const { cm, S } = this.app;
-    const entry = this.on && S.current && S.docs.get(S.current);
-    const doc = entry && cm.getDoc() === entry.doc ? entry.doc : null;
-    const placed = doc && !entry.dirty && this.placedFor(S.current, entry.sha);
-    if (doc && doc === this.marksDoc && !placed) return;
+    const doc = cm.getDoc();
+    const entry = S.current && S.docs.get(S.current);
+    const shown = this.on && !!entry && entry.doc === doc;
+    const placed = shown && !entry.dirty && this.placedFor(S.current, entry.sha);
+    if (shown && !placed && this.marks.has(doc)) return;
     cm.operation(() => {
-      for (const m of this.marks) m.bm.clear();
-      this.marks = [];
-      this.marksDoc = doc;
+      for (const m of this.marks.get(doc) || []) this.unmark(m);
+      this.marks.delete(doc);
+      if (!shown) return;
+      if (!this.watched.has(doc)) {        // the doc's own event: also its changes while another file is shown
+        this.watched.add(doc);
+        doc.on('change', (d) => this.restate(d));
+      }
+      const marks = [];
+      this.marks.set(doc, marks);
       if (!placed) return;
-      const mark = (item, place) => this.marks.push({ len: place.ch - place.from,
-        bm: cm.setBookmark({ line: place.line - 1, ch: place.ch }, { widget: this.icon(item, 'span', { role: 'img' }), insertLeft: true }) });
+      // the \cite (its columns from..ch) and, for a record, every span of its claim
+      // (claim_spans, the server's claim check), tracked by CodeMirror as the text is edited
+      const mark = (item, place, keyIndex, spans) => {
+        const line = place.line - 1;
+        const cite = doc.markText({ line, ch: place.from }, { line, ch: place.ch });
+        const claims = (spans || []).map(([a, b]) => doc.markText({ line: a.line - 1, ch: a.ch }, { line: b.line - 1, ch: b.ch }));
+        const m = { item, keyIndex, cite, citeText: squeeze(doc.getRange(cite.find().from, cite.find().to)),
+                    claims, claimTexts: claims.map((c) => squeeze(doc.getRange(c.find().from, c.find().to))), shows: item };
+        m.bm = this.bookmark(doc, m);
+        marks.push(m);
+      };
       for (const c of this.cites) {
         const e = c.editor;
         if (c.file !== S.current || !e || e.line == null || e.sha !== entry.sha || e.rule !== 'a' || e.stale) continue;
-        mark(c, e);
+        mark(c, e, e.key_index, e.claim_spans);
       }
-      for (const u of this.unchecked.editor || []) if (u.file === S.current && u.sha === entry.sha) mark(u, u);
+      for (const u of this.unchecked.editor || []) if (u.file === S.current && u.sha === entry.sha) mark(u, u, u.cite.key_index, []);
     });
+  }
+
+  bookmark(doc, m) {
+    return doc.setBookmark(m.cite.find().to, { widget: this.icon(m.shows, 'span', { role: 'img' }) });
+  }
+
+  unmark(m) {
+    m.bm.clear();
+    m.cite.clear();
+    for (const c of m.claims) c.clear();
   }
 
   // whether every editor place of `file` the server sent is for blob `sha` (none: trivially)
@@ -318,20 +351,42 @@ export class Grounding {
     return true;
   }
 
-  // CodeMirror's beforeChange (change.from..to in the text before it): every bookmark
-  // whose \cite span (a \cite is one line; its text unchanged while the bookmark lives,
-  // so it is the `len` columns before the bookmark) touches the changed range is removed.
-  dropTouched(change) {
-    if (!this.marks.length || this.app.cm.getDoc() !== this.marksDoc) return;
-    const cmp = (a, b) => a.line - b.line || a.ch - b.ch;
-    this.marks = this.marks.filter((m) => {
-      const end = m.bm.find();
-      if (!end) return false;
-      const start = { line: end.line, ch: end.ch - m.len };
-      if (cmp(change.from, end) > 0 || cmp(change.to, start) < 0) return true;
-      m.bm.clear();
-      return false;
-    });
+  // After a change to `doc`, each icon shows its citation's state in the text as it reads
+  // now (texts compared with all whitespace removed):
+  // - its \cite deleted: no icon;
+  // - its key changed: the new key a placeholder (todo...): "placeholder", else "not checked";
+  // - else a record whose claim (no span of it) is no longer as checked: "not checked";
+  // - else as drawn. Edits elsewhere change nothing.
+  restate(doc) {
+    const marks = this.marks.get(doc);
+    if (!marks || !marks.length) return;
+    this.marks.set(doc, marks.filter((m) => {
+      const at = m.cite.find();
+      if (!at) { this.unmark(m); return false; }
+      const now = this.stateOf(m, doc.getRange(at.from, at.to), doc);
+      if (now.state !== m.shows.state || now.key !== m.shows.key) {
+        m.shows = now;
+        m.bm.clear();
+        m.bm = this.bookmark(doc, m);
+      }
+      return true;
+    }));
+  }
+
+  stateOf(m, citeText, doc) {
+    const it = m.item;
+    if (squeeze(citeText) !== m.citeText) {
+      const match = CITE.exec(citeText);
+      const key = match ? match[1].split(',').map((k) => k.trim()).filter(Boolean)[m.keyIndex] : null;
+      if (key !== it.key) {
+        return { state: key && /^todo/i.test(key) ? 'placeholder' : 'unchecked', key: key || it.key, file: it.file,
+                 unsaved: true };
+      }
+    }
+    if (m.claims.length && !m.claims.some((c, i) => { const r = c.find(); return r && squeeze(doc.getRange(r.from, r.to)) === m.claimTexts[i]; })) {
+      return { state: 'unchecked', key: it.key, file: it.file, unsaved: true, previous: it };
+    }
+    return it;
   }
 
   // ---- PDF ----

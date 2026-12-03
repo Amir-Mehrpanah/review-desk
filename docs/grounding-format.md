@@ -82,9 +82,13 @@ Each side is placed in its own text by the same rules; lines are never mapped be
 The editor: the file as it is on disk now (the text the editor shows); the server sends the
 line and column after the `\cite` with the file's blob id, and the page draws the icon there
 only while its copy is exactly that blob (no unsaved edits). While it is not (unsaved edits, or
-saved and the new blob's places not yet polled) the icons drawn stay and move with the text;
-an edit touching a `\cite`'s own columns (`from`..`ch`) removes that `\cite`'s icons until the
-saved text is placed. The PDF: the bundle's copy of the
+saved and the new blob's places not yet polled) the icons drawn stay and move with the text,
+each showing the state of its `\cite` in the edited text, compared with all whitespace removed:
+the `\cite` deleted, no icon; its key (`key_index` in the list) changed to a placeholder key,
+the placeholder icon, to another key, "not checked"; a record whose claim no longer reads as
+checked (none of the server's `claim_spans`, the places of the claim in the paragraph that the
+stale check finds, reads as it did), "not checked"; otherwise unchanged. Edits elsewhere
+change no icon. The PDF: the bundle's copy of the
 sources (the PDF's own text). Each build marks every `\cite` in its copy of the sources
 (`reviewdesk/citemarks.py`) and TeX records where the label ends (a zero-size PDF annotation,
 exact under rotation and scaling); publish checks every mark against the PDF's word boxes,

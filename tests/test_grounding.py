@@ -112,6 +112,18 @@ class LoadTest(unittest.TestCase):
         self.assertFalse(c["stale"])
         self.assertEqual(c["line"], 3)
 
+    def test_the_editor_place_has_the_claim_spans(self):
+        """editor_place: the places of the claim in the paragraph (whitespace runs match any
+        whitespace run), in the editor's lines and UTF-16 columns, and the key's place in its list."""
+        text = INTRO.replace("found by their", "found by\n  their")
+        e = grounding.editor_place(record(), text, "s")
+        self.assertEqual((e["rule"], e["stale"], e["key_index"]), ("a", False, 0))
+        self.assertEqual(e["claim_spans"], [[{"line": 2, "ch": 0}, {"line": 3, "ch": len("  their content~\\cite{lap19}.")}]])
+        e = grounding.editor_place(record(), INTRO.replace("Faults are found", "Faults are located"), "s")
+        self.assertEqual((e["claim_spans"], e["stale"], e["stale_reason"]), ([], True, "claim changed since the check"))
+        e = grounding.editor_place(record(claim="Two at once", anchor="and~\\cite{b2,lap19}", line=3), INTRO, "s")
+        self.assertEqual((e["key_index"], e["claim_spans"]), (1, [[{"line": 3, "ch": 0}, {"line": 3, "ch": len("Two at once")}]]))
+
     def test_unknown_verdict_and_incomplete_records(self):
         data = self.load([record(verdict="maybe"), {"file": "sec/intro.tex"}, "junk"])
         self.assertEqual([c["verdict"] for c in data["citations"]], ["unavailable"])
