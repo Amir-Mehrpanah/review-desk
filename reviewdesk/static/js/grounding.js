@@ -8,7 +8,12 @@
 //   baseline; a key list's icons side by side. No `at` (a prebuilt PDF, the record not
 //   placed in the PDF's sources): no PDF icon.
 // - Editor: a CodeMirror bookmark widget at the record's `editor` place (the server's,
-//   in the file on disk), right after its \cite. Nothing is searched for here.
+//   in the file on disk), right after its \cite. Nothing is searched for here. While
+//   the editor's text is not the blob placed (unsaved edits, or saved and the new
+//   placements not yet polled) the bookmarks drawn stay: CodeMirror moves them with the
+//   text. An edit whose changed range touches a \cite's own span (the server's columns
+//   `from`..`ch`, carried along with the bookmark) drops that \cite's icons until the
+//   placements of the saved text arrive.
 // Both places follow grounding.py's find_cite rules; a record with no place has no icon.
 // Green shield grounded, yellow warning partial, red danger ungrounded or unavailable,
 // drawn only where the record grounds the text as it reads now (rule a, claim unchanged).
@@ -59,7 +64,8 @@ export class Grounding {
     this.app = app;
     this.cites = [];
     this.unchecked = { pdf: [], editor: [] };
-    this.marks = [];            // the editor's bookmarks
+    this.marks = [];            // the editor's bookmarks: {bm (bookmark), len (its \cite's length)}
+    this.marksDoc = null;       // the CodeMirror doc they are in
     this.pageSeq = new Map();   // per page, the latest drawPage (it awaits the page's links)
     this.on = true;
     try { this.on = localStorage.getItem(KEY) !== 'off'; } catch (e) { /* storage blocked: shown */ }
@@ -76,6 +82,7 @@ export class Grounding {
     document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && !this.pop.hidden) this.hidePop(); });
     const { cm, pdf } = app;
     cm.on('swapDoc', () => this.drawEditor());
+    cm.on('beforeChange', (_, ch) => this.dropTouched(ch));
     cm.on('changes', () => { clearTimeout(this.editTimer); this.editTimer = setTimeout(() => this.drawEditor(), 300); });
     pdf.bus.on('textlayerrendered', (e) => this.drawPage(e.pageNumber));
     pdf.bus.on('pagerendered', (e) => this.drawPage(e.pageNumber));
@@ -279,22 +286,52 @@ export class Grounding {
   // blob, no unsaved edits); no place (rule c) or another text: no icon. A record shows its
   // verdict only where it grounds the text as it reads now (rule a, not stale); the
   // unchecked items of the file on disk (the earlier records among them) show "not checked".
+  // While the editor's text is not the blob placed (unsaved edits, or saved and the
+  // server's places still for the earlier blob) the bookmarks drawn stay where CodeMirror
+  // moved them (dropTouched removes those whose \cite an edit changed).
   drawEditor() {
     const { cm, S } = this.app;
-    for (const m of this.marks) m.clear();
-    this.marks = [];
-    if (!this.on || !S.current) return;
-    const entry = S.docs.get(S.current);
-    if (!entry || entry.dirty || cm.getDoc() !== entry.doc) return;
-    for (const c of this.cites) {
-      const e = c.editor;
-      if (c.file !== S.current || !e || e.line == null || e.sha !== entry.sha || e.rule !== 'a' || e.stale) continue;
-      this.marks.push(cm.setBookmark({ line: e.line - 1, ch: e.ch }, { widget: this.icon(c, 'span', { role: 'img' }), insertLeft: true }));
-    }
-    for (const u of this.unchecked.editor || []) {
-      if (u.file !== S.current || u.sha !== entry.sha) continue;
-      this.marks.push(cm.setBookmark({ line: u.line - 1, ch: u.ch }, { widget: this.icon(u, 'span', { role: 'img' }), insertLeft: true }));
-    }
+    const entry = this.on && S.current && S.docs.get(S.current);
+    const doc = entry && cm.getDoc() === entry.doc ? entry.doc : null;
+    const placed = doc && !entry.dirty && this.placedFor(S.current, entry.sha);
+    if (doc && doc === this.marksDoc && !placed) return;
+    cm.operation(() => {
+      for (const m of this.marks) m.bm.clear();
+      this.marks = [];
+      this.marksDoc = doc;
+      if (!placed) return;
+      const mark = (item, place) => this.marks.push({ len: place.ch - place.from,
+        bm: cm.setBookmark({ line: place.line - 1, ch: place.ch }, { widget: this.icon(item, 'span', { role: 'img' }), insertLeft: true }) });
+      for (const c of this.cites) {
+        const e = c.editor;
+        if (c.file !== S.current || !e || e.line == null || e.sha !== entry.sha || e.rule !== 'a' || e.stale) continue;
+        mark(c, e);
+      }
+      for (const u of this.unchecked.editor || []) if (u.file === S.current && u.sha === entry.sha) mark(u, u);
+    });
+  }
+
+  // whether every editor place of `file` the server sent is for blob `sha` (none: trivially)
+  placedFor(file, sha) {
+    for (const c of this.cites) if (c.file === file && c.editor && c.editor.sha !== sha) return false;
+    for (const u of this.unchecked.editor || []) if (u.file === file && u.sha !== sha) return false;
+    return true;
+  }
+
+  // CodeMirror's beforeChange (change.from..to in the text before it): every bookmark
+  // whose \cite span (a \cite is one line; its text unchanged while the bookmark lives,
+  // so it is the `len` columns before the bookmark) touches the changed range is removed.
+  dropTouched(change) {
+    if (!this.marks.length || this.app.cm.getDoc() !== this.marksDoc) return;
+    const cmp = (a, b) => a.line - b.line || a.ch - b.ch;
+    this.marks = this.marks.filter((m) => {
+      const end = m.bm.find();
+      if (!end) return false;
+      const start = { line: end.line, ch: end.ch - m.len };
+      if (cmp(change.from, end) > 0 || cmp(change.to, start) < 0) return true;
+      m.bm.clear();
+      return false;
+    });
   }
 
   // ---- PDF ----

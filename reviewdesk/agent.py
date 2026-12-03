@@ -44,7 +44,7 @@ from . import store, util
 POLL = 5
 DEFAULT_ARGS = ["--permission-mode", "acceptEdits",
                 "--allowedTools", "Bash", "Read", "Edit", "Write", "Glob", "Grep", "Skill", "Agent",
-                "WebFetch", "WebSearch", "TodoWrite"]
+                "WebFetch", "WebSearch", "TodoWrite", "Workflow"]   # Workflow: the Goal tab's Write paragraph
 NOTE = "Claude session running"
 DESK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "review-desk")
 

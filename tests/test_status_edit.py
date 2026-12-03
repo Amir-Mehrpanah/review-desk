@@ -1,10 +1,12 @@
 """POST /api/p/P/status: plan nodes through the real plans tool (temp plans dir);
 the bundle is reread. A node's writing-loop status: test_goaldata.py."""
+import contextlib
+import io
 import os
 import tempfile
 import unittest
 
-from reviewdesk import bundle, server, statusedit, util
+from reviewdesk import bundle, cli, server, statusedit, util
 from tests import helpers
 from tests.helpers import Client
 
@@ -33,6 +35,7 @@ class StatusEditTest(unittest.TestCase):
         helpers.publish(self.project, self.data)
         projects = {"demo": {k: v for k, v in self.project.items() if k != "id"}}
         cfg = helpers.make_config(tmp, projects, data_dir=self.data)
+        self.config = cfg.path
         self.server, self.base = server.start_in_thread(self.data, config=cfg)
         self.client = Client(self.base)
         self.assertEqual(self.client.login("Ann Lee")[0], 200)
@@ -67,6 +70,20 @@ class StatusEditTest(unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertIn("refused", body["error"])
         self.assertEqual(self.served_plan()["00-root"]["status"], "live")
+
+    def test_cli_plan_status_is_the_status_menus_write(self):
+        """`review-desk plan status`: what the writing loop runs once it has written a paragraph."""
+        old = bundle.current_bundle(self.data, "demo")[1]["bundle_id"]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["--config", self.config, "plan", "status", "demo", "01-mid-b", "trial"])
+        self.assertEqual((code, out.getvalue().splitlines()[0]), (0, "01-mid-b: backlog -> trial"))
+        self.assertEqual(self.served_plan()["01-mid-b"]["status"], "trial")   # the plan is reread
+        self.assertNotEqual(bundle.current_bundle(self.data, "demo")[1]["bundle_id"], old)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main(["--config", self.config, "plan", "status", "demo", "01-mid-b", "finished"]), 1)
+            self.assertEqual(cli.main(["--config", self.config, "plan", "status", "demo", "nope", "trial"]), 1)
+        self.assertIn("unknown status 'finished'", err.getvalue())
 
     def test_not_logged_in_is_401(self):
         status, _, _ = Client(self.base).call("/api/p/demo/status", {"kind": "plan", "node": "01-mid", "status": "done"})

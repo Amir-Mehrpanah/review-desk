@@ -86,5 +86,5 @@ else
 fi
 node "$ROOT/tests/e2e/run.mjs" --base "http://127.0.0.1:$PORT" --data "$DATA" --project "$PROJECT" \
   --browser "$BROWSER" --exe "$EXE" --shots "$SHOTS" --tag "$PROJECT-$BROWSER" \
-  --user "Test Reviewer" --plan "$PLAN" --source "$SRC" --prefix "$PREFIX" \
+  --user "Test Reviewer" --plan "$PLAN" --source "$SRC" --prefix "$PREFIX" --config "$CONF" \
   --playwright "${PLAYWRIGHT_CORE:-$ROOT/var/tools/node_modules/playwright-core}"

@@ -247,6 +247,7 @@ class UncheckedTest(unittest.TestCase):
         self.assertEqual([(d["key"], d["cite"]["key_index"], d["cite"]["keys"]) for d in found],
                          [("x", 0, ["x", "y", "z"]), ("y", 1, ["x", "y", "z"]), ("z", 2, ["x", "y", "z"])])
         self.assertEqual({d["ch"] for d in found}, {len("Two~\\cite{x, y,z}")})
+        self.assertEqual({d["from"] for d in found}, {len("Two~")})   # where the \cite starts (the editor's column)
 
     def test_commented_out_and_verbatim_cites_are_skipped(self):
         text = "% old~\\cite{gone}\nLive~\\cite{kept} % and~\\cite{gone2}\n\\begin{verbatim}\n\\cite{v}\n\\end{verbatim}\n"

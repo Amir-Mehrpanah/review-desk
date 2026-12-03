@@ -20,7 +20,9 @@ moves it to done/ with its final state ("answered"; or "withdrawn", "removed",
 "deleted" when it leaves unanswered).
 
 A thread with `claude_chat: true` (opened with "Ask Claude") queues every
-reviewer message in it, with or without an @claude mention.
+reviewer message in it, with or without an @claude mention. A Claude chat
+with `loop` ("angles" or "write") is a request of a plan node's Goal tab
+(`ask_loop`): its first message is the desk's fixed request text.
 
 Which model answers: @claude asks the claude CLI's own default model; @opus, @fable (the
 mention -> model table: MODELS, or the project's "agent": {"models": {...}},
@@ -183,6 +185,23 @@ class Store:
                         thread["status"] == "open" and thread["id"] in pending):
                     return thread, False
             return self._new_thread(author, anchor, text, True, {"grounding": record_id}), True
+
+    def ask_loop(self, author, node, text, kind):
+        """A request of the Goal tab of plan node `node`: a Claude chat on the node whose
+        thread carries `loop: kind` ("angles": propose angles; "write": run the
+        write-paragraph loop) and the fixed request `text`. While such an open chat has
+        a request queued or being worked on, that thread is returned and nothing is
+        queued. Such threads are no feedback on the unit's angles (unit_status).
+        -> (thread, created)"""
+        anchor = clean_anchor({"type": "plan", "node": node})
+        text = _clean_text(text)
+        with self._locked():
+            pending = self.requests()
+            for thread in self.threads():
+                if (thread.get("loop") == kind and thread["anchor"] == anchor and thread.get("claude_chat") and
+                        thread["status"] == "open" and thread["id"] in pending):
+                    return thread, False
+            return self._new_thread(author, anchor, text, True, {"loop": kind}), True
 
     def reply(self, thread_id, author, text):
         text = _clean_text(text)
@@ -591,7 +610,8 @@ def anchor_unit(anchor):
 def unit_status(st, units):
     """What a writing workflow reads back for each unit: whether an angle is
     chosen (and which, as it now reads), and the open comment threads on the
-    unit with the messages of authors other than Claude.
+    unit with the messages of authors other than Claude (not the Goal tab's
+    requests to Claude, threads with `loop`).
 
     -> [{unit, chosen, proposal, statement, outline, proposed_by, chosen_by,
          time, edited, ref, round, comments: [{id, author, text}]}]"""
@@ -612,7 +632,7 @@ def unit_status(st, units):
                     row[key] = proposal[key]
         row["comments"] = []
         for thread in threads:
-            if anchor_unit(thread["anchor"]) != unit:
+            if anchor_unit(thread["anchor"]) != unit or thread.get("loop"):
                 continue
             said = [m for m in thread["messages"] if m["author"] != CLAUDE]
             if said:

@@ -7,7 +7,7 @@ import os
 import tempfile
 import unittest
 
-from reviewdesk import bundle, cli, server, util
+from reviewdesk import bundle, cli, planmarks, server, util
 from tests import helpers
 from tests.helpers import Client
 
@@ -169,22 +169,52 @@ class PlanNodeTest(unittest.TestCase):
         self.assertEqual(status, 409, out)
 
     def test_create_node_refuses_a_marker_not_above_a_prose_paragraph(self):
-        helpers.write(self.intro, INTRO + "\n% plan: 01-intro-loose\n\n\\begin{figure}\n\\centering\n\\end{figure}\n")
+        # a marker directly above a float, not prose, and not followed by a blank line
+        helpers.write(self.intro, INTRO + "\n% plan: 01-intro-loose\n\\begin{figure}\n\\centering\n\\end{figure}\n")
         stray = [c for c in self.check()["conflicts"] if c["reason"] == "a marker naming no plan node"]
         self.assertEqual([(c["line"], c["parent"], c["why"]) for c in stray],
-                         [(9, None, "the marker at sec/intro.tex:9 is not directly above a prose paragraph")])
+                         [(9, None, "the marker at sec/intro.tex:9 is neither directly above a prose paragraph "
+                                    "nor followed by a blank line")])
         status, out, _ = self.client.call("/api/p/demo/plannode",
                                           {"action": "create", "file": "sec/intro.tex", "line": 9, "node": "01-intro-loose"})
         self.assertEqual(status, 409, out)
-        self.assertIn("not directly above a prose paragraph", out["error"])
-        self.assertNotIn("01-intro-loose.md", os.listdir(self.plans))
-        # a marker above a float, not prose, is refused too
-        helpers.write(self.intro, INTRO + "\n% plan: 01-intro-loose\n\\begin{figure}\n\\centering\n\\end{figure}\n")
-        status, out, _ = self.client.call("/api/p/demo/plannode",
-                                          {"action": "create", "file": "sec/intro.tex", "line": 9, "node": "01-intro-loose"})
-        self.assertEqual(status, 409, out)
+        self.assertIn("neither directly above a prose paragraph", out["error"])
         self.assertNotIn("01-intro-loose.md", os.listdir(self.plans))
 
+    def test_create_node_for_a_bare_marker_writes_its_placeholder_line(self):
+        # a marker followed by a blank line: the place of a paragraph not written yet
+        bare = INTRO + "\n% plan: 01-intro-next\n\nLast paragraph.\n"
+        helpers.write(self.intro, bare)
+        out = self.check()
+        stray = [c for c in out["conflicts"] if c["reason"] == "a marker naming no plan node"]
+        self.assertEqual([(c["line"], c["parent"], c["why"]) for c in stray], [(9, "01-intro", None)])
+        body = {"action": "create", "file": "sec/intro.tex", "line": 9, "node": "01-intro-next"}
+        status, got, _ = self.client.call("/api/p/demo/plannode", dict(body, sha="0" * 40))   # the file changed since
+        self.assertEqual(status, 409, got)
+        self.assertNotIn("01-intro-next.md", os.listdir(self.plans))
+        self.assertEqual(self.read(), bare)
+        status, got, _ = self.client.call("/api/p/demo/plannode", dict(body, sha=out["shas"]["sec/intro.tex"]))
+        self.assertEqual(status, 200, got)
+        want = INTRO + "\n% plan: 01-intro-next\n" + planmarks.PLACEHOLDER + "\n\nLast paragraph.\n"
+        self.assertEqual(self.read(), want)
+        self.assertEqual((got["node"], got["file"]), ("01-intro-next", "sec/intro.tex"))
+        self.assertEqual(got["sha"], self.check()["shas"]["sec/intro.tex"])
+        with open(os.path.join(self.plans, "01-intro-next.md"), encoding="utf-8") as handle:
+            self.assertIn("parent: 01-intro\nstatus: backlog\ntitle: 01-intro-next\nplace: marker\n", handle.read())
+        place = self.check()["nodes"]["01-intro-next"]
+        self.assertEqual({k: place[k] for k in ("how", "marker_line", "line", "end_line")},
+                         {"how": "marker", "marker_line": 9, "line": 10, "end_line": 10})
+        # a bare marker of a node that exists stays a conflict: nothing is written for it
+        helpers.write(self.intro, INTRO.replace("% plan: 01-intro-p1\nFirst paragraph.\n", "% plan: 01-intro-p1\n"))
+        self.assertTrue(self.check()["nodes"]["01-intro-p1"]["conflict"])
+
+    def test_create_node_for_a_bare_marker_at_the_end_of_the_file(self):
+        helpers.write(self.intro, INTRO + "\n% plan: 01-intro-end")
+        sha = self.check()["shas"]["sec/intro.tex"]
+        status, got, _ = self.client.call("/api/p/demo/plannode", {"action": "create", "file": "sec/intro.tex", "line": 9,
+                                                                   "node": "01-intro-end", "sha": sha})
+        self.assertEqual(status, 200, got)
+        self.assertEqual(self.read(), INTRO + "\n% plan: 01-intro-end\n" + planmarks.PLACEHOLDER)
 
     def cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
@@ -217,6 +247,12 @@ class PlanNodeTest(unittest.TestCase):
         self.assertEqual((code, out, err), (0, "01-intro-new\n", ""))
         with open(os.path.join(self.plans, "01-intro-new.md"), encoding="utf-8") as handle:
             self.assertIn("parent: 01-intro\nstatus: backlog\ntitle: 01-intro-new\nplace: marker\n", handle.read())
+        # a bare marker: its placeholder line too
+        helpers.write(self.intro, self.read() + "\n% plan: 01-intro-bare\n")
+        self.assertEqual(self.cli("create-node", "demo", "--id", "01-intro-bare", "--file", "sec/intro.tex", "--line", "10"),
+                         (0, "01-intro-bare\n", ""))
+        self.assertTrue(self.read().endswith("\n% plan: 01-intro-bare\n" + planmarks.PLACEHOLDER + "\n"))
+        self.assertIn("01-intro-bare.md", os.listdir(self.plans))
 
 
 if __name__ == "__main__":

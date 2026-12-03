@@ -10,10 +10,13 @@ between a paragraph and its node is only the node's `% plan: <id>` marker.
 `read` checks a file and `page` keeps what the page shows (the ledger and the
 revisions are left out); `attach` puts it on every node of a plan tree as
 node["goal"] (None when the node has no goal data, {"error"} when its file is
-not format v1 of that node). `set_status` changes `goal.status`, the only
-field the desk writes: under the file's lock (`.<id>.goal.json.lock` in the
-plan dir), through a temporary file and a rename. A plan node's own
-`status:` front matter is its plan status; neither overwrites the other.
+not format v1 of that node). The desk writes three fields, each under the
+file's lock (`.<id>.goal.json.lock` in the plan dir), through a temporary
+file and a rename, making a missing file in format v1: `set_status`
+(`goal.status`, the writing-loop status), `set_goal` (`goal.goal`, the Goal
+tab's takeaway) and `set_angle` (`goal.angle`, the angle chosen on the page).
+A plan node's own `status:` front matter is its plan status; neither
+overwrites the other.
 """
 import json
 import os
@@ -110,6 +113,69 @@ def attach(tree, plan_dir, warn=None):
             if warn:
                 warn("goal data skipped: " + error.message)
     return tree
+
+
+# the loop statuses before an angle is chosen: a choice on the page moves them on to angle-chosen
+BEFORE_CHOICE = (None, "", "goal-set", "angles-proposed", "variants-requested")
+
+
+def blank(node_id):
+    """A new goal file of `node_id` in format v1, with nothing in it yet."""
+    return {"version": VERSION, "node": node_id, "context": None, "goal": {}, "rounds": [], "sentences": [],
+            "ledger": None, "revisions": [], "migrated_from": None}
+
+
+def _update(plan_dir, node_id, change):
+    """Read the node's goal data under its lock (a blank one when it has no file),
+    let `change(data, goal)` change `goal` (data["goal"]) in place, write it back."""
+    if not plan_dir or not os.path.isdir(plan_dir):
+        raise GoalDataError(400, "the project has no plan directory")
+    with util.file_lock(lock_path(plan_dir, node_id)):
+        data = read(plan_dir, node_id) or blank(node_id)
+        goal = dict(data["goal"]) if isinstance(data.get("goal"), dict) else {}
+        change(data, goal)
+        data["goal"] = goal
+        util.write_json(path(plan_dir, node_id), data)
+    return data
+
+
+def set_goal(plan_dir, node_id, text):
+    """The Goal tab: the unit's goal (`text`, the takeaway the user wrote; goal_source
+    user); every other field is kept. A node with no loop status yet gets one:
+    angle-chosen when an angle is chosen, else goal-set. -> the goal fields"""
+    text = " ".join(str(text or "").split())
+    if not text:
+        raise GoalDataError(400, "the goal is empty: write the takeaway, one sentence")
+    def change(data, goal):
+        goal.update(goal=text, goal_source="user")
+        if not goal.get("status"):
+            goal["status"] = "angle-chosen" if goal.get("angle") else "goal-set"
+    return _update(plan_dir, node_id, change)["goal"]
+
+
+def set_angle(plan_dir, node_id, proposal, author):
+    """The angle chosen on the page for the unit plan:<id> (store.choose_angle), as the
+    loop takes a choice (applyChoices of the writing loops): {"chosen": <angle id>} for a
+    proposal Claude posted for an angle of the goal data's rounds (its `ref`), not edited
+    since; else {"chosen": "user", "text": statement and outline}; with `chosen_by`. With a
+    goal, a status before the choice becomes angle-chosen. `proposal` None clears the
+    choice (angle-chosen goes back to goal-set). -> the goal fields"""
+    def change(data, goal):
+        if proposal is None:
+            goal.pop("angle", None)
+            if goal.get("status") == "angle-chosen":
+                goal["status"] = "goal-set"
+            return
+        ids = {a.get("id") for r in data.get("rounds") or [] if isinstance(r, dict)
+               for a in r.get("angles") or [] if isinstance(a, dict)}
+        if proposal.get("ref") in ids and proposal.get("author") == "Claude" and not proposal.get("edited_by"):
+            goal["angle"] = {"chosen": proposal["ref"], "chosen_by": author}
+        else:
+            text = proposal["statement"] + ("\n" + proposal["outline"] if proposal.get("outline") else "")
+            goal["angle"] = {"chosen": "user", "text": text, "chosen_by": author}
+        if goal.get("goal") and goal.get("status") in BEFORE_CHOICE:
+            goal["status"] = "angle-chosen"
+    return _update(plan_dir, node_id, change)["goal"]
 
 
 def set_status(plan_dir, node_id, status):

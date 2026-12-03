@@ -15,7 +15,11 @@
                                          a plan node and its marker for a paragraph; prints its id
     review-desk plan create-node PROJECT --id ID --file FILE --line N
                                          the plan file of the id the marker at line N names (backlog)
+                                         (for a marker over nothing, also its placeholder line)
     review-desk plan goal PROJECT ID     the path of a plan node's goal data (ID.goal.json)
+    review-desk plan status PROJECT ID STATUS
+                                         a plan node's status (the plans tool, as the page's
+                                         status menu); the plan is reread
 
 Run `review-desk COMMAND --help` for the options of a command.
 """
@@ -25,7 +29,7 @@ import os
 import subprocess
 import sys
 
-from . import agent, auth, bundle, config, goaldata, planmarks, plantree, repo, server, source, store, util
+from . import agent, auth, bundle, config, goaldata, planmarks, plantree, repo, server, source, statusedit, store, util
 from . import anchor as anchor_mod
 
 
@@ -383,19 +387,33 @@ def cmd_angles(args):
 def cmd_plan(args):
     """plan add-node: what the desk's "Add node" does (planmarks.add_node), for a
     paragraph the writing loop names; plan create-node: the desk's "Create node"
-    (planmarks.create_node); plan goal: the node's goal data path."""
+    (planmarks.create_node); plan goal: the node's goal data path; plan status: the
+    node's plan status (statusedit, the plans tool; the writing loop sets a paragraph
+    it has written to trial), then the plan reread (publish --plan-only, after a
+    running build)."""
     project = _config(args).project(args.project)
     plan_dir = project.get("plan_dir")
     if not plan_dir or not os.path.isdir(plan_dir):
         raise planmarks.PlanNodeError("project {} has no plan directory".format(args.project))
     tree = plantree.load(plan_dir)
+    if args.action == "status":
+        if not args.id or not args.status:
+            raise planmarks.PlanNodeError("status takes PROJECT, ID and STATUS")
+        try:
+            changed = statusedit.set_plan_status(plan_dir, args.id, args.status)
+        except statusedit.StatusError as error:
+            raise planmarks.PlanNodeError(error.message)
+        for c in changed:
+            print("{}: {} -> {}".format(c["id"], c["was"] or "none", c["status"]))
+        bundle.publish(project, _config(args).data_dir, plan_only=True)   # waits for a running build to end
+        return
     if args.action == "goal":
         if not args.id or args.id not in tree["nodes"]:
             raise planmarks.PlanNodeError("no plan node {}".format(args.id))
         print(goaldata.path(plan_dir, args.id))
         return
     creating = args.action == "create-node"
-    if args.id or not args.file or args.line is None or not (args.node_id if creating else args.parent):
+    if args.id or args.status or not args.file or args.line is None or not (args.node_id if creating else args.parent):
         raise planmarks.PlanNodeError("add-node takes PROJECT, --file, --line and --parent" if not creating
                                       else "create-node takes PROJECT, --id, --file and --line")
     src = source.Source.at(project["latex_root"])
@@ -416,7 +434,8 @@ def cmd_plan(args):
     markers = planmarks.Markers(names, read, project["main"])
     if creating:   # the desk's Create node: the marker's unknown id gets its plan file
         tree = plantree.resolve_sources(tree, read, files=names, main=project["main"], markers=markers)
-        planmarks.create_node(plan_dir, tree, names, read, args.file, args.line, args.node_id, project["main"], markers)
+        planmarks.create_node(plan_dir, tree, names, read, args.file, args.line, args.node_id, project["main"], markers,
+                              save=lambda text: src.save(args.file, text, sha))
         print(args.node_id)
         return
     node_id = planmarks.add_node(plan_dir, tree, set(markers.by_id) | set(tree["nodes"]), args.file, read(args.file),
@@ -501,10 +520,11 @@ def build_parser():
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_angles)
 
-    p = sub.add_parser("plan", help="add a paragraph's plan node; find a node's goal data")
-    p.add_argument("action", choices=["add-node", "create-node", "goal"])
+    p = sub.add_parser("plan", help="add a paragraph's plan node; find a node's goal data; set a node's plan status")
+    p.add_argument("action", choices=["add-node", "create-node", "goal", "status"])
     p.add_argument("project")
-    p.add_argument("id", nargs="?", help="goal: the plan node id")
+    p.add_argument("id", nargs="?", help="goal, status: the plan node id")
+    p.add_argument("status", nargs="?", help="status: the plan status (one of {})".format(", ".join(statusedit.PLAN_STATUSES)))
     p.add_argument("--file", help="add-node, create-node: the .tex file, relative to the LaTeX root")
     p.add_argument("--line", type=int, help="add-node: the first line of the paragraph; create-node: the marker's line")
     p.add_argument("--id", dest="node_id", help="create-node: the id its marker names")

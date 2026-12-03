@@ -81,7 +81,10 @@ is one outside comments and verbatim-like environments:
 Each side is placed in its own text by the same rules; lines are never mapped between them.
 The editor: the file as it is on disk now (the text the editor shows); the server sends the
 line and column after the `\cite` with the file's blob id, and the page draws the icon there
-only while its copy is exactly that blob (no unsaved edits). The PDF: the bundle's copy of the
+only while its copy is exactly that blob (no unsaved edits). While it is not (unsaved edits, or
+saved and the new blob's places not yet polled) the icons drawn stay and move with the text;
+an edit touching a `\cite`'s own columns (`from`..`ch`) removes that `\cite`'s icons until the
+saved text is placed. The PDF: the bundle's copy of the
 sources (the PDF's own text). Each build marks every `\cite` in its copy of the sources
 (`reviewdesk/citemarks.py`) and TeX records where the label ends (a zero-size PDF annotation,
 exact under rotation and scaling); publish checks every mark against the PDF's word boxes,

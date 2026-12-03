@@ -19,7 +19,9 @@ grounding.json:
                           a statement about the build's source, or pdf_reason()'s
                           when the record places in the file on disk,
         "editor"          the same rules against the file the editor shows
-                          (editor_place): {sha, rule, line, ch, stale, stale_reason},
+                          (editor_place): {sha, rule, line, from, ch, stale,
+                          stale_reason} (from, ch: the columns where its \\cite
+                          starts and ends),
                           its rule c reasons about the file on disk,
         "paper_status"    papers[key].status when given; missing and mismatch
                           (the downloaded PDF is not the cited work) make the
@@ -39,7 +41,7 @@ grounding.json:
 as the citation-grounding skill's collect.py lists them), one item per key, that no
 record grounds as the text reads now (a record placed by rule a whose claim is
 unchanged): {"state" unchecked | placeholder (a key starting todo/TODO), "ident"
-(file:line:nth:key, the request's handle), "file", "key", "line", "ch", "cite",
+(file:line:nth:key, the request's handle), "file", "key", "line", "from", "ch", "cite",
 "sha" (the blob id of the text it was found in), "previous" (the earlier record
 placed there by rule b or stale: its verdict, quote, ...)}. "pdf" is found in the
 bundle's sources (with `at` from citemarks), "editor" in the files on disk (server).
@@ -85,13 +87,13 @@ def ident(name, line, nth, key):
 def detect(text):
     """Every live citation of the skill's commands in `text` (live_cites: not in a
     comment or a verbatim-like environment), one entry per key -> [{"key", "line",
-    "ch", "start", "end", "cite": {nth, count, key_index, keys}}]."""
+    "from", "ch", "start", "end", "cite": {nth, count, key_index, keys}}]."""
     out = []
     for c in live_cites(text):
         if not SKILL_CITE.fullmatch(text[c["start"]:c["end"]]):
             continue
         for i, key in enumerate(c["keys"]):
-            out.append({"key": key, "line": c["line"], "ch": c["ch"], "start": c["start"], "end": c["end"],
+            out.append({"key": key, "line": c["line"], "from": c["from"], "ch": c["ch"], "start": c["start"], "end": c["end"],
                         "cite": {"nth": c["nth"], "count": c["count"], "key_index": i, "keys": c["keys"]}})
     return out
 
@@ -119,7 +121,7 @@ def unchecked(name, text, sha, placed, by):
             continue
         item = {"state": "placeholder" if is_placeholder(d["key"]) else "unchecked",
                 "ident": ident(name, d["line"], d["cite"]["nth"], d["key"]), "file": name, "key": d["key"],
-                "line": d["line"], "ch": d["ch"], "cite": d["cite"], "sha": sha}
+                "line": d["line"], "from": d["from"], "ch": d["ch"], "cite": d["cite"], "sha": sha}
         if here:
             r, p = here[0]
             item["previous"] = dict({k: r[k] for k in PREVIOUS if r.get(k) is not None},
@@ -202,7 +204,8 @@ def _keys(match):
 def live_cites(text):
     """Every \\cite command of `text` that is not in a comment or a verbatim-like
     environment (as citemarks.py marks them). -> [{"start", "end", "line" (1-based),
-    "ch" (UTF-16 units into the line, where the command ends: the editor's column),
+    "from", "ch" (UTF-16 units into the line, where the command starts and ends:
+    the editor's columns),
     "nth" (the index among CITE's matches on the line, commented ones too, as
     citemarks.py counts), "count", "keys"}]"""
     from .citemarks import VERBATIM, _code_end   # citemarks imports CITE from here
@@ -218,6 +221,7 @@ def live_cites(text):
             if in_verbatim or m.start() >= code_end:
                 continue
             out.append({"start": offset + m.start(), "end": offset + m.end(), "line": number,
+                        "from": len(line[:m.start()].encode("utf-16-le")) // 2,
                         "ch": len(line[:m.end()].encode("utf-16-le")) // 2,
                         "nth": nth, "count": len(found), "keys": _keys(m)})
         for v in VERBATIM.finditer(line[:code_end], scanned):
@@ -241,12 +245,13 @@ def find_cite(record, text, against="build"):
       c  else no position.
     `against` ("build": the bundle's copy of the sources, or "disk": the file on
     disk) names the text in the rule c reasons.
-    -> {"rule", "line", "ch", "cite": {nth, count, key_index, keys}, "anchor_status",
-        "stale", "stale_reason"}; rule c has line, ch and cite None."""
+    -> {"rule", "line", "from", "ch", "cite": {nth, count, key_index, keys},
+        "anchor_status", "stale", "stale_reason"}; rule c has line, from, ch and cite
+        None."""
     key = str(record.get("key") or "")
     where = TEXTS[against]
     if text is None:
-        return {"rule": "c", "line": None, "ch": None, "cite": None, "anchor_status": "no file",
+        return {"rule": "c", "line": None, "from": None, "ch": None, "cite": None, "anchor_status": "no file",
                 "stale": True, "stale_reason": "the file is not among the build's sources" if against == "build"
                 else "the file is not on disk"}
     cites = live_cites(text)
@@ -271,20 +276,21 @@ def find_cite(record, text, against="build"):
         return out
     reason = ("the citation is not in {}".format(where) if not holding else
               "the key is cited {} times in {}; the record cannot be placed".format(len(holding), where))
-    return {"rule": "c", "line": None, "ch": None, "cite": None, "anchor_status": status,
+    return {"rule": "c", "line": None, "from": None, "ch": None, "cite": None, "anchor_status": status,
             "stale": True, "stale_reason": reason}
 
 
 def _placed(rule, c, key):
-    return {"rule": rule, "line": c["line"], "ch": c["ch"], "anchor_status": None, "stale": False,
+    return {"rule": rule, "line": c["line"], "from": c["from"], "ch": c["ch"], "anchor_status": None, "stale": False,
             "stale_reason": None, "cite": {"nth": c["nth"], "count": c["count"],
                                            "key_index": c["keys"].index(key), "keys": c["keys"]}}
 
 
 def locate(record, text):
     """Place one record in `text` (the file's text, or None) -> the fields to add:
-    find_cite's, without `ch` and with `cite` only when placed."""
+    find_cite's, without `from` and `ch` and with `cite` only when placed."""
     out = find_cite(record, text)
+    out.pop("from")
     out.pop("ch")
     if out["cite"] is None:
         out.pop("cite")
@@ -293,11 +299,11 @@ def locate(record, text):
 
 def editor_place(record, text, sha):
     """Where the editor draws `record`'s icon in `text`, the file as it is on disk
-    now (blob id `sha`): {"sha", "rule", "line" (1-based), "ch", "stale",
+    now (blob id `sha`): {"sha", "rule", "line" (1-based), "from", "ch", "stale",
     "stale_reason"}, line and ch None for rule c. The page draws it only while its
     copy of the file is exactly that blob."""
     out = find_cite(record, text, "disk")
-    return {"sha": sha, "rule": out["rule"], "line": out["line"], "ch": out["ch"],
+    return {"sha": sha, "rule": out["rule"], "line": out["line"], "from": out["from"], "ch": out["ch"],
             "stale": out["stale"], "stale_reason": out["stale_reason"]}
 
 

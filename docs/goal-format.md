@@ -36,7 +36,14 @@ writes both, as the desk's **Add node** does).
   Neither overwrites the other.
 - Writes are atomic (a temporary file in the plan dir, then a rename) under the
   per-file lock `<plan dir>/.<id>.goal.json.lock` (`flock`, exclusive). The desk
-  writes only `goal.status` (the status chip in the node's detail panel).
+  writes `goal.status` (the status chip in the node's detail panel), and from the
+  node's Goal tab `goal.goal` (with `goal_source: user`), and
+  `goal.angle` when an angle is chosen: `{"chosen": <angle id>}` for Claude's
+  unedited proposal of an angle in `rounds` (its `ref`), else `{"chosen": "user",
+  "text"}`, with `chosen_by`. A choice moves a status before it (none, `goal-set`,
+  `angles-proposed`, `variants-requested`) to `angle-chosen` when there is a goal;
+  a goal set with no status gives `goal-set` (`angle-chosen` with an angle). A
+  missing file is made in format v1.
 
 ## What the desk does with it
 
@@ -46,7 +53,7 @@ bundle's `plan.json` as `goal`: `{"context", "goal", "rounds", "sentences",
 out), `null` for a node without a goal file, and `{"error"}` for a file that is not
 JSON, not version 1, or names another node (the node shows it; nothing is guessed).
 
-The node's detail panel shows the goal, takeaway, requests, links, sentence goals and
+The node's detail panel shows the goal, takeaway, links, sentence goals and
 the context, and the angles: the angles posted to the desk for the unit
 `plan:<id>` (`review-desk angles add PROJECT plan:<id> "statement" --round R --rank K
 --ref <angle id>`) are matched to the goal data's angles by `ref` (or `desk_id`), the
@@ -55,3 +62,11 @@ angle there, or asks for variants by a comment on the node; the loop reads both 
 with `review-desk angles status PROJECT plan:<id> --json`.
 
 `review-desk plan goal PROJECT ID` prints the path of a node's goal file.
+
+The Goal tab under the node's comments edits the goal and shows the angles (choose
+one; an angle of one's own is written in the node's comment box and posted with **Add
+as angle**, `angles/plan:<id>/propose`), asks Claude for angles (a Claude chat on the node,
+`loop: angles`) and, with a goal and the node's marker above a paragraph, **Write
+paragraph** (a Claude chat, `loop: write`, whose request names the write-paragraph
+script and its args from the project's `writing` config). Such chats are no feedback on
+the angles: `angles status` leaves them out.

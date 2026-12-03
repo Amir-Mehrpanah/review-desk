@@ -22,6 +22,27 @@ from . import grounding as grounding_mod   # live grounding
 from . import citemarks as citemarks_mod   # exact citation positions
 from . import commentmarks   # exact comment positions
 from . import linemarks   # exact line positions: the PDF change bars
+from . import agent as agent_mod   # the Goal tab's requests name the desk's command
+
+# The Goal tab's requests to Claude (a Claude chat on the plan node, store.ask_loop): fixed texts
+ANGLES_REQUEST = """Propose angles for plan node {node}; do not write the paragraph, and change no source file. Its goal \
+and requests are in its goal data, {goal_file}. Post two to four angles, each one line on how the paragraph will \
+present its point, with a short outline (its axis, what it foregrounds, what it gives up), to the angles unit \
+plan:{node}, one command each:
+
+    {desk} --config {config} angles add {project} plan:{node} "STATEMENT" --outline "OUTLINE"
+
+Use the academic-writing skill's planner rules for angles. Then answer this thread with the angles you posted, one \
+line each."""
+WRITE_REQUEST = """Write the paragraph of plan node {node} with the writing loop: call the Workflow tool once, with
+
+    scriptPath: {script}
+    args: {args}
+
+Do not write, edit or plan the paragraph yourself, and change no file by hand. The loop plans the paragraph from the \
+goal and the chosen angle in the node's goal data, writes it below its marker `% plan: {node}` and, once it is \
+written, sets the node's plan status to trial. When the workflow returns, answer this thread with its status and its \
+report (when it waits for an angle choice, say so: the angles to choose from are on the node)."""
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 MAX_BODY = 4 * 1024 * 1024
@@ -434,6 +455,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.comments(project, directory, manifest, rest, user)
             if what == "angles":
                 return self.angles(project, rest, user)
+            if post and what == "goal" and len(rest) in (1, 2):   # the Goal tab of a plan node
+                return self.goal(project, directory, manifest, rest, user)
             if what == "settings" and not rest:   # default model: the reviewer's settings
                 st = self.app.store(project)
                 if post:
@@ -689,13 +712,25 @@ class Handler(BaseHTTPRequestHandler):
                     path, line, node_id = str(body["file"]), int(body["line"]), str(body["node"])
                 except (KeyError, TypeError, ValueError):
                     raise HttpError(400, "file, line and node are required")
+                source, saved = self.app.source(project), {}
+
+                def save(new_text):   # a bare marker: its placeholder line, saved like a desk save
+                    if not source:
+                        raise HttpError(400, "the project's sources are not in a git repository the server knows (config), "
+                                             "so the desk cannot save the placeholder line")
+                    sha = got["texts"][path][1]
+                    if str(body.get("sha") or "") != sha:
+                        raise HttpError(409, "{} changed on disk since it was checked; reload it and try again".format(path))
+                    saved.update(source.save(path, new_text, sha))
+
                 try:
                     parent = planmarks.create_node(plan_dir, tree, got["names"], got["read"], path, line, node_id,
-                                                   got["main"], got["markers"])
+                                                   got["main"], got["markers"], save=save)
                 except planmarks.PlanNodeError as error:
                     raise HttpError(409, str(error))
-                self.log_message("plan node: %s created %s under %s for its marker at %s:%s", user.name, node_id, parent, path, line)
-                out = {"node": node_id, "file": None, "sha": None}
+                self.log_message("plan node: %s created %s under %s for its marker at %s:%s%s", user.name, node_id, parent,
+                                 path, line, " (with its placeholder line)" if saved else "")
+                out = {"node": node_id, "file": path if saved else None, "sha": saved.get("sha")}
             else:
                 out = self.add_plan_node(project, got, body, user)
         out["bundle"] = self.reread_plan(entry, "plan node")
@@ -938,11 +973,100 @@ class Handler(BaseHTTPRequestHandler):
         if action == "propose":
             return self.send_json(st.propose_angle(unit, user.name, body.get("statement"), body.get("outline") or ""))
         if action == "edit":
-            return self.send_json(st.edit_angle(unit, user.name, body.get("id"), body.get("statement"),
-                                                body.get("outline") or ""))
+            record = st.edit_angle(unit, user.name, body.get("id"), body.get("statement"), body.get("outline") or "")
+            if (record.get("choice") or {}).get("proposal") == body.get("id"):   # the chosen angle, as it now reads
+                self.goal_angle(project, unit, record, user)
+            return self.send_json(record)
         if action == "choose":
-            return self.send_json(st.choose_angle(unit, user.name, body.get("id")))
+            record = st.choose_angle(unit, user.name, body.get("id"))
+            self.goal_angle(project, unit, record, user)
+            return self.send_json(record)
         raise HttpError(404, "not found")
+
+    def goal_angle(self, project, unit, record, user):
+        """The angle chosen for a plan node's unit `plan:<id>` goes into its goal data too
+        (goaldata.set_angle; the file is made when missing), and the plan is reread.
+        Nothing for a project without a plan directory or a unit that is no plan node."""
+        entry = self.plan_entry(project)
+        plan_dir = entry and entry.get("plan_dir")
+        node_id = unit[len("plan:"):] if unit.startswith("plan:") else None
+        if not node_id or not plan_dir or not os.path.isdir(plan_dir) or node_id not in plantree.load(plan_dir)["nodes"]:
+            return
+        choice = record.get("choice")
+        proposal = next((p for p in record["proposals"] if choice and p["id"] == choice["proposal"]), None)
+        try:
+            goaldata.set_angle(plan_dir, node_id, proposal, user.name)
+        except goaldata.GoalDataError as error:
+            raise HttpError(error.status, "the choice is recorded, but not in the goal data: " + error.message)
+        self.log_message("goal data: %s chose angle %s for %s", user.name, proposal and proposal["id"], node_id)
+        self.reread_plan(entry, "angle choice")
+
+    def goal(self, project, directory, manifest, rest, user):
+        """The Goal tab of plan node rest[0]:
+          POST goal/<id> {"goal"}: the goal in its goal
+            data (goaldata.set_goal; the file is made when missing); the plan is reread.
+            -> {"goal", "bundle"}
+          POST goal/<id>/angles: ask Claude for angles (ANGLES_REQUEST);
+          POST goal/<id>/write: ask Claude to run the write-paragraph loop for the node
+            (WRITE_REQUEST, its args from the project's config): only for a node with a
+            goal whose marker is above a paragraph (its place on disk now, plan_check).
+            Each a Claude chat on the node (store.ask_loop). -> {"thread", "created"}"""
+        node_id = rest[0]
+        body = self.read_json() or {}   # read first: an unread body would spoil the connection's next request
+        entry = self.plan_entry(project)
+        plan_dir = entry and entry.get("plan_dir")
+        if not plan_dir or not os.path.isdir(plan_dir):
+            raise HttpError(400, "the project has no plan directory")
+        if node_id not in plantree.load(plan_dir)["nodes"]:
+            raise HttpError(404, "no plan node {}".format(node_id))
+        if len(rest) == 1:
+            try:
+                goal = goaldata.set_goal(plan_dir, node_id, body.get("goal"))
+            except goaldata.GoalDataError as error:
+                raise HttpError(error.status, error.message)
+            self.log_message("goal data: %s set the goal of %s", user.name, node_id)
+            return self.send_json({"goal": goal, "bundle": self.reread_plan(entry, "goal")})
+        action = rest[1]
+        if action not in ("angles", "write"):
+            raise HttpError(404, "not found")
+        try:
+            data = goaldata.read(plan_dir, node_id)
+        except goaldata.GoalDataError as error:
+            raise HttpError(error.status, error.message)
+        goal = ((data or {}).get("goal") or {}).get("goal")
+        if not goal:
+            raise HttpError(409, "plan node {} has no goal yet: write it in its Goal tab first".format(node_id))
+        config_path = os.path.abspath(self.app.config.path)
+        if action == "angles":
+            text = ANGLES_REQUEST.format(node=node_id, goal_file=goaldata.path(plan_dir, node_id), desk=agent_mod.DESK,
+                                         config=config_path, project=project)
+        else:
+            place = self.plan_check(project, directory, manifest)["out"]["nodes"].get(node_id) or {}
+            if place.get("how") != "marker":
+                raise HttpError(409, "plan node {} is not placed by its marker above a paragraph ({}); nothing was asked".format(
+                    node_id, place.get("reason") or "no marker names it"))
+            text = self.write_request(project, entry, node_id, goal, config_path)
+        thread, created = self.app.store(project).ask_loop(user.name, node_id, text, action)
+        self.log_message("goal tab: %s asked Claude (%s) for %s%s", user.name, action, node_id, "" if created else " (already asked)")
+        return self.send_json({"thread": thread, "created": created})
+
+    @staticmethod
+    def write_request(project, entry, node_id, goal, config_path):
+        """WRITE_REQUEST for the node: the script and its args from the project's config
+        (writing.scripts, writing.genre, writing.bib; writing_root, plan_dir, latex_root),
+        each path with its links resolved, and a new nonce."""
+        writing = entry.get("writing") or {}
+        if not writing.get("scripts") or not writing.get("genre") or not entry.get("writing_root"):
+            raise HttpError(400, "Write paragraph needs the project's writing_root and its writing entry "
+                                 "(scripts, genre) in the desk's config")
+        args = {"root": os.path.realpath(entry["writing_root"]), "plansDir": os.path.realpath(entry["plan_dir"]),
+                "texRoot": os.path.realpath(entry["latex_root"]), "unit": node_id, "goal": goal,
+                "desk": {"project": project, "config": config_path}, "genre": writing["genre"]}
+        if writing.get("bib"):
+            args["bib"] = writing["bib"]
+        args["nonce"] = util.new_id("n")
+        return WRITE_REQUEST.format(node=node_id, script=os.path.join(writing["scripts"], "write-paragraph.js"),
+                                    args=json.dumps(args, ensure_ascii=False))
 
 
 def make_server(data_dir, port, quiet=False, secure_cookies=False, config=None):

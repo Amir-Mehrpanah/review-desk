@@ -8,6 +8,7 @@
       "plan_dir": "examples/paper-plans",
       "hitl": "examples/paper-hitl.json",
       "writing_root": "examples/paper",
+      "writing": {"scripts": "~/.claude/skills/orchestrator/workflows", "genre": "paper"},
       "build": {
         "work_dir": "var/build/paper",
         "engine": "pdflatex",

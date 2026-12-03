@@ -586,12 +586,17 @@ function planPlace(n) {
 }
 // a marker naming no plan node: "Create node <id>" (the check's parent; none: why not)
 const strayMarkers = () => ((S.planCheck || EMPTY_CHECK).conflicts).filter((c) => c.reason === 'a marker naming no plan node');
+// (a marker over nothing: the server writes the placeholder line below it, so the file must be saved)
 async function createNode(c) {
   const id = c.nodes[0];
+  const entry = S.docs.get(c.file);
+  if (entry && entry.dirty) { say(`${c.file} has unsaved edits: save them first, then create the node`, true); return; }
   try {
-    const r = await api(`/api/p/${S.project}/plannode`, { action: 'create', file: c.file, line: c.line, node: id });
+    const r = await api(`/api/p/${S.project}/plannode`, { action: 'create', file: c.file, line: c.line, node: id,
+                                                          sha: (S.planCheck || EMPTY_CHECK).shas[c.file] });
     await afterPlanNode(r);
     say(`Created plan node ${id} under ${c.parent} (backlog), placed by its marker at ${c.file}:${c.line}` +
+        (r.file ? ', with a placeholder line below it for its paragraph' : '') +
         (r.bundle ? '' : ' (the plan pane updates when the running build ends)'));
   } catch (e) {
     say(e.message, true);
@@ -912,14 +917,58 @@ function detailPlan(box, n) {
   if (src && src.live && src.removed) {
     box.append(h('p', {}, h('button', { type: 'button', class: 'remove-node', onclick: () => removeNode(n.id) }, 'Remove node')));
   }
-  if (n.goal && n.goal.error) box.append(h('p', { class: 'notice', role: 'note' }, `Goal data: ${n.goal.error}.`));
-  const g = goalOf(n);
-  if (g) goalView(box, n, g);
-  box.append(anglesView('plan:' + n.id, g));
   box.append(h('h3', {}, 'Comments'));
   for (const t of threadsOn({ type: 'plan', node: n.id })) box.append(threadView(t));
-  box.append(composer('Comment on this node', { type: 'plan', node: n.id }));
+  // "Add as angle": the text in the node's comment box becomes an angle of the unit plan:<id>, not a comment
+  box.append(composer('Comment on this node', { type: 'plan', node: n.id }, { angle: 'plan:' + n.id }));
+  box.append(goalTab(n, src));
   if (n.body) box.append(h('details', { class: 'body' }, h('summary', {}, 'Plan text'), h('pre', {}, n.body)));
+}
+
+// ---- Goal tab: under a plan node's comments -----------------------------------------
+// The goal (the takeaway, one sentence), saved to the node's goal data
+// (POST goal/<id>; goaldata.set_goal, which makes the file when missing); the goal data
+// (goalView); the angles (anglesView: choosing one writes it into the goal data too);
+// "Ask Claude for angles" and "Write paragraph": each a Claude chat on the node with the
+// desk's fixed request (POST goal/<id>/angles or /write), shown with the node's comments.
+// Write paragraph needs a goal and the node's marker above a paragraph (its place on disk now).
+function goalTab(n, src) {
+  const g = goalOf(n);
+  const goal = (g && g.goal) || {};
+  const box = h('section', { class: 'goal-tab', dataset: { node: n.id } });
+  if (n.goal && n.goal.error) box.append(h('p', { class: 'notice', role: 'note' }, `Goal data: ${n.goal.error}.`));
+  if (g) goalView(box, n, g); else box.append(h('h3', {}, 'Goal'));
+  const text = h('textarea', { rows: 2, 'aria-label': 'Goal', placeholder: 'The takeaway: one sentence the reader comes away with' }, goal.goal || '');
+  box.append(h('form', { class: 'goal-form', onsubmit: async (ev) => {
+    ev.preventDefault();
+    if (!text.value.trim()) { say('Write the goal first: the takeaway, one sentence', true); return; }
+    try {
+      const r = await api(`/api/p/${S.project}/goal/${encodeURIComponent(n.id)}`, { goal: text.value });
+      await reloadPlan();
+      render();
+      say(`Goal of ${n.id} saved in its goal data (${r.goal.status})` + (r.bundle ? '' : ' (the plan pane updates when the running build ends)'));
+    } catch (e) { say(e.message, true); }
+  } }, h('label', { class: 'meta' }, 'Goal'), text,
+    h('div', { class: 'buttons' }, h('button', { type: 'submit', class: 'save-goal' }, g && goal.goal ? 'Save goal' : 'Set goal'))));
+  box.append(anglesView('plan:' + n.id, g));
+  const placed = !!src && src.how === 'marker' && !src.missing;
+  const ask = (action, what) => async () => {
+    const out = await act(`goal/${encodeURIComponent(n.id)}/${action}`, {});
+    if (out) say(out.created ? `Asked Claude: ${what}` : `Already asked Claude: ${what}`);
+  };
+  const why = !goal.goal ? 'Set the goal first' : !placed ? 'The node\'s marker must be above a paragraph (or a placeholder line)' : '';
+  box.append(h('div', { class: 'buttons goal-actions' },
+    h('button', { type: 'button', class: 'ask-angles', disabled: !goal.goal, title: goal.goal ? 'A Claude chat on this node: propose angles for its goal' : 'Set the goal first',
+      onclick: ask('angles', `angles for ${n.id}`) }, 'Ask Claude for angles'),
+    h('button', { type: 'button', class: 'write-paragraph', disabled: !!why,
+      title: why || 'A Claude chat on this node: run the write-paragraph loop for it (plan status trial once written)',
+      onclick: ask('write', `write the paragraph of ${n.id}`) }, 'Write paragraph')));
+  return box;
+}
+// the plan (statuses and goal data) and the manifest read again after a change to them
+async function reloadPlan() {
+  const [info, plan] = await Promise.all([api(`/api/p/${S.project}/manifest`), api(`/api/p/${S.project}/plan`)]);
+  S.manifest = info.manifest; S.repo = info.repo; S.plan = plan;
 }
 
 // plan places: a node that names no place and is no heading shows its parent's
@@ -933,7 +982,7 @@ function placeNotice(src) {
 }
 
 // A plan node's goal data (goaldata.py): its writing-loop status (the chip opens the
-// status menu), the unit's facts, takeaway, requests and links, the angle chosen in the
+// status menu), the unit's facts, takeaway and links, the angle chosen in the
 // goal data, its sentence goals, and the document context on the node that holds it.
 function goalView(box, n, gd) {
   const g = gd.goal;
@@ -943,9 +992,6 @@ function goalView(box, n, gd) {
   box.append(h('p', { class: 'takeaway' }, goalText(g) || '(none yet)'));
   if (g.takeaway && g.takeaway.motivation) box.append(h('p', { class: 'meta muted' }, 'Motivation: ' + g.takeaway.motivation));
   if (g.goal && g.takeaway && g.takeaway.text && g.goal !== g.takeaway.text) box.append(h('p', { class: 'meta' }, 'Goal: ' + g.goal));
-  if (g.requests && g.requests.length) {   // requests: what the user asked for, beside the goal
-    box.append(h('h3', {}, 'Requests'), h('ul', { class: 'requests' }, g.requests.map((r) => h('li', {}, r))));
-  }
   const links = [['Builds on', g.builds_on], ['Prepares', g.prepares], ['Narrative', g.narrative]].filter((x) => x[1]);
   if (links.length) box.append(h('ul', { class: 'meta' }, links.map(([k, v]) => h('li', {}, `${k}: ${v}`))));
   if (g.angle && g.angle.chosen) {
@@ -973,7 +1019,7 @@ function quoteBlock(q) {
 async function act(path, body, done) {
   try {
     const out = await api(`/api/p/${S.project}/${path}`, body);
-    if (done) done(out);
+    if (done) await done(out);
     await refreshReview(true);
     return out;
   } catch (e) { say(e.message, true); return null; }
@@ -987,10 +1033,11 @@ function claudeBadge() {
 }
 
 // opts.ask: a chat with Claude (sparkles): the thread's messages go to Claude without @claude
+// opts.angle: a plan node's angle unit: "Add as angle" posts the box's text as an angle of it (angles/<unit>/propose)
 function composer(label, anchor, opts = {}) {
   const text = h('textarea', { rows: 3, 'aria-label': label,
     placeholder: opts.ask ? `Ask Claude about this… (${modelName(S.defaultModel)}; @claude, @opus or @fable picks another)` : 'Write a comment. Mention @claude, @opus or @fable to ask Claude.' });
-  const form = h('form', { class: 'composer' + (opts.ask ? ' ask-claude' : ''), onsubmit: async (ev) => {
+  const form = h('form', { class: 'composer' + (opts.ask ? ' ask-claude' : '') + (opts.angle ? ' node-comment' : ''), onsubmit: async (ev) => {
     ev.preventDefault();
     if (!text.value.trim()) return;
     // a source comment: its place was taken from the editor's copy of the file; edited since? (sha, dirty)
@@ -1002,7 +1049,14 @@ function composer(label, anchor, opts = {}) {
       if (anchor.type === 'source' || anchor.type === 'pdf') S.selected = { kind: 'thread', id: t.id };
     });
     if (t) say(opts.ask ? 'Asked Claude' : 'Comment added');
-  } }, opts.ask ? h('div', { class: 'ask-head' }, claudeBadge(), 'Ask Claude', h('span', { class: 'muted ask-model' }, ' · ' + modelName(S.defaultModel))) : null, text, h('button', { type: 'submit' }, label));
+  } }, opts.ask ? h('div', { class: 'ask-head' }, claudeBadge(), 'Ask Claude', h('span', { class: 'muted ask-model' }, ' · ' + modelName(S.defaultModel))) : null, text,
+    opts.angle ? h('div', { class: 'buttons' }, h('button', { type: 'submit' }, label),
+      h('button', { type: 'button', class: 'add-as-angle', title: 'Add this text as an angle of the node (not a comment)', onclick: async () => {
+        if (!text.value.trim()) return;
+        const out = await act(`angles/${encodeURIComponent(opts.angle)}/propose`, { statement: text.value, outline: '' }, () => { text.value = ''; });
+        if (out) say('Angle added');
+      } }, 'Add as angle'))
+      : h('button', { type: 'submit' }, label));
   return form;
 }
 
@@ -1091,7 +1145,9 @@ function requestChip(r) {
 function anglesView(unit, gnode) {
   const record = S.angles[unit] || { proposals: [], choice: null };
   const box = h('div', { class: 'angles' }, h('h3', {}, 'Angles'));
-  const call = (action, body) => act(`angles/${encodeURIComponent(unit)}/${action}`, body);
+  // a choice (or an edit of the chosen angle) on a plan node goes into its goal data too: the plan is read again
+  const call = (action, body) => act(`angles/${encodeURIComponent(unit)}/${action}`, body,
+    unit.startsWith('plan:') && action !== 'propose' ? reloadPlan : null);
   const rounds = (gnode && gnode.rounds) || [];
   const treeAngles = rounds.flatMap((r) => r.angles);
   const infoOf = (p) => treeAngles.find((a) => (p.ref && a.id === p.ref) || (a.desk_id && a.desk_id === p.id)) || {};
@@ -1170,12 +1226,7 @@ function anglesView(unit, gnode) {
   if (record.choice) {
     box.append(h('button', { type: 'button', class: 'link small', onclick: () => call('choose', { id: null }) }, 'Clear the choice'));
   }
-  const statement = h('input', { type: 'text', placeholder: 'Propose an angle: one line', 'aria-label': 'New angle' });
-  const outline = h('textarea', { rows: 2, placeholder: 'Optional short outline', 'aria-label': 'New angle outline' });
-  box.append(h('form', { class: 'composer new-angle', onsubmit: (ev) => {
-    ev.preventDefault();
-    if (statement.value.trim()) call('propose', { statement: statement.value, outline: outline.value });
-  } }, statement, outline, h('button', { type: 'submit' }, 'Add angle')));
+  box.append(h('p', { class: 'muted small' }, 'To add an angle of your own, write it in the node\'s comment box and press Add as angle.'));
   if (gnode) box.append(h('p', { class: 'muted small' }, 'To ask for variants or a new set, comment on this node (“like r1a but …”); the workflow reads choices and comments when it resumes.'));
   return box;
 }

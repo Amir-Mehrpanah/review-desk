@@ -193,6 +193,13 @@ details[open] > .tree-dir .twist::before { content: '▾'; }
 .composer textarea, .composer input[type=text] { width: 100%; border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; resize: vertical; }
 .composer button[type=submit] { align-self: flex-start; background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
 .buttons { display: flex; gap: 6px; align-items: center; }
+/* Goal tab: under a plan node's comments */
+.goal-tab { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 4px; }
+.goal-form { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; }
+.goal-form textarea { width: 100%; border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; resize: vertical; }
+.goal-form button[type=submit] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+.goal-actions { flex-wrap: wrap; margin: 8px 0; }
+.goal-actions button[disabled] { opacity: 0.5; cursor: not-allowed; }
 .thread { border: 1px solid var(--line); border-radius: 5px; padding: 6px 8px; margin: 6px 0; }
 .thread.resolved { background: var(--soft-bg); }
 .msg { padding: 4px 0; border-top: 1px solid var(--row-line); }

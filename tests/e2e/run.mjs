@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkPlacement } from './grounding_place.mjs';
+import { checkEditKeepsIcons } from './grounding_edit.mjs';
 
 const args = {};
 for (let i = 2; i < process.argv.length; i += 2) args[process.argv[i].replace(/^--/, '')] = process.argv[i + 1];
@@ -1017,6 +1018,8 @@ try {
       fs.writeFileSync(srcFile, srcText);
       await edWait({ text: srcText, n: 1, stale: 'false' });
     }
+    // editing near and inside a \cite in the editor: its icon stays, or goes until the save is placed
+    await checkEditKeepsIcons(page, g.file, gdata.citations.find((c) => c.file === g.file).key, check);
     // every icon at the top right of its own label: a key cited twice on a page and on a line,
     // a key list, a \cite at the end of a rendered line and at the start of a source line
     const placed = await checkPlacement(page);
@@ -1186,8 +1189,8 @@ try {
   await page.click(`.plan-row[data-id="${plan.node}"]`);
   await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.nodeFile);
   await page.fill('#filter', '');
-  await page.fill('#detail form.composer:not(.new-angle) textarea', 'A comment on the plan node.');
-  await page.click('#detail form.composer:not(.new-angle) button[type=submit]');
+  await page.fill('#detail form.composer.node-comment textarea', 'A comment on the plan node.');
+  await page.click('#detail form.composer.node-comment button[type=submit]');
   await page.waitForSelector('#detail .thread');
   await page.click('.tabs button[data-tab=comments]');
   await page.click(`.thread-row[data-id="${mine.id}"]`);
@@ -1268,8 +1271,8 @@ try {
   await page.click(`.plan-row[data-id="${plan.node}"]`);
   await page.fill('#filter', '');
   await page.waitForSelector('#detail .angle');
-  await page.fill('#detail .new-angle input', 'Tell it as a history, oldest method first');
-  await page.click('#detail .new-angle button[type=submit]');
+  await page.fill('#detail form.node-comment textarea', 'Tell it as a history, oldest method first');
+  await page.click('#detail form.node-comment button.add-as-angle');
   await page.waitForFunction(() => document.querySelectorAll('#detail .angle').length === 2);
   await page.click('#detail .angle:nth-of-type(2) .link');
   await page.fill('#detail .angle input[type=text]', 'Tell it as a short history, oldest method first');
@@ -1307,16 +1310,18 @@ try {
     const order = await page.$$eval('#detail .angles > .angle', (els) => els.map((e) => e.dataset.ref));
     const earlier = await page.locator('#detail details.earlier .angle').count();
     const shown = await page.evaluate(() => ({ takeaway: document.querySelector('#detail .takeaway').textContent,
-      sentences: document.querySelectorAll('#detail .sentences li').length, requests: document.querySelectorAll('#detail .requests li').length,
+      sentences: document.querySelectorAll('#detail .sentences li').length, requests: [...document.querySelectorAll('#detail h3, #detail label')].filter((e) => /Requests/.test(e.textContent)).length,
+      boxes: document.querySelectorAll('#detail .goal-tab textarea, #detail .goal-tab input[type=text]').length,
+      addAngle: [...document.querySelectorAll('#detail button')].filter((b) => b.textContent === 'Add angle').length,
       status: document.querySelector('#detail button.status-edit[data-status-kind="goal"]').textContent }));
-    check('a plan node shows its goal data: takeaway, loop status, requests and sentences; the current round first, ranked; earlier rounds folded',
-      shown.takeaway === G.takeaway && shown.sentences === 2 && shown.requests === 1 && shown.status.includes(G.status) &&
+    check('a plan node shows its goal data: takeaway, loop status and sentences, no requests; one text box in its Goal tab (the goal), no Add angle button; the current round first, ranked; earlier rounds folded',
+      shown.takeaway === G.takeaway && shown.sentences === 2 && shown.requests === 0 && shown.boxes === 1 && shown.addAngle === 0 && shown.status.includes(G.status) &&
       order.join() === 'r2a,r2b' && earlier === 2 && /Round 2 · variants of r1a/.test(await page.textContent('#detail .round-head')),
       JSON.stringify([shown, order, earlier]));
     await page.check('#detail .angles > .angle[data-ref="r2b"] input[type=radio]');
     await page.waitForSelector('#detail .angle.chosen[data-ref="r2b"]');
-    await page.fill('#detail .new-angle input', 'Skip the question and start with the evidence');
-    await page.click('#detail .new-angle button[type=submit]');
+    await page.fill('#detail form.node-comment textarea', 'Skip the question and start with the evidence');
+    await page.click('#detail form.node-comment button.add-as-angle');
     await page.waitForFunction(() => document.querySelectorAll('#detail .angles > .angle').length === 3);
     await page.click('#detail .angle[data-ref="r2b"] button.link');
     await page.fill('#detail .angle form input[type=text]', 'Question as a contrast: set trained models against a short program');
@@ -2271,6 +2276,103 @@ try {
       !!movedMark && movedMark.id === fresh, JSON.stringify(movedMark));
     fs.writeFileSync(srcPath, after);
     await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, after, { timeout: 15000 }).catch(() => {});
+
+    // e. a paragraph not written yet: a marker over a blank line. Create node writes its placeholder line; the node's
+    // Goal tab (under its comments) takes the goal into its goal data, asks Claude for angles, takes an
+    // angle of one's own (chosen into the goal data), and Write paragraph posts the write-paragraph loop with the args
+    // of the desk's config; a stub of the loop's end (the desk command the loop runs) puts the node on trial
+    const conf = args.config ? JSON.parse(fs.readFileSync(args.config, 'utf8')).projects[args.project] : null;
+    if (conf && conf.writing) {
+      const gid = `${M.parent}-new`, gat = M.lines[1] + 1;
+      const goalFile = path.join(`${args.data}-plans`, args.project, gid + '.goal.json');
+      const bare = after.split('\n'); bare.splice(gat - 1, 0, `% plan: ${gid}`, '');
+      fs.writeFileSync(srcPath, bare.join('\n'));
+      await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, bare.join('\n'), { timeout: 15000 }).catch(() => {});
+      await page.waitForSelector(`#list .conflict-row[data-marker="${gid}"] button.create-node`, { timeout: 20000 });
+      await page.click(`#list .conflict-row[data-marker="${gid}"] button.create-node`);
+      const stub = bare.slice(); stub.splice(gat, 0, 'paragraph');
+      await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, stub.join('\n'), { timeout: 15000 }).catch(() => {});
+      await page.waitForFunction((id) => { const c = window.reviewDesk.S.planCheck; return c && c.nodes[id] && c.nodes[id].how === 'marker'; },
+        gid, { timeout: 15000 }).catch(() => {});
+      const createdBare = { text: fs.readFileSync(srcPath, 'utf8') === stub.join('\n'), editor: (await page.evaluate(() => window.reviewDesk.cm.getValue())) === stub.join('\n'),
+        plan: fs.existsSync(planFile(gid)) && /\nstatus: backlog\n/.test(fs.readFileSync(planFile(gid), 'utf8')),
+        place: await page.evaluate((id) => window.reviewDesk.S.planCheck.nodes[id], gid) };
+      check('Create node on a marker over a blank line writes the placeholder line below it and the plan file (backlog); the node is placed by its marker',
+        createdBare.text && createdBare.editor && createdBare.plan && createdBare.place.how === 'marker' && createdBare.place.line === gat + 1,
+        JSON.stringify(createdBare));
+      await page.click(`.plan-row[data-id="${gid}"]`);
+      await page.waitForSelector('#detail .goal-tab');
+      const tab = await page.evaluate(() => {
+        const t = document.querySelector('#detail .goal-tab'), heads = [...document.querySelectorAll('#detail h3')];
+        const comments = heads.find((x) => x.textContent === 'Comments');
+        return { under: !!comments && !!(comments.compareDocumentPosition(t) & Node.DOCUMENT_POSITION_FOLLOWING),
+                 write: t.querySelector('button.write-paragraph').disabled, ask: t.querySelector('button.ask-angles').disabled,
+                 angles: !!t.querySelector('.angles'), boxes: t.querySelectorAll('textarea, input[type=text]').length,
+                 addAsAngle: !!document.querySelector('#detail form.node-comment button.add-as-angle') };
+      });
+      check('the Goal tab is under the node\'s comments, with the angles; Write paragraph and Ask Claude for angles wait for a goal',
+        tab.under && tab.write && tab.ask && tab.angles && tab.boxes === 1 && tab.addAsAngle, JSON.stringify(tab));
+      const takeaway = 'Two older works set the scene for attribution.';
+      await page.fill('#detail .goal-tab textarea[aria-label="Goal"]', takeaway);
+      await page.click('#detail .goal-tab button.save-goal');
+      await page.waitForFunction(([id, t]) => { const n = window.reviewDesk.S.plan.nodes[id]; return n && n.goal && n.goal.goal && n.goal.goal.goal === t; },
+        [gid, takeaway], { timeout: 15000 }).catch(() => {});
+      const saved = fs.existsSync(goalFile) ? JSON.parse(fs.readFileSync(goalFile, 'utf8')) : null;
+      const enabled = await page.evaluate(() => !document.querySelector('#detail .goal-tab button.write-paragraph').disabled);
+      check('the goal goes into the node\'s goal data, made in format v1 (status goal-set); Write paragraph is enabled',
+        !!saved && saved.version === 1 && saved.node === gid && JSON.stringify(saved.goal) ===
+          JSON.stringify({ goal: takeaway, goal_source: 'user', status: 'goal-set' }) && enabled,
+        JSON.stringify({ saved, enabled }));
+      const loopThread = (kind) => page.waitForFunction(([id, k]) => window.reviewDesk.S.threads.find((t) => t.loop === k && t.anchor.node === id),
+        [gid, kind], { timeout: 15000 }).then((h) => h.jsonValue());
+      await page.click('#detail .goal-tab button.ask-angles');
+      const askT = await loopThread('angles');
+      await page.waitForSelector(`#detail .thread[data-thread="${askT.id}"] .request-chip`, { timeout: 10000 }).catch(() => {});
+      check('Ask Claude for angles: a Claude chat on the node, queued, whose fixed request names the node and the angles unit, not the paragraph',
+        askT.claude_chat && askT.messages[0].text.startsWith(`Propose angles for plan node ${gid}; do not write the paragraph`) &&
+        askT.messages[0].text.includes(`angles add ${args.project} plan:${gid} `) &&
+        (await page.locator(`#detail .thread[data-thread="${askT.id}"] .request-chip`).count()) === 1, JSON.stringify(askT.messages[0]));
+      const own = 'Open on the two older works, then name the gap';
+      const before = await page.evaluate((id) => window.reviewDesk.S.threads.filter((t) => t.anchor.node === id).length, gid);
+      await page.fill('#detail form.node-comment textarea', own);
+      await page.click('#detail form.node-comment button.add-as-angle');
+      await page.waitForSelector('#detail .goal-tab .angles > .angle', { timeout: 10000 });
+      await page.check('#detail .goal-tab .angles > .angle input[type=radio]');
+      for (let i = 0; i < 50 && !(fs.existsSync(goalFile) && JSON.parse(fs.readFileSync(goalFile, 'utf8')).goal.angle); i++) await page.waitForTimeout(100);
+      const chosen = JSON.parse(fs.readFileSync(goalFile, 'utf8')).goal;
+      const after2 = await page.evaluate((id) => window.reviewDesk.S.threads.filter((t) => t.anchor.node === id).length, gid);
+      const boxEmpty = (await page.inputValue('#detail form.node-comment textarea')) === '';
+      check('an angle of one\'s own, written in the node\'s comment box and posted with Add as angle (no comment made), chosen, goes into the goal data (angle-chosen)',
+        chosen.status === 'angle-chosen' && JSON.stringify(chosen.angle) === JSON.stringify({ chosen: 'user', text: own, chosen_by: args.user }) &&
+        after2 === before && boxEmpty, JSON.stringify({ chosen, before, after2, boxEmpty }));
+      await page.click('#detail .goal-tab button.write-paragraph');
+      const writeT = await loopThread('write');
+      await page.waitForSelector(`#detail .thread[data-thread="${writeT.id}"] .request-chip`, { timeout: 10000 }).catch(() => {});
+      const home = (p) => p.replace(/^~(?=\/)/, process.env.HOME);
+      const want = { root: fs.realpathSync(conf.writing_root), plansDir: fs.realpathSync(conf.plan_dir), texRoot: fs.realpathSync(conf.latex_root),
+        unit: gid, goal: takeaway, desk: { project: args.project, config: path.resolve(args.config) }, genre: conf.writing.genre };
+      const m = writeT.messages[0].text.match(/\n {4}scriptPath: (.+)\n {4}args: (.+)\n/);
+      const got = m ? JSON.parse(m[2]) : {};
+      const nonce = got.nonce; delete got.nonce;
+      check('Write paragraph: a Claude chat on the node, queued, that names the write-paragraph script and its exact args from the config',
+        !!m && m[1] === path.join(path.resolve(path.dirname(args.config), home(conf.writing.scripts)), 'write-paragraph.js') &&
+        JSON.stringify(got) === JSON.stringify(want) && /^n-\d{8}T\d{6}-[0-9a-f]{6}$/.test(nonce || '') &&
+        (await page.locator(`#detail .thread[data-thread="${writeT.id}"] .request-chip`).count()) === 1 &&
+        (await page.evaluate((id) => window.reviewDesk.S.plan.nodes[id].status, gid)) === 'backlog',
+        JSON.stringify({ text: writeT.messages[0].text.slice(0, 400), got, want }));
+      // the loop's end, stubbed: the paragraph written over the placeholder, then the desk command the loop runs (deskTrial)
+      const written = stub.slice(); written[gat] = 'Two older works set the scene; neither checks the features a model uses.';
+      fs.writeFileSync(srcPath, written.join('\n'));
+      execFileSync(cli, ['--config', args.config, 'plan', 'status', args.project, gid, 'trial'], { stdio: 'pipe' });
+      await page.waitForFunction((id) => { const s = document.querySelector(`.plan-row[data-id="${id}"] .status`); return s && s.textContent === '◐'; }, gid, { timeout: 30000 }).catch(() => {});
+      const onTrial = { file: /\nstatus: trial\n/.test(fs.readFileSync(planFile(gid), 'utf8')),
+        icon: await page.evaluate((id) => { const s = document.querySelector(`.plan-row[data-id="${id}"] .status`); return s && [s.textContent, s.className]; }, gid),
+        plan: await page.evaluate((id) => window.reviewDesk.S.plan.nodes[id].status, gid) };
+      check('the loop\'s end (stub): once written, the node\'s plan status is trial, in its plan file and the tree',
+        onTrial.file && onTrial.plan === 'trial' && !!onTrial.icon && onTrial.icon[0] === '◐' && /st-trial/.test(onTrial.icon[1]), JSON.stringify(onTrial));
+      fs.writeFileSync(srcPath, after);
+      await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, after, { timeout: 15000 }).catch(() => {});
+    }
   }
 
   // the session ends (401): logging in again keeps the project and the unsaved edits

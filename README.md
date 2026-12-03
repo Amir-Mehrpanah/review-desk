@@ -45,9 +45,22 @@ human-in-the-loop items and citation checks drawn on both. It runs on
 - **Goal data on plan nodes**: one tree, the plan tree. A node's writing-loop
   goal data (`<id>.goal.json` beside its plan file,
   [format](docs/goal-format.md)) shows in its detail panel: goal, takeaway,
-  requests, sentence goals, the angle rounds to choose from (or to ask for
+  sentence goals, the angle rounds to choose from (or to ask for
   variants by a comment), and the writing-loop status, which a click changes
   apart from the plan status.
+- **Goal tab: from a marker to a written paragraph.** Type `% plan: <new id>`
+  above a paragraph, or above a blank line for one not written yet, and save:
+  **Create node** makes the node (backlog; over a blank line it also writes
+  the placeholder line `paragraph` below the marker, which the writing loop
+  replaces). Under the node's comments, its **Goal** tab takes the goal (the
+  takeaway, one sentence) into the node's goal data, **Ask Claude for
+  angles** queues a Claude chat that proposes angles on the node, an angle of
+  one's own is written in the node's comment box and posted with **Add as
+  angle**, and the one chosen goes into the goal data.
+  **Write paragraph** (once there is a goal and the marker is above a
+  paragraph) queues a Claude chat that runs the `write-paragraph` loop for the
+  node with the args from the project's `writing` config; the thread shows its
+  progress, and the loop sets the node to `trial` once it has written it.
 - **Citation grounding**: a green shield, yellow warning or red danger icon on
   each citation, from `cited_papers/grounding.json`
   ([format](docs/grounding-format.md)); hovering shows the claim, the quote
@@ -117,13 +130,22 @@ A writing loop places a new paragraph's plan node and finds its goal data with:
 ```sh
 review-desk --config CFG plan add-node PROJECT --file FILE --line N --parent ID   # prints the new id
 review-desk --config CFG plan goal PROJECT ID                                     # prints <plan dir>/ID.goal.json
+review-desk --config CFG plan status PROJECT ID trial                             # a written paragraph's plan status
 ```
 
 `add-node` does what **Add node** does: it writes `% plan: <new id>` above the
 paragraph whose first line is line N of FILE (relative to the LaTeX root) and
 a plan file `<ID>-p<N>.md` under the parent. It refuses (exit 1, with the
 reason) a line that is not the first line of a prose paragraph and a
-paragraph that has a marker already.
+paragraph that has a marker already. `plan status` sets a node's plan status
+through the plans tool, as the page's status menu does, and rereads the plan.
+
+**Write paragraph** needs the project's `writing_root` and a `writing` entry
+in its config, `{"scripts": "/path/to/wf", "genre": "thesis"}` (optional
+`"bib": [...]`): the request names `<scripts>/write-paragraph.js` and its args
+`root` (writing_root), `plansDir` (plan_dir), `texRoot` (latex_root), `unit`,
+`goal`, `desk` (this project and config), `genre`, `bib` and a new `nonce`.
+The desk's Claude runs it with the Workflow tool.
 
 ## Tests
 

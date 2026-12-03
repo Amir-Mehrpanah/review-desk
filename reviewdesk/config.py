@@ -32,6 +32,13 @@ example paper.
             "marks": true                          optional: false builds without the desk's
                                                    position marks (bundle.run_build)
           },
+          "writing": {                               optional: the Goal tab's Write paragraph
+            "scripts": "/path/to/wf",              the folder of the built writing-loop scripts
+                                                   (write-paragraph.js)
+            "genre": "thesis",                     the loops' genre arg
+            "bib": ["/path/to/refs.bib"]           optional: the loops' bib arg
+          },                                       (its root is writing_root, plansDir plan_dir,
+                                                   texRoot latex_root, each with links resolved)
           "agent": {                                 optional: Claude answers @claude requests
             "cwd": "/path/to/repo",                (agent.py has all its keys)
             "models": {"opus": "opus",             optional: mention -> claude --model value;
@@ -108,6 +115,12 @@ class Config:
         for key in ("latex_root", "pdf", "synctex", "plan_dir", "hitl", "writing_root"):
             if entry.get(key):
                 entry[key] = self.resolve(entry[key])
+        if entry.get("writing"):
+            writing = dict(entry["writing"])
+            if writing.get("scripts"):
+                writing["scripts"] = self.resolve(writing["scripts"])
+            writing["bib"] = [self.resolve(b) for b in writing.get("bib") or []]
+            entry["writing"] = writing
         if entry.get("build"):
             build = dict(entry["build"])
             build["work_dir"] = self.resolve(build.get("work_dir") or os.path.join("var", "build", name))
