@@ -298,8 +298,10 @@ function updateStale() {
   const changed = (S.repo && S.repo.changed) || [];
   el.hidden = !changed.length;
   if (changed.length) {
-    el.textContent = `PDF is older than the source: ${changed.length} file${changed.length > 1 ? 's' : ''} edited since the build`;
-    el.title = changed.join('\n');
+    const msg = `PDF is older than the source: ${changed.length} file${changed.length > 1 ? 's' : ''} edited since the build`;
+    el.textContent = '⚠';
+    el.setAttribute('aria-label', msg);
+    el.title = `${msg}\n${changed.join('\n')}`;
   }
   updateFileState();
 }
@@ -762,19 +764,20 @@ async function select(sel, opts = {}) {
   const t = sel.kind === 'thread' ? S.threads.find((x) => x.id === sel.id)
     : { anchor: { plan: { type: 'plan', node: sel.id }, hitl: { type: 'hitl', item: sel.id } }[sel.kind] };
   try {
-    if (t && t.anchor) await goAnchor(t, opts.keep ? { stay: true } : {});   // status marks
+    // status marks and comments: a hidden PDF stays hidden (selecting does not change the layout)
+    if (t && t.anchor) await goAnchor(t, opts.keep || sel.kind === 'thread' ? { stay: true } : {});
   } catch (e) {
     say(e.message, true);
   }
 }
 
-async function goAnchor(t, go = {}) {   // go: status marks, passed on for plan nodes
+async function goAnchor(t, go = {}) {   // go.stay (status marks, comments): a hidden PDF stays hidden
   const a = t.anchor;
   if (a.type === 'source') {
     const at = t.at || a;
-    if (await openFile(a.file, { line: at.line, end: at.end_line, keep: true })) forward(a.file, at.line);
+    if (await openFile(a.file, { line: at.line, end: at.end_line, keep: true })) forward(a.file, at.line, go);
   } else if (a.type === 'pdf') {   // an older comment on a PDF spot: its spot, no source place
-    showPage(a.page, a.y);
+    if (!go.stay || layout.isShown('pdf')) showPage(a.page, a.y);
   } else if (a.type === 'plan') {
     const src = planPlace(S.plan.nodes[a.node] || { id: a.node });
     if (src && !src.missing && S.files.has(src.file) && src.live && src.how === 'marker') {

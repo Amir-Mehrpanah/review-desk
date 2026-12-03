@@ -1554,7 +1554,7 @@ try {
   await page.keyboard.press('Control+s');            // the editor has focus
   await page.waitForFunction(() => /Saved .* to the working tree/.test(document.getElementById('message').textContent));
   s = await state();
-  check('after saving, the page says the PDF is older than the source', s.stale, await page.textContent('#stale'));
+  check('after saving, the page says the PDF is older than the source', s.stale, await page.getAttribute('#stale', 'aria-label'));
   const onDisk = fs.readFileSync(srcFile, 'utf8');
   const st = gitSrc('status', '--porcelain', '--', path.join(args.prefix || '', plan.hitlFile));
   check('the save is in the source working tree, uncommitted, with no new commit or branch',
