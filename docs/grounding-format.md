@@ -65,8 +65,18 @@ is one outside comments and verbatim-like environments:
    ("claim changed since the check").
 2. Otherwise, exactly one live `\cite` in the file holds the `key`: that `\cite`, stale
    ("the sentence changed since the check"). This identifies the citation by its key.
-3. Otherwise no position and no icon, stale ("the citation is no longer in the file", or
-   "the key is cited N times; the record cannot be placed").
+3. Otherwise no position and no icon, stale. The reason names the text it is about, "the
+   build's source" (the PDF's side) or "the file on disk" (the editor's side): "the citation
+   is not in the build's source", "the key is cited N times in the build's source; the record
+   cannot be placed", "the file is not among the build's sources", and on the editor's side
+   "the citation is not in the file on disk", "the key is cited N times in the file on disk;
+   the record cannot be placed", "the file is not on disk". The page shows the PDF side's
+   reason as the server rewords it against the file on disk (`grounding.pdf_reason`): placed
+   on disk but not in the build's source, "Not in the current PDF: it was built before this
+   citation was added. Rebuild to place it." (or, when the build's source cites the key
+   several times, "Not placed in the current PDF: it was built before the text on disk.
+   Rebuild to place it."); in neither, "the citation is no longer in the file: neither in the
+   build's source nor on disk".
 
 Each side is placed in its own text by the same rules; lines are never mapped between them.
 The editor: the file as it is on disk now (the text the editor shows); the server sends the

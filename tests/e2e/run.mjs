@@ -994,6 +994,29 @@ try {
     const em3 = await edWait({ text: srcText, n: 1, stale: 'false' });
     check('grounding: the file restored on disk: the verdict icon is back after the anchor\'s \\cite',
       em3.length === 1 && em3[0].state === 'checked' && em3[0].verdict === 'grounded' && em3[0].before.endsWith(anchorG), JSON.stringify(em3));
+    // a citation added on disk after the build, with its record: the editor places it (the file on
+    // disk), the PDF cannot (the build's source); the popover says the PDF was built before it
+    {
+      const added = 'Added after the build~\\cite{later99}.';
+      const withAdded = srcText.replace(/\n$/, '') + '\n\n' + added + '\n';
+      const gAdded = JSON.parse(gtext);
+      gAdded.citations.push({ ...gAdded.citations.find((c) => c.file === g.file), id: 'e2e-later99', key: 'later99',
+        anchor: added, claim: added, line: withAdded.split('\n').length - 1, verdict: 'grounded' });
+      fs.writeFileSync(gfile, JSON.stringify(gAdded, null, 2));
+      fs.writeFileSync(srcFile, withAdded);
+      const laterSel = '.CodeMirror .gr-mark[data-key="later99"][data-verdict="grounded"]';
+      await page.waitForFunction((t) => { const { S } = window.reviewDesk; const e = S.docs.get(S.current); return e && e.doc.getValue() === t; },
+        withAdded, { timeout: 15000 }).catch(() => {});
+      const laterPop = await page.waitForSelector(laterSel, { timeout: 15000 }).then((el) =>
+        el.evaluate((x) => { x.focus(); return document.getElementById('gr-pop').textContent; }), () => null);
+      check('grounding: a citation added on disk after the build: its editor icon\'s popover says the PDF was built before it, not that it left the file',
+        !!laterPop && laterPop.includes('Not in the current PDF: it was built before this citation was added. Rebuild to place it.') &&
+        !laterPop.includes('no longer in the file'), JSON.stringify(laterPop && laterPop.slice(0, 200)));
+      await page.evaluate(() => document.activeElement && document.activeElement.blur());
+      fs.writeFileSync(gfile, gtext);
+      fs.writeFileSync(srcFile, srcText);
+      await edWait({ text: srcText, n: 1, stale: 'false' });
+    }
     // every icon at the top right of its own label: a key cited twice on a page and on a line,
     // a key list, a \cite at the end of a rendered line and at the start of a source line
     const placed = await checkPlacement(page);
@@ -2208,6 +2231,44 @@ try {
       both.every((b) => b.notice === `No place: two nodes on one paragraph: ${M.newNode}, ${M.node} above ${M.file}:${M.conflictLine}.` &&
         b.chip === 'two nodes, one paragraph' && b.buttons === 0) && rows.some((r) => r.line === M.lines[0]) &&
       fs.readFileSync(srcPath, 'utf8') === moved, JSON.stringify({ both, rows }));
+    fs.writeFileSync(srcPath, after);
+    await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, after, { timeout: 15000 }).catch(() => {});
+    // d. a marker naming no plan node, saved on disk (no build, no manual check): "Create node" in the plan pane and on
+    // its gutter mark; a click writes the plan file (backlog), the node shows its backlog icon at its marker line
+    const fresh = `${M.parent}-fresh`, at = M.lines[1] + 1;          // the second unplanned paragraph's first line in `after`
+    const pdfSha = await page.evaluate(() => window.reviewDesk.S.manifest.pdf.sha256);
+    const withNew = after.split('\n'); withNew.splice(at - 1, 0, `% plan: ${fresh}`);
+    fs.writeFileSync(srcPath, withNew.join('\n'));
+    await page.waitForSelector(`#list .conflict-row[data-marker="${fresh}"] button.create-node`, { timeout: 20000 }).catch(() => {});
+    const gutterAt = (l) => page.evaluate((l) => { const m = (window.reviewDesk.cm.lineInfo(l - 1).gutterMarkers || {})['rd-status'];
+      return m ? { id: m.dataset.id || null, create: m.dataset.create || null, text: m.textContent, cls: m.className } : null; }, l);
+    const offer = { button: await page.textContent(`#list .conflict-row[data-marker="${fresh}"] button.create-node`).catch(() => null),
+                    gutter: await gutterAt(at) };
+    check('a saved marker naming no plan node offers "Create node <id>" in the plan pane and on its gutter mark, with no build',
+      offer.button === `Create node ${fresh}` && !!offer.gutter && offer.gutter.create === fresh && !fs.existsSync(planFile(fresh)),
+      JSON.stringify(offer));
+    await page.click(`#list .conflict-row[data-marker="${fresh}"] button.create-node`);
+    await page.waitForSelector(`.plan-row[data-id="${fresh}"]`, { timeout: 15000 }).catch(() => {});
+    await page.waitForFunction(([id, l]) => { const m = (window.reviewDesk.cm.lineInfo(l - 1).gutterMarkers || {})['rd-status'];
+      return m && m.dataset.id === id; }, [fresh, at], { timeout: 15000 }).catch(() => {});
+    const made = { file: fs.existsSync(planFile(fresh)) ? fs.readFileSync(planFile(fresh), 'utf8') : '',
+      icon: await page.evaluate((id) => { const s = document.querySelector(`.plan-row[data-id="${id}"] .status`);
+        return s && [s.textContent, s.className]; }, fresh),
+      under: await page.evaluate(([id, p]) => window.reviewDesk.S.plan.nodes[id] && window.reviewDesk.S.plan.nodes[id].parent === p, [fresh, M.parent]),
+      gutter: await gutterAt(at), pdf: await page.evaluate(() => window.reviewDesk.S.manifest.pdf.sha256),
+      stray: await page.locator(`#list .conflict-row[data-marker="${fresh}"]`).count() };
+    check('Create node writes the plan file with that id (backlog, place: marker) under the section\'s node; the node shows the backlog icon in the tree and in the gutter at its marker line; the PDF is not rebuilt',
+      made.file.includes(`plan: ${fresh}\n`) && made.file.includes(`parent: ${M.parent}\n`) && made.file.includes('status: backlog\n') &&
+      made.file.includes('place: marker\n') && !!made.icon && made.icon[0] === '◇' && /st-backlog/.test(made.icon[1]) && made.under &&
+      !!made.gutter && made.gutter.id === fresh && made.gutter.text === '◇' && /st-backlog/.test(made.gutter.cls) &&
+      made.pdf === pdfSha && made.stray === 0, JSON.stringify(made));
+    // the marker moves on disk (a line above it): its mark follows, from the file on disk, with no build
+    fs.writeFileSync(srcPath, '% a line above\n' + withNew.join('\n'));
+    await page.waitForFunction(([id, l]) => { const m = (window.reviewDesk.cm.lineInfo(l - 1).gutterMarkers || {})['rd-status'];
+      return m && m.dataset.id === id; }, [fresh, at + 1], { timeout: 20000 }).catch(() => {});
+    const movedMark = await gutterAt(at + 1);
+    check('a marker moved by an edit on disk: its gutter mark moves to the new marker line (no build)',
+      !!movedMark && movedMark.id === fresh, JSON.stringify(movedMark));
     fs.writeFileSync(srcPath, after);
     await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, after, { timeout: 15000 }).catch(() => {});
   }

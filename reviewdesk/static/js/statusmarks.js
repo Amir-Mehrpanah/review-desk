@@ -2,8 +2,12 @@
 // done, half circle trial, ...) at the place of each plan node.
 // - Editor: a CodeMirror gutter (`rd-status`, left of the diff gutter and the line
 //   numbers) marks the node's line: a plan node placed by its \label, its heading or
-//   its paragraph's marker (plan.json source.how "label", "heading" or "marker": the
-//   paragraph's first line; inherited places get no mark).
+//   its paragraph's marker (source.how "label", "heading" or "marker": the marker's
+//   line, so a backlog or draft paragraph shows; inherited places get no mark). The
+//   line is the one on disk now (the server's plan check, app.livePlace), never the
+//   build's; before the check is in, the build's line as the editor has it now.
+//   A marker naming no plan node gets a "+" mark: a click creates that node
+//   (app.createNode), when the check gives it a parent.
 // - PDF: a small button in the left margin of the page, level with the node's exact
 //   place only: a plan node's line's SyncTeX boxes, or, for a \label line that typesets
 //   nothing, that label's place from the build (labels.json). No other line stands in: a node without an
@@ -28,7 +32,8 @@ const GAP = 11;      // points between the page's leftmost text and the icon's r
 const same = (a, b) => !!a && !!b && a.kind === b.kind && a.id === b.id;
 
 // app: {cm, pdf, S, select(sel), curLineOf(path, pubLine), placeOf(path, pubLine, labelKey) -> {rects},
-//       planMark(n) -> [mark, cls]}
+//       planMark(n) -> [mark, cls], livePlace(n) -> the node's place on disk now (or null),
+//       strayMarkers() -> [{file, line, nodes: [id], parent, why}], createNode(stray)}
 export class StatusMarks {
   constructor(app) {
     this.app = app;
@@ -44,6 +49,7 @@ export class StatusMarks {
       if (gutter !== GUTTER) return;
       const marker = (cm.lineInfo(line).gutterMarkers || {})[GUTTER];
       if (marker && marker.marks) this.pick(marker.marks);
+      else if (marker && marker.stray && marker.stray.parent) this.app.createNode(marker.stray);   // Create node
     });
     cm.on('gutterContextMenu', (_cm, line, gutter, ev) => {   // status edit
       if (gutter !== GUTTER) return;
@@ -88,8 +94,8 @@ export class StatusMarks {
   update() {
     const { S } = this.app;
     const key = S.manifest ? S.manifest.bundle_id : null;
-    if (key !== this.key || S.plan !== this.plan || S.sync !== this.sync || S.labels !== this.labels) {
-      this.key = key; this.plan = S.plan; this.sync = S.sync; this.labels = S.labels;
+    if (key !== this.key || S.plan !== this.plan || S.sync !== this.sync || S.labels !== this.labels || S.planCheck !== this.check) {
+      this.key = key; this.plan = S.plan; this.sync = S.sync; this.labels = S.labels; this.check = S.planCheck;
       this.marks = this.compute();
     }
     this.draw();
@@ -97,20 +103,24 @@ export class StatusMarks {
 
   draw() { this.drawGutter(); this.drawPdf(); }
 
-  // [{sel, file, line (published), mark, cls, label, rect: {page, x, y, h} | null}]
+  // [{sel, file, line (published), mark, cls, label, rect: {page, x, y, h} | null,
+  //   edit: {file, line} (the editor's line on disk now) | null | undefined (no check yet)}]
   compute() {
-    const { S, planMark, placeOf } = this.app;
+    const { S, planMark, placeOf, livePlace } = this.app;
     const out = [];
     const rectOf = (file, line, key) => placeOf(file, line, key).rects[0] || null;
+    const exact = (src) => !!src && !src.missing && !!src.line && S.files.has(src.file) && ['label', 'heading', 'marker'].includes(src.how);
     for (const n of Object.values(S.plan.nodes || {})) {
-      const src = n.source;
-      if (!src || src.missing || !src.line || !S.files.has(src.file) || !['label', 'heading', 'marker'].includes(src.how)) continue;
+      const src = n.source, live = S.planCheck && livePlace ? livePlace(n) : undefined;
+      const edit = live === undefined ? undefined
+        : exact(live) ? { file: live.file, line: live.how === 'marker' ? live.marker_line : live.line } : null;
+      if (!exact(src) && !edit) continue;
       const [mark, cls] = planMark(n);
-      // a heading, a marker's paragraph (its first line): its line's boxes; a \label: its line's boxes,
-      // else (a line that typesets nothing) the label's place
-      out.push({ sel: { kind: 'plan', id: n.id }, file: src.file, line: src.line, mark, cls,
-                 label: [n.title, n.status || 'no status', n.note].filter(Boolean).join(' · '),
-                 rect: rectOf(src.file, src.line, src.how === 'label' ? src.label : null) });
+      // the PDF: the build's place. A heading, a marker's paragraph (its first line): its line's boxes;
+      // a \label: its line's boxes, else (a line that typesets nothing) the label's place
+      out.push({ sel: { kind: 'plan', id: n.id }, file: exact(src) ? src.file : null, line: exact(src) ? src.line : null, mark, cls,
+                 label: [n.title, n.status || 'no status', n.note].filter(Boolean).join(' · '), edit,
+                 rect: exact(src) ? rectOf(src.file, src.line, src.how === 'label' ? src.label : null) : null });
     }
     return out;
   }
@@ -131,9 +141,10 @@ export class StatusMarks {
     if (!this.on || !S.current) return;
     const byLine = new Map();
     for (const m of this.marks) {
-      if (m.file !== S.current) continue;
-      const at = curLineOf(m.file, m.line);
-      if (!at) continue;   // that line of the last build is not in the file as it is now: no mark
+      // the line on disk now (the check's), else, before the check is in, the build's line as it is now
+      const at = m.edit !== undefined ? (m.edit && m.edit.file === S.current ? m.edit.line : null)
+        : m.file === S.current ? curLineOf(m.file, m.line) : null;
+      if (!at) continue;   // no place in the file as it is now: no mark
       const line = Math.min(at, cm.lineCount()) - 1;
       if (!byLine.has(line)) byLine.set(line, []);
       byLine.get(line).push(m);
@@ -146,6 +157,15 @@ export class StatusMarks {
                             dataset: { kind: first.sel.kind, id: first.sel.id, count: marks.length } }, first.mark);
       el.marks = marks;
       cm.setGutterMarker(line, GUTTER, el);
+    }
+    // a marker naming no plan node: "+", a click creates the node (Create node)
+    for (const c of (this.app.strayMarkers ? this.app.strayMarkers() : [])) {
+      if (c.file !== S.current || byLine.has(c.line - 1)) continue;
+      const id = c.nodes[0];
+      const el = h('div', { class: 'rd-status-mark status st-none rd-create-node', dataset: { create: id },
+                            title: c.parent ? `No plan node ${id}: click to create it under ${c.parent} (backlog)` : `No plan node ${id}: ${c.why}` }, '+');
+      el.stray = c;
+      cm.setGutterMarker(c.line - 1, GUTTER, el);
     }
   }
 

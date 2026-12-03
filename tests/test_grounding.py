@@ -62,7 +62,28 @@ class LoadTest(unittest.TestCase):
         c = self.load([record()], text=INTRO + INTRO)["citations"][0]
         self.assertEqual((c["line"], c["anchor_status"], c["stale"], c["rule"], c["at"]), (None, "ambiguous", True, "c", []))
         self.assertNotIn("cite", c)
-        self.assertEqual(c["stale_reason"], "the key is cited 4 times; the record cannot be placed")
+        self.assertEqual(c["stale_reason"], "the key is cited 4 times in the build's source; the record cannot be placed")
+
+    def test_on_disk_but_not_in_the_build_the_pdf_was_built_before(self):
+        built = "\\section{Intro}\nNothing cited yet.\n"
+        disk = lambda name: (INTRO, "sha1") if name == "sec/intro.tex" else None
+        c = self.load([record()], text=built, read_editor=disk)["citations"][0]
+        self.assertEqual((c["rule"], c["line"], c["at"], c["editor"]["rule"], c["editor"]["line"], c["editor"]["stale"]),
+                         ("c", None, [], "a", 2, False))
+        self.assertEqual(c["stale_reason"],
+                         "Not in the current PDF: it was built before this citation was added. Rebuild to place it.")
+        twice = "\\section{Intro}\nOne~\\cite{lap19}.\nTwo~\\cite{x,lap19}.\n"
+        c = self.load([record()], text=twice, read_editor=disk)["citations"][0]
+        self.assertEqual(c["stale_reason"], "Not placed in the current PDF: it was built before the text on disk. Rebuild to place it.")
+
+    def test_in_neither_the_build_nor_on_disk_the_citation_is_gone(self):
+        gone = "\\section{Intro}\nNothing cited.\n"
+        c = self.load([record()], text=gone, read_editor=lambda name: (gone, "sha1"))["citations"][0]
+        self.assertEqual((c["rule"], c["editor"]["rule"]), ("c", "c"))
+        self.assertEqual(c["editor"]["stale_reason"], "the citation is not in the file on disk")
+        self.assertEqual(c["stale_reason"], "the citation is no longer in the file: neither in the build's source nor on disk")
+        # without a file on disk to compare, the reason stays about the build's source
+        self.assertEqual(self.load([record()], text=gone)["citations"][0]["stale_reason"], "the citation is not in the build's source")
 
     def test_which_cite_of_a_line_holds_the_key(self):
         c = self.load([record(line=3, anchor="and~\\cite{b2,lap19}", claim="Two at once")])["citations"][0]
@@ -167,11 +188,13 @@ class FindCiteTest(unittest.TestCase):
     def test_rule_c_the_key_cited_twice(self):
         text = "\\section{Intro}\nOne~\\cite{lap19}.\nTwo~\\cite{x,lap19}.\n"
         self.assertEqual(self.place(record(), text),
-                         ("c", None, None, True, "the key is cited 2 times; the record cannot be placed"))
+                         ("c", None, None, True, "the key is cited 2 times in the build's source; the record cannot be placed"))
 
     def test_rule_c_the_citation_gone(self):
         self.assertEqual(self.place(record(), "\\section{Intro}\nNothing cited.\n"),
-                         ("c", None, None, True, "the citation is no longer in the file"))
+                         ("c", None, None, True, "the citation is not in the build's source"))
+        self.assertEqual(grounding.find_cite(record(), "Nothing.\n", "disk")["stale_reason"],
+                         "the citation is not in the file on disk")
         self.assertEqual(self.place(record(), None)[:2], ("c", None))
 
     def test_a_commented_out_cite_is_not_counted(self):
@@ -205,7 +228,7 @@ class FindCiteTest(unittest.TestCase):
         # the key cited again later in the chapter: no place at all, never the old line's end or another \cite
         later = REPORTED_AFTER + "\nThe flocks return each spring~\\cite{smith_alpha_2020}.\n"
         self.assertEqual(self.place(REPORTED[1], later),
-                         ("c", None, None, True, "the key is cited 2 times; the record cannot be placed"))
+                         ("c", None, None, True, "the key is cited 2 times in the build's source; the record cannot be placed"))
         self.assertEqual(self.place(REPORTED[0], later)[0], "b")
 
 

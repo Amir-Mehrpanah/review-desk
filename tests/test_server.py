@@ -450,6 +450,9 @@ class LiveGroundingTest(unittest.TestCase):
         self.write("grounded")
         before = self.client.call("/api/p/demo/grounding")[1]
         self.assertEqual(before["citations"][0]["editor"]["rule"], "c")
+        self.assertEqual(before["citations"][0]["editor"]["stale_reason"], "the citation is not in the file on disk")
+        self.assertEqual(before["citations"][0]["stale_reason"],
+                         "the citation is no longer in the file: neither in the build's source nor on disk")
         intro = os.path.join(self.project["latex_root"], "sec", "intro.tex")
         with open(intro, "w") as handle:
             handle.write(helpers.INTRO.replace("Second paragraph.", "Second paragraph~\\cite{k}."))
@@ -459,6 +462,8 @@ class LiveGroundingTest(unittest.TestCase):
         self.assertEqual(data["stamp"], live["grounding"])
         c = data["citations"][0]
         self.assertEqual((c["rule"], c["line"]), ("c", None))   # the PDF's sources: no \cite of k
+        self.assertEqual(c["stale_reason"],   # placed on disk, not in the build's source: the PDF is older
+                         "Not in the current PDF: it was built before this citation was added. Rebuild to place it.")
         self.assertEqual(c["editor"], {"sha": live["files"]["sec/intro.tex"], "rule": "b", "line": 5,
                                        "ch": len("Second paragraph~\\cite{k}"), "stale": True,
                                        "stale_reason": "the sentence changed since the check"})
@@ -466,6 +471,8 @@ class LiveGroundingTest(unittest.TestCase):
             handle.write(helpers.INTRO + "Third~\\cite{k}.\n\nFourth~\\cite{k}.\n")
         c = self.client.call("/api/p/demo/grounding")[1]["citations"][0]
         self.assertEqual((c["editor"]["rule"], c["editor"]["line"], c["editor"]["ch"]), ("c", None, None))
+        self.assertEqual(c["editor"]["stale_reason"], "the key is cited 2 times in the file on disk; the record cannot be placed")
+        self.assertEqual(c["stale_reason"], "the citation is not in the build's source")
 
     def test_redo_opens_one_claude_chat_on_the_exact_cite(self):
         """Redo check: a Claude chat anchored on exactly the record's \\cite in the file on

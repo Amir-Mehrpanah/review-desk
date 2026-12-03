@@ -124,6 +124,67 @@ class PlanNodeTest(unittest.TestCase):
         self.assertEqual(self.check()["removed"], [])
         self.assertEqual(self.read(), INTRO)
 
+    def test_live_places_follow_the_files_on_disk(self):
+        """Every node's place is read from the files on disk now: a marker moved by an
+        edit (no build) is at its new line; a label node too; /live's plan stamp changes
+        with the plan files."""
+        before = self.check()["nodes"]
+        self.assertEqual((before["01-intro-p1"]["marker_line"], before["01-intro"]["how"], before["01-intro"]["line"]),
+                         (3, "label", 2))
+        helpers.write(self.intro, "% a new first line\n\n" + INTRO)
+        after = self.check()["nodes"]
+        self.assertEqual((after["01-intro-p1"]["marker_line"], after["01-intro-p1"]["line"], after["01-intro"]["line"]),
+                         (5, 6, 4))
+        self.assertEqual(self.served_plan()["01-intro-p1"]["source"]["marker_line"], 3)   # the bundle is as it was
+        stamp = self.client.call("/api/p/demo/live")[1]["plan"]
+        self.assertEqual(self.client.call("/api/p/demo/live")[1]["plan"], stamp)
+        helpers.write(os.path.join(self.plans, "01-intro-p9.md"), plan_md("01-intro-p9", "01-intro"))
+        self.assertNotEqual(self.client.call("/api/p/demo/live")[1]["plan"], stamp)
+
+    def test_create_node_for_a_marker_naming_no_node(self):
+        helpers.write(self.intro, INTRO.replace("\nSecond", "\n% plan: 01-intro-new\nSecond"))
+        stray = [c for c in self.check()["conflicts"] if c["reason"] == "a marker naming no plan node"]
+        self.assertEqual([(c["line"], c["nodes"], c["parent"], c["why"]) for c in stray], [(6, ["01-intro-new"], "01-intro", None)])
+        for body in ({"line": 7, "node": "01-intro-new"},           # not the marker's line
+                     {"line": 6, "node": "01-intro-other"}):        # not the id the marker names
+            status, out, _ = self.client.call("/api/p/demo/plannode", dict(body, action="create", file="sec/intro.tex"))
+            self.assertEqual(status, 409, out)
+        self.assertNotIn("01-intro-new.md", os.listdir(self.plans))
+        status, out, _ = self.client.call("/api/p/demo/plannode",
+                                          {"action": "create", "file": "sec/intro.tex", "line": 6, "node": "01-intro-new"})
+        self.assertEqual(status, 200, out)
+        with open(os.path.join(self.plans, "01-intro-new.md"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "---\nplan: 01-intro-new\nproject: demo\nparent: 01-intro\nstatus: backlog\n"
+                             "title: 01-intro-new\nplace: marker\n---\n\n# 01-intro-new\n\n**Source:** `sec/intro.tex`.\n\n"
+                             "A paragraph of `01-intro`, placed by its marker `% plan: 01-intro-new` in the source.\n")
+        served = self.served_plan()["01-intro-new"]
+        self.assertEqual((served["status"], served["parent"]), ("backlog", "01-intro"))
+        after = self.check()
+        self.assertEqual([c for c in after["conflicts"] if c["reason"] == "a marker naming no plan node"], [])
+        self.assertEqual({k: after["nodes"]["01-intro-new"][k] for k in ("how", "marker_line", "line")},
+                         {"how": "marker", "marker_line": 6, "line": 7})
+        self.assertEqual(self.read(), INTRO.replace("\nSecond", "\n% plan: 01-intro-new\nSecond"))   # the source is not written
+        status, out, _ = self.client.call("/api/p/demo/plannode",                                  # once only
+                                          {"action": "create", "file": "sec/intro.tex", "line": 6, "node": "01-intro-new"})
+        self.assertEqual(status, 409, out)
+
+    def test_create_node_refuses_a_marker_not_above_a_prose_paragraph(self):
+        helpers.write(self.intro, INTRO + "\n% plan: 01-intro-loose\n\n\\begin{figure}\n\\centering\n\\end{figure}\n")
+        stray = [c for c in self.check()["conflicts"] if c["reason"] == "a marker naming no plan node"]
+        self.assertEqual([(c["line"], c["parent"], c["why"]) for c in stray],
+                         [(9, None, "the marker at sec/intro.tex:9 is not directly above a prose paragraph")])
+        status, out, _ = self.client.call("/api/p/demo/plannode",
+                                          {"action": "create", "file": "sec/intro.tex", "line": 9, "node": "01-intro-loose"})
+        self.assertEqual(status, 409, out)
+        self.assertIn("not directly above a prose paragraph", out["error"])
+        self.assertNotIn("01-intro-loose.md", os.listdir(self.plans))
+        # a marker above a float, not prose, is refused too
+        helpers.write(self.intro, INTRO + "\n% plan: 01-intro-loose\n\\begin{figure}\n\\centering\n\\end{figure}\n")
+        status, out, _ = self.client.call("/api/p/demo/plannode",
+                                          {"action": "create", "file": "sec/intro.tex", "line": 9, "node": "01-intro-loose"})
+        self.assertEqual(status, 409, out)
+        self.assertNotIn("01-intro-loose.md", os.listdir(self.plans))
+
 
     def cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
@@ -147,6 +208,15 @@ class PlanNodeTest(unittest.TestCase):
         self.assertEqual(self.check()["unplanned"], [])
         self.assertEqual(self.cli("goal", "demo", "01-intro-p2")[:2], (0, os.path.join(self.plans, "01-intro-p2.goal.json") + "\n"))
         self.assertEqual(self.cli("goal", "demo", "02-none")[0], 1)
+
+    def test_cli_create_node_is_the_desks_create_node(self):
+        helpers.write(self.intro, INTRO.replace("\nSecond", "\n% plan: 01-intro-new\nSecond"))
+        code, out, err = self.cli("create-node", "demo", "--id", "01-intro-new", "--file", "sec/intro.tex", "--line", "7")
+        self.assertEqual((code, out, err.strip()), (1, "", "review-desk: sec/intro.tex:7 is not the marker % plan: 01-intro-new"))
+        code, out, err = self.cli("create-node", "demo", "--id", "01-intro-new", "--file", "sec/intro.tex", "--line", "6")
+        self.assertEqual((code, out, err), (0, "01-intro-new\n", ""))
+        with open(os.path.join(self.plans, "01-intro-new.md"), encoding="utf-8") as handle:
+            self.assertIn("parent: 01-intro\nstatus: backlog\ntitle: 01-intro-new\nplace: marker\n", handle.read())
 
 
 if __name__ == "__main__":

@@ -238,7 +238,7 @@ export class Grounding {
     const pending = this.pendingRedo(c);
     const e = c.editor;
     const reason = !c.id ? 'This record has no id to name in the request.'
-      : !e || e.line == null ? `No exact place of this \cite in ${c.file} on disk (${(e && e.stale_reason) || 'not placed'}): nothing to anchor the request on.`
+      : !e || e.line == null ? `No exact place of this \\cite in ${c.file}: ${(e && e.stale_reason) || 'not placed'}; nothing to anchor the request on.`
       : '';
     const label = pending ? `Redo ${pending.request.state === 'working' ? 'in progress' : 'queued'}: open thread` : 'Redo check';
     const b = h('button', { type: 'button', class: 'gr-redo' + (pending ? ' pending' : ''),

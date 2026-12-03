@@ -15,9 +15,12 @@ grounding.json:
         "anchor_status"   found | moved | not found | ambiguous | no cite in anchor
                           | no file,
         "stale"           true when the claim no longer matches the text,
-        "stale_reason"    why (claim changed, the sentence changed, ...),
+        "stale_reason"    why (claim changed, the sentence changed, ...); for rule c
+                          a statement about the build's source, or pdf_reason()'s
+                          when the record places in the file on disk,
         "editor"          the same rules against the file the editor shows
                           (editor_place): {sha, rule, line, ch, stale, stale_reason},
+                          its rule c reasons about the file on disk,
         "paper_status"    papers[key].status when given; missing and mismatch
                           (the downloaded PDF is not the cited work) make the
                           verdict unavailable,
@@ -223,7 +226,11 @@ def live_cites(text):
     return out
 
 
-def find_cite(record, text):
+# which text a placement is against: its name in the rule c reasons
+TEXTS = {"build": "the build's source", "disk": "the file on disk"}
+
+
+def find_cite(record, text, against="build"):
     """The exact \\cite of `record` in `text` (a file's text, or None), by these
     rules and nothing else (docs/grounding-format.md, Placement):
       a  the record's anchor occurs verbatim exactly once and exactly one live
@@ -232,12 +239,16 @@ def find_cite(record, text):
       b  else exactly one live \\cite in the file holds the key: that \\cite,
          stale (the sentence changed since the check);
       c  else no position.
+    `against` ("build": the bundle's copy of the sources, or "disk": the file on
+    disk) names the text in the rule c reasons.
     -> {"rule", "line", "ch", "cite": {nth, count, key_index, keys}, "anchor_status",
         "stale", "stale_reason"}; rule c has line, ch and cite None."""
     key = str(record.get("key") or "")
+    where = TEXTS[against]
     if text is None:
         return {"rule": "c", "line": None, "ch": None, "cite": None, "anchor_status": "no file",
-                "stale": True, "stale_reason": "the file is not among the sources"}
+                "stale": True, "stale_reason": "the file is not among the build's sources" if against == "build"
+                else "the file is not on disk"}
     cites = live_cites(text)
     words = record.get("anchor") or ""
     hits = anchor_mod.occurrences(text, words)
@@ -258,8 +269,8 @@ def find_cite(record, text):
         out = _placed("b", holding[0], key)
         out.update(anchor_status=status, stale=True, stale_reason="the sentence changed since the check")
         return out
-    reason = ("the citation is no longer in the file" if not holding else
-              "the key is cited {} times; the record cannot be placed".format(len(holding)))
+    reason = ("the citation is not in {}".format(where) if not holding else
+              "the key is cited {} times in {}; the record cannot be placed".format(len(holding), where))
     return {"rule": "c", "line": None, "ch": None, "cite": None, "anchor_status": status,
             "stale": True, "stale_reason": reason}
 
@@ -285,9 +296,26 @@ def editor_place(record, text, sha):
     now (blob id `sha`): {"sha", "rule", "line" (1-based), "ch", "stale",
     "stale_reason"}, line and ch None for rule c. The page draws it only while its
     copy of the file is exactly that blob."""
-    out = find_cite(record, text)
+    out = find_cite(record, text, "disk")
     return {"sha": sha, "rule": out["rule"], "line": out["line"], "ch": out["ch"],
             "stale": out["stale"], "stale_reason": out["stale_reason"]}
+
+
+def pdf_reason(c, editor):
+    """The PDF side's stale_reason of record `c` (placed in the build's source:
+    rule, stale_reason) given its `editor` place (in the file on disk). A record
+    the build's source cannot place but the file on disk can: the PDF was built
+    before that text. Not placed in either: the citation is no longer in the file."""
+    if c.get("rule") != "c" or not editor:
+        return c.get("stale_reason")
+    if editor.get("rule") != "c":
+        if c.get("stale_reason") == "the citation is not in " + TEXTS["build"]:
+            return "Not in the current PDF: it was built before this citation was added. Rebuild to place it."
+        return "Not placed in the current PDF: it was built before the text on disk. Rebuild to place it."
+    if c.get("stale_reason") == "the citation is not in " + TEXTS["build"] and \
+            editor.get("stale_reason") == "the citation is not in " + TEXTS["disk"]:
+        return "the citation is no longer in the file: neither in the build's source nor on disk"
+    return c.get("stale_reason")
 
 
 def load(path, files, read_source, project_root=None, latex_root=None, marks=None, read_editor=None):
@@ -297,6 +325,7 @@ def load(path, files, read_source, project_root=None, latex_root=None, marks=Non
     `read_editor(name)` -> (text, blob sha) or None: the file as the editor shows
     it (the server: on disk now), each record's `editor` placed in it; default
     the sources' text."""
+    on_disk = read_editor is not None   # else the editor's place is the sources' own: no PDF-side rewording
     if read_editor is None:
         def read_editor(name):
             text = read_source(name)
@@ -335,6 +364,8 @@ def load(path, files, read_source, project_root=None, latex_root=None, marks=Non
                       for m in where.get((item["file"], item["line"], item["cite"]["nth"]), [])] if item.get("cite") else []
         shown = read_editor(name) if name else None
         item["editor"] = editor_place(record, shown[0], shown[1]) if shown else editor_place(record, None, None)
+        if on_disk:
+            item["stale_reason"] = pdf_reason(item, item["editor"])
         out["citations"].append(item)
     return out
 

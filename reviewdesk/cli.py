@@ -13,6 +13,8 @@
     review-desk angles status PROJECT UNIT...   choice and open comments per unit (for workflows)
     review-desk plan add-node PROJECT --file FILE --line N --parent ID
                                          a plan node and its marker for a paragraph; prints its id
+    review-desk plan create-node PROJECT --id ID --file FILE --line N
+                                         the plan file of the id the marker at line N names (backlog)
     review-desk plan goal PROJECT ID     the path of a plan node's goal data (ID.goal.json)
 
 Run `review-desk COMMAND --help` for the options of a command.
@@ -380,7 +382,8 @@ def cmd_angles(args):
 # ---- plan nodes ----------------------------------------------------------------
 def cmd_plan(args):
     """plan add-node: what the desk's "Add node" does (planmarks.add_node), for a
-    paragraph the writing loop names; plan goal: the node's goal data path."""
+    paragraph the writing loop names; plan create-node: the desk's "Create node"
+    (planmarks.create_node); plan goal: the node's goal data path."""
     project = _config(args).project(args.project)
     plan_dir = project.get("plan_dir")
     if not plan_dir or not os.path.isdir(plan_dir):
@@ -391,8 +394,10 @@ def cmd_plan(args):
             raise planmarks.PlanNodeError("no plan node {}".format(args.id))
         print(goaldata.path(plan_dir, args.id))
         return
-    if args.id or not args.file or args.line is None or not args.parent:
-        raise planmarks.PlanNodeError("add-node takes PROJECT, --file, --line and --parent")
+    creating = args.action == "create-node"
+    if args.id or not args.file or args.line is None or not (args.node_id if creating else args.parent):
+        raise planmarks.PlanNodeError("add-node takes PROJECT, --file, --line and --parent" if not creating
+                                      else "create-node takes PROJECT, --id, --file and --line")
     src = source.Source.at(project["latex_root"])
     if src is None:
         raise planmarks.PlanNodeError("the project's sources are not in a git repository, so no marker can be saved")
@@ -409,6 +414,11 @@ def cmd_plan(args):
 
     names = bundle.source_files(project["latex_root"], tracked_only=True) + [args.file]
     markers = planmarks.Markers(names, read, project["main"])
+    if creating:   # the desk's Create node: the marker's unknown id gets its plan file
+        tree = plantree.resolve_sources(tree, read, files=names, main=project["main"], markers=markers)
+        planmarks.create_node(plan_dir, tree, names, read, args.file, args.line, args.node_id, project["main"], markers)
+        print(args.node_id)
+        return
     node_id = planmarks.add_node(plan_dir, tree, set(markers.by_id) | set(tree["nodes"]), args.file, read(args.file),
                                  args.line, args.parent, lambda text: src.save(args.file, text, sha),
                                  main=args.file == project["main"])
@@ -492,11 +502,12 @@ def build_parser():
     p.set_defaults(func=cmd_angles)
 
     p = sub.add_parser("plan", help="add a paragraph's plan node; find a node's goal data")
-    p.add_argument("action", choices=["add-node", "goal"])
+    p.add_argument("action", choices=["add-node", "create-node", "goal"])
     p.add_argument("project")
     p.add_argument("id", nargs="?", help="goal: the plan node id")
-    p.add_argument("--file", help="add-node: the .tex file, relative to the LaTeX root")
-    p.add_argument("--line", type=int, help="add-node: the first line of the paragraph")
+    p.add_argument("--file", help="add-node, create-node: the .tex file, relative to the LaTeX root")
+    p.add_argument("--line", type=int, help="add-node: the first line of the paragraph; create-node: the marker's line")
+    p.add_argument("--id", dest="node_id", help="create-node: the id its marker names")
     p.add_argument("--parent", help="add-node: the plan node id the new node goes under")
     p.set_defaults(func=cmd_plan)
 

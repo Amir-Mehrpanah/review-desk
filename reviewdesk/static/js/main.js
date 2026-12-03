@@ -521,10 +521,12 @@ function drawPlan(list, filter) {
     for (const u of loose) list.append(unplannedRow(u, 0));
     for (const c of strays) {
       list.append(h('div', { class: 'row para-row conflict-row', title: `${c.file}:${c.line}`,
-        onclick: () => goLines(c.file, c.line, c.line) },
+        dataset: { file: c.file, line: c.line, marker: c.nodes[0] }, onclick: () => goLines(c.file, c.line, c.line) },
         h('span', { class: 'twist none' }), h('span', { class: 'status st-stale' }, '!'),
         h('span', { class: 'row-main' }, h('span', { class: 'row-title' }, c.nodes.join(', ')),
-          h('span', { class: 'row-note' }, `${c.reason} · ${c.file}:${c.line}`))));
+          h('span', { class: 'row-note' }, `${c.reason} · ${c.file}:${c.line}` + (c.why ? ` · ${c.why}` : ''))),
+        c.parent ? h('button', { type: 'button', class: 'create-node', title: `Create the plan node ${c.nodes[0]} under ${c.parent} (backlog)`,
+          onclick: (ev) => { ev.stopPropagation(); createNode(c); } }, `Create node ${c.nodes[0]}`) : null));
     }
   }
   drawTree(list, filter, {
@@ -546,8 +548,11 @@ function drawPlan(list, filter) {
 // file load and save the server checks the files on disk (GET plancheck): paragraphs
 // with no marker (listed under the node whose section holds them, with "Add node"),
 // nodes whose marker was removed ("Remove node"), and two nodes on one paragraph
-// (shown, no fix). A marker node's place comes from this check: lines of the file on
-// disk now. Nothing is written without a click.
+// (shown, no fix), and markers naming no plan node ("Create node <id>", here and on the
+// marker's gutter mark). Every node's place in the editor comes from this check: lines
+// of the files on disk now (labels, headings, markers); the PDF keeps the build's. The
+// /live poll's stamp of the source and plan files runs it again when they change.
+// Nothing is written without a click.
 const EMPTY_CHECK = { unplanned: [], conflicts: [], removed: [], files: [], nodes: {}, shas: {}, order: {} };
 // one check at a time: calls while one runs make one more run after it (the promise of that run)
 let planCheckRun = null, planCheckAgain = null;
@@ -560,6 +565,7 @@ function refreshPlanCheck() {
     S.planCheck = check;
     drawList();
     if (S.selected && S.selected.kind === 'plan') drawDetail();
+    if (statusMarks) statusMarks.update();   // the editor's plan marks: the places on disk now
   }).catch(() => {}).finally(() => { planCheckRun = null; });
   return planCheckRun;
 }
@@ -571,12 +577,26 @@ function planKids(n, check) {
   const kids = order.filter((k) => S.plan.nodes[k] && (n.children || []).includes(k));
   return kids.concat((n.children || []).filter((k) => !kids.includes(k)));
 }
-const markerish = (src) => !!src && (src.how === 'marker' || !!src.conflict || !!src.removed);
-// a plan node's place: the check's (lines on disk now, live) for a node placed by a marker, else the bundle's
+// a plan node's place: the check's (label, heading, marker or inherited: lines of the files on disk now, live)
+// once the check is in, else the bundle's
 function planPlace(n) {
-  const live = n && S.planCheck && S.planCheck.nodes[n.id];
-  if (live && (markerish(live) || markerish(n.source))) return { ...live, live: true };
-  return n && n.source;
+  if (!n) return n;
+  if (S.planCheck) { const live = S.planCheck.nodes[n.id]; return live ? { ...live, live: true } : null; }
+  return n.source;
+}
+// a marker naming no plan node: "Create node <id>" (the check's parent; none: why not)
+const strayMarkers = () => ((S.planCheck || EMPTY_CHECK).conflicts).filter((c) => c.reason === 'a marker naming no plan node');
+async function createNode(c) {
+  const id = c.nodes[0];
+  try {
+    const r = await api(`/api/p/${S.project}/plannode`, { action: 'create', file: c.file, line: c.line, node: id });
+    await afterPlanNode(r);
+    say(`Created plan node ${id} under ${c.parent} (backlog), placed by its marker at ${c.file}:${c.line}` +
+        (r.bundle ? '' : ' (the plan pane updates when the running build ends)'));
+  } catch (e) {
+    say(e.message, true);
+    refreshPlanCheck();
+  }
 }
 // a node with goal data: its writing-loop status
 function goalChip(n) {
@@ -586,7 +606,7 @@ function goalChip(n) {
 }
 function placeChip(n) {
   const src = planPlace(n);
-  if (!src || !src.live || !src.missing) return null;
+  if (!src || !src.live || !(src.removed || src.conflict)) return null;
   return h('span', { class: 'chip warn', title: src.reason }, src.removed ? 'marker removed' : 'two nodes, one paragraph');
 }
 function unplannedRow(u, depth) {
@@ -752,8 +772,11 @@ async function goAnchor(t, go = {}) {   // go: status marks, passed on for plan 
     showPage(a.page, a.y);
   } else if (a.type === 'plan') {
     const src = planPlace(S.plan.nodes[a.node] || { id: a.node });
-    if (src && !src.missing && S.files.has(src.file) && src.live) {
+    if (src && !src.missing && S.files.has(src.file) && src.live && src.how === 'marker') {
       await goLines(src.file, src.line, src.end_line || src.line, go);
+    } else if (src && !src.missing && S.files.has(src.file) && src.live) {   // a label or heading on disk now: its PDF place by forward search
+      const line = await openFile(src.file, { line: src.line, keep: true });
+      if (typeof line === 'number') forward(src.file, line, { keep: true, ...go, ...(src.how === 'label' && src.label ? { label: src.label } : {}) });
     } else if (src && !src.missing && S.files.has(src.file)) {
       await goSource(src.file, src.line || 1, { keep: true, ...go, ...(src.how === 'label' && src.label ? { label: src.label } : {}) });
     }
@@ -1177,7 +1200,7 @@ async function refreshReview(force) {
 async function loadProject(id) {
   storePlace();                     // the place in the project being left
   S.project = id; placed = false;
-  S.docs.clear(); S.selected = null; S.planCheck = null;
+  S.docs.clear(); S.selected = null; S.planCheck = null; S.planStamp = undefined;
   clearEditor();
   say('Loading…');
   await Promise.all([fetchBundle(id), loadSettings(id)]);
@@ -1311,6 +1334,10 @@ async function pollLive() {
   // HEAD moved (a commit made outside the desk): the change bars are against the new HEAD
   if (live.head !== undefined && S.head !== undefined && live.head !== S.head && diffDesk) diffDesk.reset();
   S.head = live.head;
+  // plan markers: a source file or a plan file changed on disk (open in the editor or not): check again
+  const planStamp = JSON.stringify([live.plan, live.files]);
+  if (S.planStamp !== undefined && planStamp !== S.planStamp) refreshPlanCheck();
+  S.planStamp = planStamp;
   // a loaded file changed on disk: show the disk's text (syncFromDisk)
   if (!B.reloading) for (const path of [...S.docs.keys()]) await syncFromDisk(path, (live.files || {})[path]);
 }
@@ -1699,6 +1726,7 @@ async function boot() {
   // status marks: the plan pane's status icons beside the text, in the editor gutter and the PDF margin
   statusMarks = new StatusMarks({ cm, pdf, S, curLineOf, placeOf, select: (sel) => select(sel, { keep: true }),
     planMark: (n) => [STATUS_MARK[n.status] || '?', 'st-' + (n.status || 'none')],
+    livePlace: planPlace, strayMarkers, createNode,   // plan markers: editor places on disk now; Create node
     statusMenu: (sel, el) => openStatusMenu(sel, el) });   // status edit
   window.reviewDesk.statusMarks = statusMarks;
   // selection comment: an icon above a selection in the editor or the PDF opens the composer

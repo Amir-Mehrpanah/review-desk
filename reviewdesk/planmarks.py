@@ -28,13 +28,16 @@ one marker:
   the plan node whose section holds it (`section_node`);
 - two nodes on one paragraph: two or more markers above one paragraph, or a
   marker that is not directly above a paragraph's first line, or one node id
-  on several marker lines, or a marker naming no plan node;
+  on several marker lines, or a marker naming no plan node (that one with the
+  parent a Create node would put it under, `create_parent`);
 - a removed marker: a node that is placed by a marker (`place: marker` in its
   front matter) and whose id is on no marker line.
 
 Nothing here writes a source file itself; `add_node` writes a new plan file
 and hands the source with the new marker to its caller's save (the desk's
-"Add node" and `review-desk plan add-node`).
+"Add node" and `review-desk plan add-node`); `create_node` writes the plan file
+of a marker's unknown id (the desk's "Create node" and `review-desk plan
+create-node`). `write_node` is their one writer of plan files.
 """
 import os
 import re
@@ -240,9 +243,10 @@ def check(tree, files, read_file, main=None, markers=None):
             if mark["paragraph"] is None:
                 conflicts.append({"file": name, "line": mark["line"], "nodes": [mark["id"]],
                                   "reason": "a marker not followed by a paragraph"})
-            if mark["id"] not in nodes:
+            if mark["id"] not in nodes:   # Create node: under `parent`, else `why` not
+                parent, why = create_parent(tree, index, markers, name, mark)
                 conflicts.append({"file": name, "line": mark["line"], "nodes": [mark["id"]],
-                                  "reason": "a marker naming no plan node"})
+                                  "reason": "a marker naming no plan node", "parent": parent, "why": why})
     for node_id, hits in sorted(markers.by_id.items()):
         if len(hits) > 1:
             for hit in hits:
@@ -274,22 +278,74 @@ def add_node(plan_dir, tree, taken, file_name, text, line, parent_id, save, main
     parent = tree["nodes"].get(parent_id)
     if not parent:
         raise PlanNodeError("no plan node {}".format(parent_id))
-    from . import plantree          # plantree imports this module
     node_id = next_id(plan_dir, parent_id, taken)
-    with open(os.path.join(plan_dir, parent["file"]), encoding="utf-8", errors="replace") as handle:
-        project = plantree.split_front_matter(handle.read())[0].get("project")
-    new = node_text(node_id, parent_id, title_number(parent["title"]), para["words"], file_name,
-                    project if isinstance(project, str) else None, parent["status"])
-    try:
-        create_file(plan_dir, node_id + ".md", new)
-    except FileExistsError:
-        raise PlanNodeError("a plan file {}.md exists already; nothing was written".format(node_id))
+    write_node(plan_dir, tree, node_id, parent_id, file_name, parent["status"],
+               number=title_number(parent["title"]), words=para["words"])
     try:
         save(insert_marker(text, line, node_id))
     except BaseException:
         os.unlink(os.path.join(plan_dir, node_id + ".md"))
         raise
     return node_id
+
+
+def write_node(plan_dir, tree, node_id, parent_id, file_name, status, number="", words="", title=None):
+    """The one writer of a new plan file (Add node, Create node): `<node_id>.md`
+    under `parent_id` (node_text, with the project of the parent's plan file).
+    PlanNodeError when the file exists; nothing is overwritten."""
+    from . import plantree          # plantree imports this module
+    with open(os.path.join(plan_dir, tree["nodes"][parent_id]["file"]), encoding="utf-8", errors="replace") as handle:
+        project = plantree.split_front_matter(handle.read())[0].get("project")
+    new = node_text(node_id, parent_id, number, words, file_name, project if isinstance(project, str) else None,
+                    status, title)
+    try:
+        create_file(plan_dir, node_id + ".md", new)
+    except FileExistsError:
+        raise PlanNodeError("a plan file {}.md exists already; nothing was written".format(node_id))
+
+
+SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def create_parent(tree, index, markers, file_name, mark):
+    """The parent a node named by a marker `mark` ({"id", "line", "paragraph"} of
+    `markers.files[file_name]`) that names no plan node would get: the node whose
+    section holds its paragraph (section_node). -> (parent id, None) or (None, why)
+    when the marker is not exactly one paragraph's one marker, or the id is no
+    plan file name."""
+    node_id = mark["id"]
+    if node_id in tree["nodes"]:
+        return None, "{} is a plan node already".format(node_id)
+    if not SAFE_ID.fullmatch(node_id) or node_id.endswith(".md"):
+        return None, "{} is no plan file name".format(node_id)
+    if len(markers.by_id.get(node_id) or []) > 1:
+        return None, "{} is on {} marker lines".format(node_id, len(markers.by_id[node_id]))
+    if mark["paragraph"] is None:
+        return None, "the marker at {}:{} is not directly above a prose paragraph".format(file_name, mark["line"])
+    para = markers.files[file_name][0][mark["paragraph"]]
+    if len(para["markers"]) > 1:
+        return None, "two nodes on one paragraph at {}:{}".format(file_name, para["line"])
+    return section_node(tree, index, file_name, para["line"])
+
+
+def create_node(plan_dir, tree, files, read_file, file_name, line, node_id, main=None, markers=None):
+    """Create node: the plan file of the id that the marker at line `line` of
+    `file_name` names and that has no plan file: exactly that id, `place:
+    marker`, status backlog, the id as its title, under the node whose section
+    holds the paragraph (create_parent). `tree`: placed by
+    plantree.resolve_sources with the same `read_file`. PlanNodeError when that
+    line is not the marker `% plan: <node_id>` or create_parent gives no parent.
+    -> the parent id"""
+    markers = markers or Markers(files, read_file, main)
+    mark = next((m for m in (markers.files.get(file_name) or ((), ()))[1] if m["line"] == line), None)
+    if mark is None or mark["id"] != node_id:
+        raise PlanNodeError("{}:{} is not the marker % plan: {}".format(file_name, line, node_id))
+    index = headings.Index(list(files or []), read_file, main)
+    parent, why = create_parent(tree, index, markers, file_name, mark)
+    if not parent:
+        raise PlanNodeError("no node {} is created: {}".format(node_id, why))
+    write_node(plan_dir, tree, node_id, parent, file_name, "backlog", title=node_id)
+    return parent
 
 
 def insert_marker(text, line, node_id):
@@ -308,11 +364,15 @@ def next_id(plan_dir, parent, taken=()):
     return "{}-p{}".format(parent, max(numbers, default=0) + 1)
 
 
-def node_text(node_id, parent, number, words, file_name, project=None, status=""):
-    """A plan file in the plans tool's format: front matter, then the body."""
-    title = "{} -- {}".format(" ".join(x for x in (number, "p" + node_id.rsplit("-p", 1)[1]) if x), words)
+def node_text(node_id, parent, number, words, file_name, project=None, status="", title=None):
+    """A plan file in the plans tool's format: front matter, then the body. The
+    title is `title` as given, else `<number> p<N> -- <words>`; `order: N` for an
+    id that ends in `-p<N>`."""
+    order = re.search(r"-p(\d+)$", node_id)
+    if title is None:
+        title = "{} -- {}".format(" ".join(x for x in (number, "p" + order.group(1) if order else "") if x), words)
     head = ["---", "plan: " + node_id] + (["project: " + project] if project else []) + [
-        "parent: " + parent, "status: " + (status or "draft"), "order: " + node_id.rsplit("-p", 1)[1],
+        "parent: " + parent, "status: " + (status or "draft")] + (["order: " + order.group(1)] if order else []) + [
         "title: " + title, "place: marker", "---"]
     body = ["", "# " + title, "", "**Source:** `{}`.".format(file_name), "",
             "A paragraph of `{}`, placed by its marker `% plan: {}` in the source.".format(parent, node_id), ""]

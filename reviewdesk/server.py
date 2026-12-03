@@ -174,8 +174,10 @@ class App:
             return cached
         texts = {name: data_sha[0].decode("utf-8", errors="replace") for name, data_sha in disk.items()
                  if data_sha[0] is not None}
-        cites = [dict(c, editor=grounding_mod.editor_place(c, texts.get(c["file"]), disk.get(c["file"], (None, None))[1]))
-                 for c in data["citations"]]
+        cites = []
+        for c in data["citations"]:
+            e = grounding_mod.editor_place(c, texts.get(c["file"]), disk.get(c["file"], (None, None))[1])
+            cites.append(dict(c, editor=e, stale_reason=grounding_mod.pdf_reason(c, e)))
         out = dict(data, citations=cites)
         out["unchecked"] = dict(data.get("unchecked") or {"pdf": []}, editor=grounding_mod.unchecked_editor(
             out, {name: (texts[name], disk[name][1]) for name in texts if name.endswith(".tex")}))
@@ -384,7 +386,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"bundle": manifest["bundle_id"],
                                        "grounding": self.app.grounding(project, directory, manifest)[0],
                                        "head": source.resolve("HEAD") if source else None,
-                                       "files": files})
+                                       "files": files, "plan": self.plan_stamp(project)})   # plan: the plan files on disk
             if get and what == "bib" and not rest:   # the build's bibliography (bib.py); {} for an older bundle
                 path = os.path.join(directory, "bib.json")
                 if not os.path.isfile(path):
@@ -588,11 +590,29 @@ class Handler(BaseHTTPRequestHandler):
         except config_mod.ConfigError:
             return None
 
+    def plan_stamp(self, project):
+        """A stamp of the plan files on disk (name, mtime, size of each .md), or None:
+        with the source files' blob ids of /live, the page knows when to check again."""
+        entry = self.plan_entry(project)
+        plan_dir = entry and entry.get("plan_dir")
+        if not plan_dir or not os.path.isdir(plan_dir):
+            return None
+        parts = []
+        for name in sorted(os.listdir(plan_dir)):
+            if name.endswith(".md") and not name.startswith("."):
+                try:
+                    st = os.stat(os.path.join(plan_dir, name))
+                except OSError:
+                    continue
+                parts.append("{}:{}:{}".format(name, st.st_mtime_ns, st.st_size))
+        return repo.blob_sha("\n".join(parts).encode())
+
     def plan_check(self, project, directory, manifest):
         """The plan tree placed in the source files as they are on disk now, and its
         paragraph changes (planmarks.check). -> {"out": {"unplanned", "conflicts",
-        "removed", "files", "nodes" (the marker places and the no-places of marker
-        nodes, by id), "shas" (the blob id of each file checked), "order" (the
+        "removed", "files", "nodes" (every node's place, by id: label, heading,
+        marker, inherited or none, in lines of the files on disk now; the page's
+        editor marks and plan places, live), "shas" (the blob id of each file checked), "order" (the
         children, in text order, of each node with a child placed by a marker)},
         "tree", "entry",
         "texts" ({file: (text, sha)}), "markers"}"""
@@ -616,14 +636,13 @@ class Handler(BaseHTTPRequestHandler):
         tree = plantree.resolve_sources(plantree.load(entry["plan_dir"]), read, files=names,
                                         main=manifest["main"], markers=markers)
         out = planmarks.check(tree, names, read, manifest["main"], markers)
-        out["nodes"] = {i: n["source"] for i, n in tree["nodes"].items()
-                        if (n.get("source") or {}).get("how") == "marker" or (n.get("source") or {}).get("conflict")
-                        or (n.get("source") or {}).get("removed")}
+        out["nodes"] = {i: n["source"] for i, n in tree["nodes"].items() if n.get("source")}
         out["shas"] = {name: texts[name][1] for name in out["files"]}
         # the children of each node with a child placed by a marker, in text order (plantree._text_order) on disk now
         out["order"] = {i: n["children"] for i, n in tree["nodes"].items()
                         if any((tree["nodes"][k].get("source") or {}).get("how") == "marker" for k in n["children"])}
-        return {"out": out, "tree": tree, "entry": entry, "texts": texts, "markers": markers, "main": manifest["main"]}
+        return {"out": out, "tree": tree, "entry": entry, "texts": texts, "markers": markers, "main": manifest["main"],
+                "names": names, "read": read}
 
     def plan_node(self, project, directory, manifest, user):
         """One click on a paragraph change (planmarks.py):
@@ -632,13 +651,16 @@ class Handler(BaseHTTPRequestHandler):
             `<parent>-p<N>` (planmarks.new_node) and its marker line above it, saved
             to the working tree like a desk save (409 when the file changed on disk);
           {"action": "remove", "node"}: a node whose marker was removed loses its
-            plan file and its goal data file, if it has one.
+            plan file and its goal data file, if it has one;
+          {"action": "create", "file", "line", "node"}: the marker `% plan: <node>` at
+            that line on disk, naming no plan node, gets its plan file
+            (planmarks.create_node: that id, backlog, under its section's node).
         Nothing is guessed: a paragraph, parent or node that is not exactly so is a 409.
         Then the plan is read again into a new bundle. -> {"node", "file", "sha", "bundle"}"""
         body = self.read_json() or {}
         action = body.get("action")
-        if action not in ("add", "remove"):
-            raise HttpError(400, "action (add or remove) is required")
+        if action not in ("add", "remove", "create"):
+            raise HttpError(400, "action (add, remove or create) is required")
         with self.app.lock(project):
             got = self.plan_check(project, directory, manifest)
             entry, tree = got["entry"], got["tree"]
@@ -661,6 +683,18 @@ class Handler(BaseHTTPRequestHandler):
                     if os.path.isfile(goaldata.path(plan_dir, node_id)):
                         os.unlink(goaldata.path(plan_dir, node_id))
                 self.log_message("plan node: %s removed %s (its marker was removed)", user.name, node_id)
+                out = {"node": node_id, "file": None, "sha": None}
+            elif action == "create":
+                try:
+                    path, line, node_id = str(body["file"]), int(body["line"]), str(body["node"])
+                except (KeyError, TypeError, ValueError):
+                    raise HttpError(400, "file, line and node are required")
+                try:
+                    parent = planmarks.create_node(plan_dir, tree, got["names"], got["read"], path, line, node_id,
+                                                   got["main"], got["markers"])
+                except planmarks.PlanNodeError as error:
+                    raise HttpError(409, str(error))
+                self.log_message("plan node: %s created %s under %s for its marker at %s:%s", user.name, node_id, parent, path, line)
                 out = {"node": node_id, "file": None, "sha": None}
             else:
                 out = self.add_plan_node(project, got, body, user)
@@ -877,7 +911,7 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(404, "no grounding record " + record_id)
         place = record.get("editor") or {}
         if place.get("line") is None:
-            raise HttpError(409, "citation {} has no exact place in {} on disk ({}); nothing to anchor the request on".format(
+            raise HttpError(409, "citation {} has no exact place in {}: {}; nothing to anchor the request on".format(
                 record["key"], record["file"], place.get("stale_reason") or "not placed"))
         text, sha, _ = self.app.file_text(project, manifest, directory, record["file"])
         if place.get("sha") != sha or str(body.get("sha") or "") != sha:
