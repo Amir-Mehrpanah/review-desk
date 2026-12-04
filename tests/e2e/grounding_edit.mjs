@@ -1,6 +1,6 @@
 // Editing near and inside a citation keeps the editor's grounding icons exact (used by run.mjs):
 // typing away from a \cite leaves its icon drawn the whole time (sampled every 10 ms: during
-// the 300 ms debounce, after the save and before the live poll brings the new blob's places,
+// the 300 ms debounce, after the save and before the reload brings the new blob's places,
 // and after); a character typed into a \cite's key turns its icon "not checked" at once, and
 // the server's item of the new key is at that \cite once the saved text is placed. Each edit is undone in the editor and saved again.
 
@@ -61,8 +61,8 @@ export async function checkEditKeepsIcons(page, file, key, check) {
   const placedAway = await placed('checked');
   await page.waitForTimeout(200);
   const s1 = await sampler(false);
-  check('grounding edit: a character typed away from a \\cite keeps its editor icon throughout (in the debounce, after the save before the poll, after)',
-    inDebounce.shown && inDebounce.dirty && afterDebounce.shown && beforePoll.shown && !beforePoll.placed && placedAway &&
+  check('grounding edit: a character typed away from a \\cite keeps its editor icon throughout (in the debounce, right after the save before its places arrive, after)',
+    inDebounce.shown && inDebounce.dirty && afterDebounce.shown && beforePoll.shown && placedAway &&
     s1.n > 20 && s1.shown === s1.n, JSON.stringify({ inDebounce, afterDebounce, beforePoll, placedAway, s1 }));
   await removeAt(where.away, where.awayCh, 1);
   await save();
@@ -199,4 +199,110 @@ export async function checkUnsavedKeepsOthers(page, file, key, other, check) {
   const g = await settle();
   check('grounding unsaved (g): the saved text back: every icon at the server\'s places, as at the start',
     !g.dirty && JSON.stringify(g.marks) === JSON.stringify(before), log(g));
+}
+
+// A \cite typed in the editor gets an icon at once, before any save (used by run.mjs), exactly
+// where the server will put its own: (a) \cite{todo} the placeholder icon, its popover asking to
+// save first; (b) deleted: no icon; (c) a key added to the record's \cite: an icon for it, the
+// record's icon kept (its state by restate: "not checked" where its claim holds the \cite), and
+// gone again when the key is deleted; (d) \cite{<real key>} "not
+// checked"; saved: the icon stays at the same place the whole time (sampled every 10 ms) and the
+// server's replaces it well before the 4 s live poll. The file is saved back as it was.
+// file: a file with a grounded record (`key`) placed in the editor; real: a key not cited in it
+export async function checkLocalCites(page, file, key, real, check) {
+  const icons = (k) => page.evaluate((k) => window.reviewDesk.cm.getAllMarks()
+    .filter((m) => m.type === 'bookmark' && m.replacedWith && m.replacedWith.dataset.key === k)
+    .map((m) => { const p = m.find(), d = m.replacedWith.dataset;
+      return { state: d.state, verdict: d.verdict, unsaved: d.unsaved, line: p.line, ch: p.ch, shown: !!m.replacedWith.offsetParent }; }), k);
+  const frame = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => r())));
+  const typeAt = async (line, ch, text) => {
+    await page.evaluate(([line, ch]) => { const { cm } = window.reviewDesk; cm.setCursor({ line, ch }); cm.focus(); }, [line, ch]);
+    await page.keyboard.type(text);
+  };
+  const removeAt = (line, ch, n) => page.evaluate(([line, ch, n]) => window.reviewDesk.cm.replaceRange('', { line, ch }, { line, ch: ch + n }, '+delete'), [line, ch, n]);
+  const save = async () => {
+    await page.evaluate(() => { document.getElementById('message').textContent = ''; window.reviewDesk.cm.focus(); });
+    await page.keyboard.press('Control+s');
+    await page.waitForFunction(() => /Saved .* to the working tree/.test(document.getElementById('message').textContent), null, { timeout: 10000 });
+  };
+  const placedChecked = () => page.waitForFunction(([f, key]) => {
+    const { S, grounding } = window.reviewDesk, e = S.docs.get(f);
+    return !e.dirty && grounding.placedFor(f, e.sha) && !!document.querySelector(`.CodeMirror .gr-mark[data-key="${key}"][data-state="checked"]`);
+  }, [file, key], { timeout: 15000 }).then(() => true, () => false);
+  await page.evaluate((f) => window.reviewDesk.openFile(f), file);
+  if (!await placedChecked()) { check('grounding local: the record\'s verdict icon in the editor', false, ''); return; }
+  const where = await page.evaluate((key) => {
+    const { cm } = window.reviewDesk;
+    const m = cm.getAllMarks().find((x) => x.replacedWith && x.replacedWith.dataset.key === key && x.replacedWith.dataset.state === 'checked');
+    const at = m.find();
+    let away = -1;
+    cm.eachLine((h) => { const n = cm.getLineNumber(h); if (away < 0 && n !== at.line && /^[A-Za-z]+ /.test(h.text) && !/cite/.test(h.text)) away = n; });
+    return { line: at.line, ch: at.ch, away, end: away < 0 ? 0 : cm.getLine(away).length };
+  }, key);
+  if (where.away < 0) { check('grounding local: a line without a \\cite to type in', false, JSON.stringify(where)); return; }
+
+  // (a) \cite{todo} typed: the placeholder icon right after it, no save; its popover asks to save first
+  const todo = ' \\cite{todo}';
+  await typeAt(where.away, where.end, todo);
+  await frame();
+  const a = await icons('todo');
+  const pop = await page.evaluate(() => {
+    const el = document.querySelector('.CodeMirror .gr-mark[data-key="todo"]');
+    if (!el) return null;
+    el.focus();
+    const t = document.getElementById('gr-pop').textContent;
+    el.blur();
+    return t;
+  });
+  check('grounding local (a): \\cite{todo} typed shows the placeholder icon right after it at once, unsaved, its popover asking to save first',
+    a.length === 1 && a[0].state === 'placeholder' && a[0].unsaved === 'true' && a[0].shown && a[0].line === where.away &&
+    a[0].ch === where.end + todo.length && !!pop && pop.includes('unsaved edits: save it') && !/Suggest citations/.test(pop), JSON.stringify({ a, pop }));
+  // (b) deleted: no icon
+  await removeAt(where.away, where.end, todo.length);
+  const b = await icons('todo');
+  check('grounding local (b): the typed \\cite deleted: its icon goes', b.length === 0, JSON.stringify(b));
+
+  // (c) a key added to the record's \cite: an icon for it after that \cite, the record's verdict kept; the key deleted: gone
+  const added = ',' + real;
+  await typeAt(where.line, where.ch - 1, added);
+  await frame();
+  const c = await icons(real), cOwn = await icons(key);
+  await removeAt(where.line, where.ch - 1, added.length);
+  const c2 = await icons(real), c2Own = await icons(key);
+  check('grounding local (c): a key added to an existing \\cite gets its own icon after it and the other key keeps its own; the key deleted, its icon goes and the verdict is back',
+    c.length === 1 && c[0].state === 'unchecked' && c[0].unsaved === 'true' && c[0].line === where.line && c[0].ch === where.ch + added.length &&
+    cOwn.length === 1 && cOwn[0].ch === where.ch + added.length &&
+    c2.length === 0 && c2Own.length === 1 && c2Own[0].state === 'checked', JSON.stringify({ c, cOwn, c2, c2Own }));
+
+  // (d) \cite{<real key>} typed: "not checked" at once; saved: the server's icon at the same place, well before the poll
+  const cite = ` \\cite{${real}}`;
+  await typeAt(where.away, where.end, cite);
+  await frame();
+  const d = await icons(real);
+  await page.evaluate((k) => {
+    window.__grLocal = [];
+    window.__grLocalTimer = setInterval(() => {
+      const m = window.reviewDesk.cm.getAllMarks().filter((x) => x.type === 'bookmark' && x.replacedWith && x.replacedWith.dataset.key === k);
+      window.__grLocal.push(m.map((x) => { const p = x.find(); return `${p.line}:${p.ch}:${!!x.replacedWith.offsetParent}`; }).join());
+    }, 10);
+  }, real);
+  const t0 = Date.now();
+  await save();
+  const swapped = await page.waitForFunction(([f, k]) => {
+    const { S, grounding } = window.reviewDesk, e = S.docs.get(f);
+    const el = document.querySelector(`.CodeMirror .gr-mark[data-key="${k}"]`);
+    return !e.dirty && grounding.placedFor(f, e.sha) && !!el && el.dataset.unsaved === 'false';
+  }, [file, real], { timeout: 4000, polling: 10 }).then(() => Date.now() - t0, () => null);
+  await page.waitForTimeout(100);
+  const samples = await page.evaluate(() => { clearInterval(window.__grLocalTimer); return window.__grLocal; });
+  const dServer = await icons(real);
+  const want = `${where.away}:${where.end + cite.length}:true`;
+  check('grounding local (d): \\cite{<real key>} typed shows "not checked" at once; after the save it stays at the same place throughout and the server\'s icon replaces it well under the 4 s poll',
+    d.length === 1 && d[0].state === 'unchecked' && d[0].unsaved === 'true' && d[0].ch === where.end + cite.length &&
+    swapped !== null && swapped < 2000 && samples.length > 5 && samples.every((s) => s === want) &&
+    dServer.length === 1 && dServer[0].unsaved === 'false' && dServer[0].line === where.away && dServer[0].ch === where.end + cite.length,
+    JSON.stringify({ d, swapped, n: samples.length, odd: [...new Set(samples)].filter((s) => s !== want), dServer }));
+  await removeAt(where.away, where.end, cite.length);
+  await save();
+  check('grounding local: the file saved back as it was: the record\'s verdict icon is back', await placedChecked(), '');
 }

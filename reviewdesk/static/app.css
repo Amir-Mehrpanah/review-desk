@@ -240,6 +240,7 @@ details.body summary { cursor: pointer; color: var(--muted); }
 .cm-searching { background-color: var(--cm-searching); }
 .CodeMirror-dialog-top { border-bottom-color: var(--cm-dialog-line); }
 .CodeMirror-dialog-bottom { border-top-color: var(--cm-dialog-line); }
+.rd-find-count { margin-left: .8em; color: var(--muted); font-size: 12px; }
 .cm-s-default .cm-keyword { color: var(--cm-keyword); }
 .cm-s-default .cm-atom { color: var(--cm-atom); }
 .cm-s-default .cm-number { color: var(--cm-number); }

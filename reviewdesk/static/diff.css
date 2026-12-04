@@ -66,6 +66,3 @@
 .rd-commit-form { display: flex; flex: 1 1 100%; gap: 6px; align-items: center; }
 .rd-commit-form input { flex: 1 1 auto; min-width: 8em; font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace;
                         padding: 2px 4px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 3px; }
-.rd-commit-status { color: var(--muted); }
-.rd-commit-status.error { color: var(--diff-del); }
-.rd-commit-status.done { color: var(--diff-add); }

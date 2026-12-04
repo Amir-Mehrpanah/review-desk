@@ -16,8 +16,9 @@
 // (the source repository's HEAD now) for every other line. Hunks come from GET /api/p/P/diff
 // (reviewdesk/diff.py) on the saved file: they are fetched again after a save.
 // Commit: against HEAD, the change view has [Commit] (this hunk) and [Commit file] (all
-// hunks of the file): a message field, then POST /api/p/P/commit (reviewdesk/source.py)
-// commits in the source repository; "Committed <hash>", then the marks are refetched.
+// hunks of the file): a message field; Enter closes the change view at once, then POST
+// /api/p/P/commit (reviewdesk/source.py) commits in the source repository; the message
+// line says "Committed <hash>" (or the error), then the marks are refetched.
 import { h } from './dom.js';
 
 export const GUTTER = 'rd-diff';
@@ -37,45 +38,34 @@ function hunkRef(path, hunk) {
   return `${path}:${last > hunk.start ? `${hunk.start}-${last}` : hunk.start}`;
 }
 
-// [Commit] [Commit file] under a hunk. actions: {path, commit(hunk | null, message) ->
-// promise of {short}, done()}. A button opens a message field (prefilled) with Commit and
-// Cancel; Enter commits, Esc (cancelCommitForm) or Cancel closes the field.
-function commitBar(hunk, actions) {
-  const status = h('span', { class: 'rd-commit-status', role: 'status', 'aria-live': 'polite' });
+// [Commit] [Commit file] under a hunk. actions: {path, commit(hunk | null, message)}; close():
+// closes the change view. A button opens a message field (prefilled) with Commit and Cancel;
+// Enter or Commit closes the change view at once and commits (actions.commit reports the
+// outcome on the desk's message line); Esc (cancelCommitForm) or Cancel closes the field.
+function commitBar(hunk, actions, close) {
   const buttons = h('span', { class: 'rd-commit-buttons' },
     h('button', { type: 'button', class: 'rd-commit-hunk', title: 'Commit this change in the source repository',
                   onclick: () => open(hunk) }, 'Commit'),
     ' ',
     h('button', { type: 'button', class: 'rd-commit-file', title: 'Commit every change of this file in the source repository',
                   onclick: () => open(null) }, 'Commit file'));
-  const bar = h('div', { class: 'rd-commit-bar' }, buttons, status);
+  const bar = h('div', { class: 'rd-commit-bar' }, buttons);
   function open(which) {
-    status.textContent = ''; status.className = 'rd-commit-status';
     const input = h('input', { type: 'text', class: 'rd-commit-message', 'aria-label': 'Commit message', maxlength: '2000' });
     input.value = `Review desk: ${which ? hunkRef(actions.path, which) : actions.path}`;
     const submit = h('button', { type: 'submit', class: 'rd-commit-go' }, which ? 'Commit' : 'Commit file');
     const form = h('form', { class: 'rd-commit-form' }, input, submit,
       h('button', { type: 'button', class: 'rd-commit-cancel', onclick: () => cancel(bar) }, 'Cancel'));
-    form.addEventListener('submit', async (ev) => {
+    form.addEventListener('submit', (ev) => {
       ev.preventDefault();
       if (!input.value.trim()) { input.focus(); return; }
-      submit.disabled = input.disabled = true;
-      status.textContent = 'Committing…';
-      try {
-        const out = await actions.commit(which, input.value);
-        form.remove();
-        status.textContent = `Committed ${out.short}`;
-        status.classList.add('done');
-        setTimeout(() => actions.done(), 1500);
-      } catch (e) {
-        submit.disabled = input.disabled = false;
-        status.textContent = e.message;
-        status.classList.add('error');
-        input.focus();
-      }
+      const message = input.value;
+      form.remove();       // this view cannot commit again
+      close();
+      actions.commit(which, message);
     });
     buttons.hidden = true;
-    bar.insertBefore(form, status);
+    bar.append(form);
     input.focus();
     input.setSelectionRange(input.value.length, input.value.length);
   }
@@ -87,8 +77,6 @@ function cancel(bar) {
   if (!form) return false;
   form.remove();
   bar.querySelector('.rd-commit-buttons').hidden = false;
-  const status = bar.querySelector('.rd-commit-status');
-  status.textContent = ''; status.className = 'rd-commit-status';
   bar.querySelector('.rd-commit-hunk').focus();
   return true;
 }
@@ -127,7 +115,7 @@ export function changeView(hunk, base, close, actions) {
       h('button', { type: 'button', class: 'rd-diff-close', 'aria-label': 'Close the change', title: 'Close (Esc)', onclick: close }, '×')),
     hunk.old.length ? h('div', { class: 'rd-diff-old', role: 'group', 'aria-label': `Old text (${base})` }, lines(hunk.old, 'del', '−', hunk.old_spans)) : null,
     hunk.new.length ? h('div', { class: 'rd-diff-new', role: 'group', 'aria-label': 'New text' }, lines(hunk.new, 'ins', '+', hunk.new_spans)) : null,
-    actions ? commitBar(hunk, actions) : null);
+    actions ? commitBar(hunk, actions, close) : null);
 }
 
 // the editor lines (0-based) a hunk marks; a deletion marks the line above it
@@ -158,7 +146,7 @@ class DiffGutter {
     };
   }
 
-  // actions: the commit buttons' {path, commit, done}, or null (no commit against this base)
+  // actions: the commit buttons' {path, commit}, or null (no commit against this base)
   set(hunks, base, actions) {
     this.close();
     const cm = this.cm;
@@ -299,7 +287,7 @@ class ChangeBars {
   }
 }
 
-// app: {cm, pdf, S, api, places(item), hitlBase(path), hitlLines(path)}.
+// app: {cm, pdf, S, api, say(text, isError), places(item), hitlBase(path), hitlLines(path)}.
 // update() after anything that can change the files, their bases or their text.
 export class DiffDesk {
   constructor(app) {
@@ -386,14 +374,17 @@ export class DiffDesk {
     });
   }
 
-  // the commit buttons of a file's hunks: POST /api/p/P/commit in the source repository;
-  // done() refetches, so HEAD has moved and the committed marks go
+  // the commit buttons of a file's hunks: POST /api/p/P/commit in the source repository,
+  // the outcome on the message line; on success HEAD has moved: refetch, the committed marks go
   actions(path) {
-    const { S, api } = this.app;
+    const { S, api, say } = this.app;
     return {
       path,
-      commit: (hunk, message) => api(`/api/p/${S.project}/commit`, hunk ? { path, hunk, message } : { path, all: true, message }),
-      done: () => { this.cache.clear(); this.key = null; this.update(); },
+      commit: (hunk, message) => {
+        say('Committing…');
+        return api(`/api/p/${S.project}/commit`, hunk ? { path, hunk, message } : { path, all: true, message })
+          .then((out) => { say(`Committed ${out.short}`); this.reset(); }, (e) => say(e.message, true));
+      },
     };
   }
 

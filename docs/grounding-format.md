@@ -88,7 +88,14 @@ the `\cite` deleted, no icon; its key (`key_index` in the list) changed to a pla
 the placeholder icon, to another key, "not checked"; a record whose claim no longer reads as
 checked (none of the server's `claim_spans`, the places of the claim in the paragraph that the
 stale check finds, reads as it did), "not checked"; otherwise unchanged. Edits elsewhere
-change no icon. The PDF: the bundle's copy of the
+change no icon. On the lines an edit writes, every key of a live `\cite` of the skill's
+commands (the same pattern and rules as the server's, exact matches only) that has no icon
+from the server's places (none on that exact `\cite` at that key index) gets a local one at
+once, where the server will place it (after the `\cite`, at its key index): a placeholder key
+the placeholder icon, another "not checked", with the save-first note in its popover; a local
+icon whose `\cite` or key no longer reads so goes. After a save the page reloads the
+placements at once; the local icons stay until the places for the saved blob arrive, then the
+server's replace them at the same places. The PDF: the bundle's copy of the
 sources (the PDF's own text). Each build marks every `\cite` in its copy of the sources
 (`reviewdesk/citemarks.py`) and TeX records where the label ends (a zero-size PDF annotation,
 exact under rotation and scaling); publish checks every mark against the PDF's word boxes,

@@ -15,7 +15,10 @@
 //   columns `from`..`ch`) and the record's claim (the server's `claim_spans`) are tracked
 //   as text marks and compared with all whitespace removed; a key changed to a
 //   placeholder shows "placeholder", to another key or the claim's words changed "not
-//   checked". Each open file (CodeMirror doc) keeps its own icons while another is shown.
+//   checked". A \cite typed (or a key added to one) gets a local icon at once, where the
+//   server will place its own (addLocal: the server's rules, exact matches only), until
+//   the server's places for the saved text arrive (the page reloads them after a save).
+//   Each open file (CodeMirror doc) keeps its own icons while another is shown.
 // Both places follow grounding.py's find_cite rules; a record with no place has no icon.
 // Green shield grounded, yellow warning partial, red danger ungrounded or unavailable,
 // drawn only where the record grounds the text as it reads now (rule a, claim unchanged).
@@ -60,7 +63,42 @@ const PATHS = {
 };
 // a whole \cite command (grounding.py's CITE); its group 1 the key list
 const CITE = /^\\[A-Za-z]*cite[A-Za-z]*\*?(?:\s*\[[^\]]*\]){0,2}\s*\{([^}]*)\}$/;
+// the same, every match in a line (live_cites' finditer), and the skill's commands
+// (SKILL_CITE, fullmatch), the verbatim-like environments (citemarks.py's VERBATIM)
+const CITES = new RegExp(CITE.source.slice(1, -1), 'g');
+const SKILL_CITE = /^\\(?:cite|citep|citet|citealp|citealt|parencite|textcite|autocite|footcite)\*?\s*(?:\[[^\]]*\]\s*){0,2}\{([^}]*)\}$/;
+const VERBATIM = /\\(begin|end)\s*\{(verbatim|Verbatim|lstlisting|minted|comment|alltt)\*?\}/g;
+const isPlaceholder = (key) => /^todo/i.test(key);   // grounding.py's is_placeholder
 const squeeze = (text) => text.replace(/\s+/g, '');
+// citemarks.py's _code_end: where the line's comment starts (an unescaped %), or its length
+const codeEnd = (line) => {
+  for (let i = 0; i < line.length; i++) { if (line[i] === '\\') i++; else if (line[i] === '%') return i; }
+  return line.length;
+};
+// grounding.py's live_cites and detect over a CodeMirror doc, kept to lines lo..hi
+// (0-based): every live citation of the skill's commands there (not in a comment or a
+// verbatim-like environment, the environments followed from the first line) ->
+// [{line, from, ch, keys}], from..ch the command's columns (UTF-16 units, as the server's).
+function liveCites(doc, lo, hi) {
+  const out = [];
+  let inVerbatim = false;
+  const follow = (text, at) => { for (const v of text.slice(at).matchAll(VERBATIM)) inVerbatim = v[1] === 'begin'; };
+  for (let n = 0; n <= hi; n++) {
+    const line = doc.getLine(n);
+    if (!line.includes('\\')) continue;
+    const end = codeEnd(line);
+    let scanned = 0;
+    for (const m of line.matchAll(CITES)) {
+      const upto = Math.min(m.index, end);
+      follow(line.slice(0, upto), scanned);
+      scanned = Math.max(scanned, upto);
+      if (inVerbatim || m.index >= end || n < lo || !SKILL_CITE.test(m[0])) continue;
+      out.push({ line: n, from: m.index, ch: m.index + m[0].length, keys: m[1].split(',').map((k) => k.trim()).filter(Boolean) });
+    }
+    follow(line.slice(0, end), scanned);
+  }
+  return out;
+}
 const svg = (kind) => `<svg viewBox="0 0 24 24" width="100%" height="100%" aria-hidden="true" focusable="false">${PATHS[kind]}</svg>`;
 
 // app: {cm, pdf, S, api, redo(record) -> promise, openThread(id)}
@@ -309,7 +347,7 @@ export class Grounding {
       if (!shown) return;
       if (!this.watched.has(doc)) {        // the doc's own event: also its changes while another file is shown
         this.watched.add(doc);
-        doc.on('change', (d) => this.restate(d));
+        doc.on('change', (d, change) => this.restate(d, change));
       }
       const marks = [];
       this.marks.set(doc, marks);
@@ -357,12 +395,15 @@ export class Grounding {
   // - its key changed: the new key a placeholder (todo...): "placeholder", else "not checked";
   // - else a record whose claim (no span of it) is no longer as checked: "not checked";
   // - else as drawn. Edits elsewhere change nothing.
-  restate(doc) {
+  // Then the lines the change wrote get local icons (addLocal); a whole new text (setValue:
+  // the file reloaded from disk, the saved text back) none, the server's places come with it.
+  restate(doc, change) {
     const marks = this.marks.get(doc);
-    if (!marks || !marks.length) return;
-    this.marks.set(doc, marks.filter((m) => {
+    if (!marks) return;
+    const kept = marks.filter((m) => {
       const at = m.cite.find();
       if (!at) { this.unmark(m); return false; }
+      if (m.local) return true;
       const now = this.stateOf(m, doc.getRange(at.from, at.to), doc);
       if (now.state !== m.shows.state || now.key !== m.shows.key) {
         m.shows = now;
@@ -370,7 +411,41 @@ export class Grounding {
         m.bm = this.bookmark(doc, m);
       }
       return true;
-    }));
+    });
+    if (change && change.origin !== 'setValue') this.addLocal(doc, kept, change.from.line, change.from.line + change.text.length - 1);
+    this.marks.set(doc, kept);
+  }
+
+  // Local icons, for unsaved text: on lines lo..hi of `doc` every key of a live \cite (the
+  // server's rules, liveCites) that no icon drawn from the server's places is on (its \cite
+  // exactly that command, its key index that key's) gets one where the server would put it
+  // (right after the \cite, the key's place in the list): the placeholder icon for a todo
+  // key, else "not checked", unsaved (its popover asks to save first). A local icon there
+  // whose \cite and key are no longer so goes. The server's icons replace them all once its
+  // places are for the saved text (drawEditor). Only .tex files (the server's unchecked items).
+  addLocal(doc, marks, lo, hi) {
+    let file = null;
+    for (const [name, e] of this.app.S.docs) if (e.doc === doc) file = name;
+    if (!file || !file.endsWith('.tex')) return;
+    const slot = (at, i) => at.from.line === at.to.line ? `${at.from.line}:${at.from.ch}:${at.to.ch}:${i}` : null;
+    const server = new Set(), local = new Map();
+    for (const m of marks) {
+      const at = m.cite.find(), s = slot(at, m.keyIndex);
+      if (at.from.line < lo || at.from.line > hi) continue;
+      if (m.local) local.set(`${s}:${m.item.key}`, m); else server.add(s);
+    }
+    for (const c of liveCites(doc, lo, hi)) {
+      c.keys.forEach((key, i) => {
+        const s = `${c.line}:${c.from}:${c.ch}:${i}`;
+        if (server.has(s) || local.delete(`${s}:${key}`)) return;
+        const item = { state: isPlaceholder(key) ? 'placeholder' : 'unchecked', key, file, unsaved: true, local: true };
+        const m = { item, keyIndex: i, cite: doc.markText({ line: c.line, ch: c.from }, { line: c.line, ch: c.ch }),
+                    claims: [], shows: item, local: true };
+        m.bm = this.bookmark(doc, m);
+        marks.push(m);
+      });
+    }
+    for (const m of local.values()) { this.unmark(m); marks.splice(marks.indexOf(m), 1); }
   }
 
   stateOf(m, citeText, doc) {

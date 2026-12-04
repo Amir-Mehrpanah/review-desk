@@ -11,6 +11,7 @@ import { statusMenu } from './statusmarks.js';   // status edit
 import { SelComment, SPARKLES } from './selcomment.js';   // selection comment
 import { Grounding } from './grounding.js';   // grounding
 import { CommentMarks } from './commentmarks.js';   // comment highlights
+import { findBar } from './findbar.js';   // editor search box
 
 const $ = (id) => document.getElementById(id);
 const CM = window.CodeMirror;
@@ -113,6 +114,7 @@ function makeEditor() {
     gutters: ['CodeMirror-linenumbers'], readOnly: true,
     extraKeys: { 'Ctrl-S': save, 'Cmd-S': save },
   });
+  cm.addKeyMap(findBar(cm));   // search box: Ctrl+F, Enter next, Shift+Enter previous, Esc closes
   cm.on('change', () => {
     const cur = S.current && S.docs.get(S.current);
     if (cur) { cur.dirty = cur.doc.getValue() !== cur.saved; updateFileState(); }
@@ -319,6 +321,7 @@ async function save() {
     S.repo = out.repo;
     if (diffDesk) diffDesk.update();   // diff gutter
     updateStale();
+    if (groundingMarks) groundingMarks.load(S.project).catch((e) => say(e.message, true));   // the saved text's places now, not at the next poll
     say(out.changed ? `Saved ${path} to the working tree (not committed)` : 'Nothing changed');
     refreshPlanCheck();               // plan markers: every save
     await refreshReview();
@@ -398,25 +401,29 @@ async function goLines(file, line, end, go = {}) {
 
 // Open lines pubFirst..pubLast of the published file, selected, and highlight all
 // their rects in the PDF, scrolled to the first. When no line of the range has a box,
-// the item's stated page (if any): no other line stands in.
-async function goRange(path, pubFirst, pubLast, page) {
+// the item's stated page (if any): no other line stands in. go.stay (selecting a
+// comment): a hidden PDF stays hidden.
+async function goRange(path, pubFirst, pubLast, page, go = {}) {
   const from = await openFile(path, { pub: pubFirst, pubEnd: pubLast, keep: true, whole: true });
-  if (typeof from !== 'number') { if (page) showPage(page); return; }
+  if (typeof from !== 'number') { if (page) showPage(page, 0, go); return; }
   const rects = rangeRects(path, from, Math.max(from, curLineOf(path, pubLast) || from));
   if (rects.length) {
     pdf.highlight(rects);
+    if (go.stay && !layout.isShown('pdf')) return;
     layout.show('pdf');
     pdf.scrollTo(rects[0].page, rects[0].y);
   } else if (page) {
-    showPage(page);
+    showPage(page, 0, go);
   }
 }
 
-// Go to a PDF page (and y), reopening the PDF pane if it is hidden.
-function showPage(page, y) {
+// Go to a PDF page (and y), reopening the PDF pane if it is hidden; go.stay (selecting a
+// comment): a hidden PDF stays hidden; go.quiet: scroll only when the place is off screen.
+function showPage(page, y, go = {}) {
+  if (go.stay && !layout.isShown('pdf')) return;
   layout.show('pdf');
   pdf.highlight([]);
-  pdf.scrollTo(page, y);
+  pdf.scrollTo(page, y, go.quiet);
 }
 
 async function inverse(where) {
@@ -748,36 +755,38 @@ function drawComments(list, filter) {
 const hitl = hitlPane({
   S, select: (sel) => select(sel), isSelected, threadsOn, commentChip, openFile, goRange, say, when,
   threadView: (t) => threadView(t), composer: (label, anchor) => composer(label, anchor),
-  act: (path, body, done) => act(path, body, done), showPage: (page) => showPage(page),
+  act: (path, body, done) => act(path, body, done), showPage: (page, go) => showPage(page, 0, go),
   redraw: () => drawDetail(true),
 });
 
 // ---- selection --------------------------------------------------------------
-// opts.keep (status marks): go there without changing the layout; a hidden pane stays hidden
+// Selecting never changes the layout: a hidden pane stays hidden, a shown one shows the selection.
+// opts.keep (status marks): a hidden PDF stays hidden; opts.stay (an editor comment mark,
+// whose click itself goes to the PDF place): select only; opts.quiet (a PDF pin): the PDF
+// scrolls only when the place is off screen.
 async function select(sel, opts = {}) {
   S.selected = sel;
   S.pinIdle = false;   // a click elsewhere on the PDF greys the selected comment's pin again
   keepPlace();
-  if (!opts.keep) ensureDetail();   // status marks
   render();
   if (opts.stay) return;
   const t = sel.kind === 'thread' ? S.threads.find((x) => x.id === sel.id)
     : { anchor: { plan: { type: 'plan', node: sel.id }, hitl: { type: 'hitl', item: sel.id } }[sel.kind] };
   try {
     // status marks and comments: a hidden PDF stays hidden (selecting does not change the layout)
-    if (t && t.anchor) await goAnchor(t, opts.keep || sel.kind === 'thread' ? { stay: true } : {});
+    if (t && t.anchor) await goAnchor(t, opts.keep || sel.kind === 'thread' ? { stay: true, quiet: opts.quiet } : {});
   } catch (e) {
     say(e.message, true);
   }
 }
 
-async function goAnchor(t, go = {}) {   // go.stay (status marks, comments): a hidden PDF stays hidden
+async function goAnchor(t, go = {}) {   // go.stay (status marks, comments): a hidden PDF stays hidden; go.quiet: see forward
   const a = t.anchor;
   if (a.type === 'source') {
     const at = t.at || a;
     if (await openFile(a.file, { line: at.line, end: at.end_line, keep: true })) forward(a.file, at.line, go);
   } else if (a.type === 'pdf') {   // an older comment on a PDF spot: its spot, no source place
-    if (!go.stay || layout.isShown('pdf')) showPage(a.page, a.y);
+    showPage(a.page, a.y, go);
   } else if (a.type === 'plan') {
     const src = planPlace(S.plan.nodes[a.node] || { id: a.node });
     if (src && !src.missing && S.files.has(src.file) && src.live && src.how === 'marker') {
@@ -789,7 +798,7 @@ async function goAnchor(t, go = {}) {   // go.stay (status marks, comments): a h
       await goSource(src.file, src.line || 1, { keep: true, ...go, ...(src.how === 'label' && src.label ? { label: src.label } : {}) });
     }
   } else if (a.type === 'hitl') {
-    await hitl.go(S.hitl.items.find((i) => i.id === a.item));
+    await hitl.go(S.hitl.items.find((i) => i.id === a.item), 0, go);
   }
 }
 
@@ -1749,7 +1758,7 @@ async function boot() {
     inverse: (where) => inverse(where).catch((e) => say(e.message, true)),
     // Alt+click: a comment on the word under the pointer; none where there is no text
     word: (where) => { if (where.onText) pdfWords(where, where); else say('No word there to comment on', true); },
-    pin: (id) => select({ kind: 'thread', id }, { stay: true }),
+    pin: (id) => select({ kind: 'thread', id }, { quiet: true }),
     page: (n) => { if (document.activeElement !== $('page')) $('page').value = n; },
   });
   // a plain click on the PDF away from a pin, link or mark: the selected comment's pin goes
@@ -1773,7 +1782,7 @@ async function boot() {
   // hitlBase(path): the selected hitl item's base revision when `path` is one of its places, else null
   window.reviewDesk = { S, pdf, cm, layout, openFile, save, refreshPlanCheck, hitlBase: hitl.baseFor };          // for the browser tests and for debugging
   // diff gutter: changes against the hitl item's base or HEAD, in the editor and the PDF (diff.js)
-  diffDesk = new DiffDesk({ cm, pdf, S, api, places: (item) => hitl.places(item),
+  diffDesk = new DiffDesk({ cm, pdf, S, api, say, places: (item) => hitl.places(item),
                             hitlBase: (path) => window.reviewDesk.hitlBase && window.reviewDesk.hitlBase(path),
                             hitlLines: (path) => hitl.baseLines(path) });
   window.reviewDesk.diff = diffDesk;
@@ -1798,7 +1807,7 @@ async function boot() {
   citeHover = new CiteHover({ pdf, S, api });   // the citation hover card
   window.reviewDesk.citeHover = citeHover;
   // comment highlights: a source comment's text highlighted; hover shows the thread, a click opens it
-  commentMarks = new CommentMarks({ cm, S, pdf, open: (id) => { ensureDetail(); select({ kind: 'thread', id }, { stay: true }); } });
+  commentMarks = new CommentMarks({ cm, S, pdf, open: (id) => select({ kind: 'thread', id }, { stay: true }) });
   window.reviewDesk.grounding = groundingMarks;
   const session = await api('/api/session');
   if (!session.user) { showLogin(); return; }

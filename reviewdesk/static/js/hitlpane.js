@@ -91,18 +91,19 @@ export function hitlPane(app) {
 
   // Go to place `index` of an item: its lines selected in the editor (a hidden editor
   // stays hidden) and their SyncTeX rects highlighted in the PDF; else its page.
-  async function go(item, index = 0) {
+  // to.stay (selecting a comment on the item): a hidden PDF stays hidden too.
+  async function go(item, index = 0, to = {}) {
     const p = item && places(item)[index];
     if (!p) return;
     if (p.how === 'lost') { app.say(`The anchor of this place is lost (${p.anchor_status}); it has no place to go to.`); return; }   // hitl places: lost anchor
     if (p.file && S.files.has(p.file)) {
-      if (p.lines) await app.goRange(p.file, p.lines[0], p.lines[1], p.page);
+      if (p.lines) await app.goRange(p.file, p.lines[0], p.lines[1], p.page, to);
       else {
         await app.openFile(p.file, { keep: true });
-        if (p.page) app.showPage(p.page);
+        if (p.page) app.showPage(p.page, to);
       }
     } else if (p.page) {
-      app.showPage(p.page);
+      app.showPage(p.page, to);
     }
   }
 

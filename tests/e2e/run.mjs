@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkPlacement } from './grounding_place.mjs';
-import { checkEditKeepsIcons, checkUnsavedKeepsOthers } from './grounding_edit.mjs';
+import { checkEditKeepsIcons, checkLocalCites, checkUnsavedKeepsOthers } from './grounding_edit.mjs';
 
 const args = {};
 for (let i = 2; i < process.argv.length; i += 2) args[process.argv[i].replace(/^--/, '')] = process.argv[i + 1];
@@ -1020,6 +1020,8 @@ try {
     }
     // editing near and inside a \cite in the editor: its icon stays, or goes until the save is placed
     await checkEditKeepsIcons(page, g.file, gdata.citations.find((c) => c.file === g.file).key, check);
+    // a \cite typed gets an icon at once, where the server puts its own after the save
+    await checkLocalCites(page, g.file, gdata.citations.find((c) => c.file === g.file).key, 'hoare69', check);
     // unsaved edits: an icon goes only when its own \cite is edited, also across a switch to another file
     if (g.real) await checkUnsavedKeepsOthers(page, g.real.file, g.real.key, g.file, check);
     // every icon at the top right of its own label: a key cited twice on a page and on a line,
@@ -1223,6 +1225,73 @@ try {
   check('text typed in another box of the detail panel survives a post and refresh',
     drafts.every(([id, v]) => v === (id === replying ? 'A reply in progress' : '')) && drafts.some(([id]) => id === replying), JSON.stringify(drafts));
   await page.fill(`#detail .thread[data-thread="${replying}"] textarea`, '');
+
+  // -- clicking a comment never changes the layout: a hidden pane stays hidden, a shown one goes to the comment --
+  {
+    const shownPanes = () => page.$$eval('#panes > .pane', (els) => els.filter((e) => !e.hidden).map((e) => e.dataset.pane).join());
+    const showOnly = (want) => page.evaluate((w) => window.reviewDesk.layout.set(w), want);
+    const layout0 = await page.evaluate(() => [...window.reviewDesk.layout.visible]);
+    const openOnly0 = await page.isChecked('#open-only');
+    const ids = await page.evaluate(() => { const T = window.reviewDesk.S.threads, f = (k) => (T.find((t) => t.anchor.type === k) || {}).id;
+      return { plan: f('plan'), hitl: f('hitl') }; });
+    const want = await page.evaluate((id) => { const { S } = window.reviewDesk, t = S.threads.find((x) => x.id === id);
+      return S.sync.forward(t.anchor.file, t.at.line)[0].page; }, mine.id);
+    const away = () => page.evaluate((w) => { const { pdf } = window.reviewDesk; pdf.scrollTo(w === 1 ? pdf.count : 1, 0); }, want);
+    const atWant = () => page.waitForFunction((w) => window.reviewDesk.pdf.currentPage() === w, want, { timeout: 3000 }).then(() => true, () => false);
+    // click with nothing selected, then wait for the selection and any going there
+    const pick = async (id, sel) => {
+      await page.evaluate(() => { window.reviewDesk.S.selected = null; window.reviewDesk.cm.setCursor({ line: 0, ch: 0 }); });
+      await page.click(sel);
+      await page.waitForFunction((i) => (window.reviewDesk.S.selected || {}).id === i, id, { timeout: 3000 }).catch(() => {});
+      await page.waitForTimeout(400);
+    };
+    const cursorLine = () => page.evaluate(() => window.reviewDesk.cm.getCursor().line + 1);
+    await page.click('.tabs button[data-tab=comments]');
+    if (openOnly0) await page.click('#open-only');   // the resolved ones too
+    // the comment list, PDF and editor hidden: comments on source text, a plan node, an item to decide
+    await showOnly(['side']);
+    const rows = [];
+    for (const [k, id] of [['source', mine.id], ['plan', ids.plan], ['hitl', ids.hitl]]) {
+      await pick(id, `.thread-row[data-id="${id}"]`);
+      rows.push(`${k}:${await shownPanes()}`);
+    }
+    check('layout: clicking a comment in the list (on source text, a plan node, an item to decide) with the PDF and editor hidden leaves the shown panes unchanged',
+      !!ids.plan && !!ids.hitl && rows.every((r) => r.endsWith(':side')), rows.join(' | '));
+    // the comment list with the PDF shown: it scrolls to the comment's place
+    await showOnly(['editor', 'pdf', 'side']);
+    await away();
+    await pick(mine.id, `.thread-row[data-id="${mine.id}"]`);
+    const rowPdf = [await shownPanes(), await atWant()];
+    check('layout: clicking a comment in the list with the PDF shown scrolls it to the comment\'s place, the panes unchanged',
+      rowPdf[0] === 'editor,pdf,side' && rowPdf[1], JSON.stringify(rowPdf));
+    // a PDF pin with the comment list and detail hidden (and the editor hidden, then shown: it goes to the line)
+    const pinSel2 = `.pin[data-thread="${mine.id}"]`;
+    await showOnly(['pdf']);
+    await page.evaluate((w) => window.reviewDesk.pdf.scrollTo(w, 0), want);
+    await page.waitForSelector(pinSel2, { timeout: 10000 }).catch(() => {});
+    await pick(mine.id, pinSel2);
+    const pinAlone = await shownPanes();
+    await showOnly(['editor', 'pdf']);
+    await page.waitForSelector(pinSel2, { timeout: 10000 }).catch(() => {});
+    await pick(mine.id, pinSel2);
+    const pinEd = [await shownPanes(), await cursorLine()];
+    check('layout: clicking a comment pin with the comment list and detail hidden leaves the shown panes unchanged; a shown editor goes to its line',
+      pinAlone === 'pdf' && pinEd[0] === 'editor,pdf' && pinEd[1] === mine.anchor.line, JSON.stringify([pinAlone, pinEd, mine.anchor.line]));
+    // an editor comment mark with the comment list and detail hidden (PDF hidden, then shown: it scrolls there)
+    const markSel = `.CodeMirror :is(.rd-cmt, .rd-cmt-icon)[data-thread="${mine.id}"]`;   // open: highlight; resolved: glyph
+    await showOnly(['editor']);
+    await pick(mine.id, markSel);
+    const markAlone = await shownPanes();
+    await showOnly(['editor', 'pdf']);
+    await away();
+    await pick(mine.id, markSel);
+    const markPdf = [await shownPanes(), await atWant()];
+    check('layout: clicking an editor comment mark with the comment list and detail hidden leaves them hidden; a shown PDF scrolls to its place',
+      markAlone === 'editor' && markPdf[0] === 'editor,pdf' && markPdf[1], JSON.stringify([markAlone, markPdf]));
+    await showOnly(layout0);
+    if (openOnly0) await page.click('#open-only');
+    await page.click('.tabs button[data-tab=hitl]');
+  }
 
   // -- hitl verdicts: approve, revise with feedback, withdraw ------------------------
   if (plan.approve) {
@@ -1745,10 +1814,15 @@ try {
       /added/.test(before) && prefill === `Review desk: ${plan.otherFile}:${at + 1}` && escaped, `${before} | ${prefill} | ${escaped}`);
     await page.click('.CodeMirror .rd-diff-view .rd-commit-hunk');
     await page.fill('.CodeMirror .rd-commit-message', 'E2E: commit the appended line');
+    await page.evaluate(() => { document.getElementById('message').textContent = ''; });
     await page.keyboard.press('Enter');
-    await page.waitForFunction(() => /Committed [0-9a-f]{7}/.test((document.querySelector('.CodeMirror .rd-commit-status') || {}).textContent || ''),
+    // Enter closes the change view at once; the commit runs after (its outcome on the message line)
+    const closedAtOnce = await page.waitForFunction(() => !document.querySelector('.CodeMirror .rd-diff-view'),
+      null, { timeout: 150 }).then(() => true, () => false);
+    check('Enter in the commit message closes the change view at once', closedAtOnce);
+    await page.waitForFunction(() => /Committed [0-9a-f]{7}/.test(document.getElementById('message').textContent),
       null, { timeout: 10000 }).catch(() => {});
-    const said = await page.evaluate(() => (document.querySelector('.CodeMirror .rd-commit-status') || {}).textContent || '');
+    const said = await page.evaluate(() => document.getElementById('message').textContent);
     await page.waitForFunction((l) => !((window.reviewDesk.cm.lineInfo(l).gutterMarkers || {})['rd-diff']), at, { timeout: 8000 }).catch(() => {});
     const after = await markAt(at);
     const head = srcGit('rev-parse', 'HEAD');
@@ -1787,6 +1861,22 @@ try {
     // a commit made outside the desk moves HEAD: the live poll refetches the change bars
     const g = (...a) => execFileSync('git', ['-C', args.source, ...a]).toString().trim();
     g('add', '--', `examples/paper/${plan.otherFile}`);
+    // a commit the server refuses (the source repository has staged changes): the change view
+    // closes at once and the error shows on the message line; HEAD stays
+    const headStaged = g('rev-parse', 'HEAD');
+    expect409 = true;
+    await page.evaluate(() => { document.getElementById('message').textContent = ''; window.reviewDesk.diff.gutter.toggleAt(0); });
+    await page.click('.CodeMirror .rd-diff-view .rd-commit-hunk');
+    await page.keyboard.press('Enter');
+    const failClosed = await page.waitForFunction(() => !document.querySelector('.CodeMirror .rd-diff-view'),
+      null, { timeout: 150 }).then(() => true, () => false);
+    const failSaid = await page.waitForFunction(() => {
+      const el = document.getElementById('message');
+      return el.classList.contains('error') && /staged changes/.test(el.textContent) && el.textContent;
+    }, null, { timeout: 10000 }).then((x) => x.jsonValue(), () => page.evaluate(() => document.getElementById('message').textContent));
+    expect409 = false;
+    check('a refused commit closes the change view at once and shows its error on the message line',
+      failClosed && /staged changes/.test(failSaid) && g('rev-parse', 'HEAD') === headStaged, `${failClosed} | ${failSaid}`);
     g('-c', 'user.name=E2E', '-c', 'user.email=e2e@example.invalid', 'commit', '-q', '-m', 'E2E: commit outside the desk');
     const gone = await page.waitForFunction(() => !((window.reviewDesk.cm.lineInfo(0).gutterMarkers || {})['rd-diff']),
       null, { timeout: 12000 }).then(() => true, () => false);
@@ -2375,6 +2465,48 @@ try {
       fs.writeFileSync(srcPath, after);
       await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, after, { timeout: 15000 }).catch(() => {});
     }
+  }
+
+  // editor search: whitespace-run matching, Enter steps and keeps the box, the "k of n" count, Esc closes
+  {
+    const before = await page.evaluate(async () => {
+      const { S, cm, openFile } = window.reviewDesk;
+      await openFile(S.current);                    // shows the editor
+      const v = cm.getValue();
+      cm.replaceRange('zqfirst zqsight\nzqfirst     zqsight\nzqfirst\n  zqsight\n', { line: 0, ch: 0 });
+      cm.setCursor({ line: 0, ch: 0 }); cm.focus();
+      return v;
+    });
+    const find = () => page.evaluate(() => {
+      const { cm } = window.reviewDesk, c = document.querySelector('.CodeMirror-dialog .rd-find-count');
+      return { open: !!document.querySelector('.CodeMirror-dialog input'), count: c && c.textContent,
+        sel: cm.getSelection(), line: cm.getCursor('from').line, marks: document.querySelectorAll('.CodeMirror .cm-searching').length };
+    });
+    await page.keyboard.press('Control+f');
+    await page.waitForSelector('.CodeMirror-dialog input');
+    await page.keyboard.type('zqfirst zqsight');
+    const typed = await find();
+    check('editor search: Ctrl+F opens the box; typing counts and marks the matches and selects the first ("1 of 3")',
+      typed.open && typed.count === '1 of 3' && typed.line === 0 && typed.marks >= 3, JSON.stringify(typed));
+    await page.keyboard.press('Enter');
+    const second = await find();
+    await page.keyboard.press('Enter');
+    const third = await find();
+    check('editor search: a query with one space finds the words with several spaces and with a line break between them',
+      second.sel === 'zqfirst     zqsight' && third.sel === 'zqfirst\n  zqsight', JSON.stringify([second.sel, third.sel]));
+    check('editor search: Enter goes to the next match, keeps the box open and the count follows ("2 of 3", "3 of 3")',
+      second.open && third.open && second.count === '2 of 3' && third.count === '3 of 3' && second.line === 1 && third.line === 2,
+      JSON.stringify([second, third]));
+    await page.keyboard.press('Enter');
+    const wrapped = await find();
+    await page.keyboard.press('Shift+Enter');
+    const back = await find();
+    check('editor search: Enter after the last match wraps to the first; Shift+Enter goes back',
+      wrapped.count === '1 of 3' && back.count === '3 of 3' && back.open, JSON.stringify([wrapped.count, back.count]));
+    await page.keyboard.press('Escape');
+    const closed = await find();
+    check('editor search: Esc closes the box and clears the match marks', !closed.open && closed.marks === 0, JSON.stringify(closed));
+    await page.evaluate((v) => window.reviewDesk.cm.setValue(v), before);
   }
 
   // the session ends (401): logging in again keeps the project and the unsaved edits
