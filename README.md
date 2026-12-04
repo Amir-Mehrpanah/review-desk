@@ -26,7 +26,10 @@ human-in-the-loop items and citation checks drawn on both. It runs on
   and `@claude` in any comment queues a request for it. The mention picks the
   model: `@claude` the default model, `@opus` or `@fable` that model (more in
   the project's `agent.models` config); Claude's answer says which model
-  answered, and a session that fails quotes Claude's own error.
+  answered, and a session that fails quotes Claude's own error. Each request
+  gets its own Claude session at once (up to `agent.max_sessions`, default 4);
+  two on the same or touching lines of a file run one after the other
+  ([agent.py](reviewdesk/agent.py)).
 - **Change bars against git** in the editor gutter and the PDF margin, with
   the old text on click, and **Commit** from the page.
 - **Plan status marks**: each plan node's status (done, trial, draft, redo,

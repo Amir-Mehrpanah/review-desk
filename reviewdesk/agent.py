@@ -8,28 +8,58 @@ entry:
                                         settings and skills apply); default: latex_root
       "command": ["claude"],            optional
       "args": [...],                    optional: replaces DEFAULT_ARGS (permissions)
-      "timeout_minutes": 60             optional
+      "timeout_minutes": 60             optional: per session
+      "max_sessions": 4                 optional: sessions running at once (MAX_SESSIONS)
       "models": {"opus": "opus", ...}   optional: mention -> --model value
                                         (store.MODELS is built in)
     }
 
-Every few seconds the agent looks at the project's pending queue (store.py).
-A request nobody has claimed is claimed ("Claude session running"), and one
-session at a time runs `claude -p PROMPT`: the prompt is the request as
-`review-desk queue show` prints it, with the rules for answering. The session
-answers with `review-desk queue answer`, which moves the request to done;
-when it changed the commented text, it names the new text (--quote, --place)
-and the comment is put on it.
+`Agent.run` looks at the project's pending queue (store.py) every few seconds,
+and at once when a session ends. Every request that can start now gets its own
+session in its own thread (`dispatch`), running `claude -p PROMPT` at the same
+time as the others: the prompt is the request as `review-desk queue show`
+prints it, with the rules for answering. The session claims the thread's
+requests ("Claude session running": the desk shows "Claude is working" on that
+thread only) and answers with `review-desk queue answer`, which moves the
+requests it claimed to done; a request queued on the thread meanwhile stays
+queued and gets the next session. When the session changed the commented
+text, it names the new text (--quote, --place) and the comment is put on it.
 A request records the model its mention asked for (store.py): @claude runs
 without --model (Claude's default model), @opus with --model opus, and so on.
 A later request on the same thread resumes that thread's session (--resume),
 so Claude keeps what it did there, with that request's model.
 
+Which requests start (`next_requests`), oldest first:
+- never one whose thread has a session running (a thread is never run twice
+  at once; its session id is resumed in turn), nor one claimed by someone
+  else (`queue claim`);
+- never more than max_sessions sessions at once (each is a claude process);
+- two comments on the same file whose lines, as the file reads now, share or
+  touch a line never run at once: the later stays queued until the earlier is
+  answered. Both would rewrite the same text, and git's diff would make their
+  changes one hunk, so no commit could hold only one of them. Comments on
+  other lines of the same file run at once: each session edits only its
+  place, with the Edit tool (an exact replacement in the file as it reads at
+  that moment, refused when the file changed since the session read it).
+
+Writes that sessions running at once share are serialised by file locks
+(util.file_lock): the comment store (store.py, its .lock), sessions.json
+(agent/.lock), and commits: a session asked to commit runs `review-desk queue
+commit`, which commits only the hunks on its comment's lines (as the desk's
+Commit does, source.Source.commit: only those hunks are staged) under the
+lock the desk's Save and Commit hold (.commit.lock), so each commit holds only
+its own request's change.
+
 State in <data>/review/<project>/agent/: sessions.json (thread -> session id,
-and the thread being run, so that a request interrupted by a restart runs
-again) and one log per run in logs/. A session that ends without answering
-gets an answer that says so and names its log; when Claude's JSON result is an
-error (a usage limit, say), the answer quotes its message.
+and the threads being run, so that requests interrupted by a restart run
+again) and one log per session in logs/. A session that ends without answering
+its claimed requests gets an answer that states the cause in plain words, from
+its JSON result, exit code and error output (`failure`): finished without
+`queue answer` (with its last words), an error subtype (out of turns, say), a
+usage limit, tools refused permission, a timeout, a failed exit (with its last
+error output), or no result at all; the log path follows, for reference. A
+session that cannot start gets an answer that says why, so no request stays
+"working".
 """
 import json
 import os
@@ -39,9 +69,11 @@ import sys
 import threading
 import time
 
-from . import store, util
+from . import anchor as anchor_mod
+from . import repo, source, store, util
 
 POLL = 5
+MAX_SESSIONS = 4          # sessions at once, unless the config says max_sessions
 DEFAULT_ARGS = ["--permission-mode", "acceptEdits",
                 "--allowedTools", "Bash", "Read", "Edit", "Write", "Glob", "Grep", "Skill", "Agent",
                 "WebFetch", "WebSearch", "TodoWrite", "Workflow"]   # Workflow: the Goal tab's Write paragraph
@@ -56,8 +88,13 @@ How to work:
 - Do what the request asks. Use the skills that fit the task (the Skill tool lists
   them; for example citation-grounding for citations, academic-writing with the
   orchestrator for prose).
-- Change files only as far as the request needs. Commit only when the request asks
-  for a commit.
+- Change files only as far as the request needs, with the Edit tool. Other Claude
+  sessions work on other comments in the same files at the same time: never rewrite
+  a whole file (Write) you did not create, never run git add, commit, stash,
+  checkout, reset or restore. Commit only when the request asks for a commit, and
+  then only with
+    {desk} --config {config} queue commit {project} {thread} [-m MESSAGE]
+  which commits the changes on the comment's lines and nothing else.
 - Never make HTTP requests to the review desk (localhost); use its command line.
 - A question for the reviewer goes into your answer, not into a guess.
 
@@ -89,29 +126,88 @@ class Agent:
         self.cwd = self.conf.get("cwd") and cfg.resolve(self.conf["cwd"]) or entry["latex_root"]
         self.models = store.models_of(cfg, project)
         self.store = store.Store(cfg.data_dir, project, self.models)
+        self.source = source.Source.at(entry["latex_root"])
         self.dir = os.path.join(self.store.root, "agent")
         os.makedirs(os.path.join(self.dir, "logs"), exist_ok=True)
         self.state_path = os.path.join(self.dir, "sessions.json")
         command = self.conf.get("command") or ["claude"]
         found = shutil.which(command[0]) or shutil.which(command[0], path=os.path.expanduser("~/.local/bin"))
         self.command = [found or command[0]] + command[1:]
+        self.max_sessions = max(1, int(self.conf.get("max_sessions") or MAX_SESSIONS))
+        self.running = {}                   # thread id -> its worker thread (threading.Thread)
+        self.lock = threading.Lock()        # guards self.running
+        self.wake = threading.Event()       # a session ended: look at the queue again now
 
     def _state(self):
-        return util.read_json(self.state_path, default={"sessions": {}, "running": None}) or {"sessions": {}, "running": None}
+        state = util.read_json(self.state_path) or {}
+        running = state.get("running") or []
+        return {"sessions": state.get("sessions") or {},
+                "running": [running] if isinstance(running, str) else list(running)}   # a str: one session at a time (before)
 
     def _save(self, state):
         util.write_json(self.state_path, state)
 
+    def _update(self, change):
+        """Read, change and write sessions.json under its lock (sessions end at any time). -> the state"""
+        with util.file_lock(os.path.join(self.dir, ".lock")):
+            state = self._state()
+            change(state)
+            self._save(state)
+        return state
+
+    def busy(self):
+        """The threads a session of this agent is running for now."""
+        with self.lock:
+            return set(self.running)
+
+    def place(self, thread_id):
+        """Where a source comment is as its file reads now: (file, first line, last line);
+        None for a comment on no source text (or whose text is gone)."""
+        try:
+            target = self.store.thread(thread_id)["anchor"]
+            if target.get("type") != "source" or self.source is None:
+                return None
+            data, _ = self.source.read(target["file"])
+        except (store.StoreError, repo.RepoError):
+            return None
+        if data is None:
+            return None
+        base = self.store.blob(target.get("base")) if target.get("base") else None
+        at, _ = anchor_mod.relocate(data.decode("utf-8", errors="replace"), target, base)
+        return None if at["status"] == "removed" else (target["file"], at["line"], at["end_line"])
+
+    def next_requests(self):
+        """The threads to start a session for now: those interrupted by a restart,
+        then those nobody has claimed, oldest first; none whose thread has a session running,
+        none whose comment's lines overlap or touch those of a running or chosen one
+        (it waits, queued), and no more than max_sessions running in all."""
+        busy = self.busy()
+        interrupted = set(self._state()["running"]) - busy
+        threads, claimed = [], set()
+        for entry in self.store.queue():
+            if entry["thread"] not in threads:
+                threads.append(entry["thread"])
+            if entry.get("state") == "working":
+                claimed.add(entry["thread"])
+        threads.sort(key=lambda t: t not in interrupted)     # interrupted ones first (a stable sort)
+        taken = [p for p in (self.place(t) for t in busy) if p]
+        chosen = []
+        for thread in threads:
+            if len(busy) + len(chosen) >= self.max_sessions:
+                break
+            if thread in busy or (thread in claimed and thread not in interrupted):
+                continue        # running here, or claimed by someone else (queue claim)
+            at = self.place(thread)
+            if at and any(overlap(at, other) for other in taken):
+                continue
+            chosen.append(thread)
+            if at:
+                taken.append(at)
+        return chosen
+
     def next_request(self):
-        """The thread to run next: one interrupted by a restart, else the oldest unclaimed."""
-        pending = self.store.queue()
-        running = self._state().get("running")
-        if running and any(e["thread"] == running for e in pending):
-            return running
-        for entry in pending:
-            if entry.get("state") != "working":
-                return entry["thread"]
-        return None
+        """The first of next_requests, or None."""
+        return (self.next_requests() or [None])[0]
 
     def prompt(self, thread):
         shown = subprocess.run([sys.executable, DESK, "--config", self.cfg.path, "queue", "show", self.project, thread],
@@ -120,15 +216,20 @@ class Agent:
                             request=shown.stdout or shown.stderr)
 
     def run_one(self, thread):
-        state = self._state()
-        state["running"] = thread
-        self._save(state)
-        asked = self.store.claim(thread, NOTE)[-1]
-        session = state["sessions"].get(thread)
+        """Claim the thread's requests and run one session for them, to its end."""
+        self._update(lambda state: state["running"].append(thread) if thread not in state["running"] else None)
+        try:
+            self._session(thread)
+        finally:
+            self._update(lambda state: state.update(running=[t for t in state["running"] if t != thread]))
+
+    def _session(self, thread):
+        asked = self.store.claim(thread, NOTE)
+        session = self._state()["sessions"].get(thread)
         args = list(self.command) + ["-p", self.prompt(thread), "--output-format", "json"]
         args += self.conf.get("args") or DEFAULT_ARGS
-        if asked.get("model"):
-            args += ["--model", self.models.get(asked["model"], asked["model"])]
+        if asked[-1].get("model"):
+            args += ["--model", self.models.get(asked[-1]["model"], asked[-1]["model"])]
         if session:
             args += ["--resume", session]
         log_path = os.path.join(self.dir, "logs", "{}-{}.log".format(thread, time.strftime("%Y%m%dT%H%M%S")))
@@ -142,7 +243,11 @@ class Agent:
                 out, code = proc.stdout, proc.returncode
             except subprocess.TimeoutExpired as error:
                 out, code = error.stdout or "", "timeout"
-            log.write(out if isinstance(out, str) else out.decode("utf-8", "replace"))
+            log.flush()
+            with open(log_path, encoding="utf-8", errors="replace") as written:
+                stderr = written.read()          # so far the log holds the session's error output only
+            out = out if isinstance(out, str) else out.decode("utf-8", "replace")
+            log.write(out)
         result = {}
         for text in [out] + (out or "").strip().split("\n")[::-1]:   # the JSON result is the output's last line
             try:
@@ -152,36 +257,122 @@ class Agent:
                 continue
         if not isinstance(result, dict):
             result = {}
-        state = self._state()
         if result.get("session_id"):
-            state["sessions"][thread] = result["session_id"]
-        state["running"] = None
-        self._save(state)
-        if any(e["thread"] == thread for e in self.store.queue()):
-            self.store.reply(thread, store.CLAUDE, failure(result, code, log_path))
+            self._update(lambda state: state["sessions"].__setitem__(thread, result["session_id"]))
+        mine = {e["message"] for e in asked}
+        if any(e["thread"] == thread and e["message"] in mine for e in self.store.queue()):
+            self.store.reply(thread, store.CLAUDE, failure(result, code, log_path, stderr, timeout / 60))
+
+    def _work(self, thread):
+        """A worker thread: one session; an error that stops it before Claude
+        answers is the request's answer, so it does not stay "working"."""
+        try:
+            self.run_one(thread)
+        except Exception as error:
+            print("agent ({}, {}): {}".format(self.project, thread, error), file=sys.stderr, flush=True)
+            try:
+                if any(e["thread"] == thread and e.get("state") == "working" for e in self.store.queue()):
+                    self.store.reply(thread, store.CLAUDE, "The Claude session could not run: the desk failed "
+                                     "to start or finish it ({}: {}).".format(type(error).__name__, error))
+            except Exception as again:
+                print("agent ({}, {}): {}".format(self.project, thread, again), file=sys.stderr, flush=True)
+        finally:
+            with self.lock:
+                self.running.pop(thread, None)
+            self.wake.set()
+
+    def dispatch(self):
+        """Start a session, each in its own thread, for every request next_requests
+        names. -> the threads started"""
+        started = self.next_requests()
+        for thread in started:
+            worker = threading.Thread(target=self._work, args=(thread,), daemon=True,
+                                      name="agent-{}-{}".format(self.project, thread))
+            with self.lock:
+                self.running[thread] = worker
+            worker.start()
+        return started
 
     def run(self):
         while True:
+            self.wake.clear()
             try:
-                thread = self.next_request()
-                if thread:
-                    self.run_one(thread)
-                    continue
+                self.dispatch()
             except Exception as error:      # keep serving; the next poll tries again
                 print("agent ({}): {}".format(self.project, error), file=sys.stderr, flush=True)
-            time.sleep(POLL)
+            self.wake.wait(POLL)
 
 
-def failure(result, code, log_path):
-    """The answer for a session that ended without answering: Claude's own
-    error message when its JSON result is an error, else the exit code."""
-    if result.get("is_error") or result.get("api_error"):
-        text = "Claude could not answer: {}".format(
-            " ".join(str(result.get("result") or result.get("api_error") or "an error").split()))
+def overlap(a, b):
+    """Whether two places (file, first line, last line) share or touch a line of one file."""
+    return a[0] == b[0] and a[1] <= b[2] + 1 and b[1] <= a[2] + 1
+
+
+def _said(text, limit):
+    """`text` on one line, its last `limit` characters (… before when cut)."""
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else "…" + text[-limit:]
+
+
+def _minutes(value):
+    return "{:g} minute{}".format(value, "" if value == 1 else "s")
+
+
+SUBTYPES = {   # Claude's JSON result subtype -> what happened, in words
+    "error_max_turns": "ran out of turns",
+    "error_during_execution": "stopped with an error while it ran",
+    "error_max_budget_usd": "reached its spending limit",
+    "error_max_structured_output_retries": "could not produce its structured output",
+}
+
+
+def failure(result, code, log_path, stderr="", timeout_minutes=None):
+    """The answer for a session that ended without answering its claimed
+    request: the cause in plain words, from Claude's JSON result (`result`,
+    {} when it printed none), its exit code (`code`, "timeout" when it was
+    stopped), its error output (`stderr`) and its time limit; only the fields
+    that are there are used. The log path ends it, for reference."""
+    turns = result.get("num_turns")
+    after = " after {} turn{}".format(turns, "" if turns == 1 else "s") if isinstance(turns, int) else ""
+    if code == "timeout":
+        text = "The Claude session timed out{} and was stopped before it answered.".format(
+            " after " + _minutes(timeout_minutes) if timeout_minutes else "")
+    elif result.get("api_error") or result.get("api_error_status") == 429:
+        text = "Claude could not answer: {}".format(_said(result.get("result") or result.get("api_error") or "an API error", 300))
         if result.get("api_error") == "usage_limit_reached" or result.get("api_error_status") == 429:
             text += " Ask another model with @opus or @fable."
-        return "{} Its log: {}".format(text, log_path)
-    return "The Claude session ended without answering (exit {}). Its log: {}".format(code, log_path)
+    elif result and (result.get("is_error") or (result.get("subtype") or "success") != "success"):
+        subtype = result.get("subtype") or "error"
+        what = SUBTYPES.get(subtype, "ended with an error ({})".format(subtype))
+        text = "The Claude session {}{} before it answered.".format(what, after)
+        details = result.get("errors") if isinstance(result.get("errors"), list) else []
+        said = "; ".join(str(e) for e in details) or (result.get("result") if isinstance(result.get("result"), str) else "")
+        if said.strip():
+            text += " It said: \"{}\"".format(_said(said, 300))
+    elif result:
+        text = ("The Claude session finished{} but did not post its answer with `queue answer`, "
+                "so the request stayed open.".format(after))
+        if str(result.get("result") or "").strip():
+            text += " Its last words: \"{}\"".format(_said(result["result"], 300))
+    elif code not in (0, None):
+        text = "The Claude session failed (exit {}) and printed no result.".format(code)
+        lines = [l.strip() for l in (stderr or "").strip().split("\n") if l.strip()][-5:]
+        text += " Its last error output: \"{}\"".format(_said(" / ".join(lines), 500)) if lines else \
+            " It wrote no error output."
+    else:
+        text = "The Claude session exited normally (exit 0) but printed no result, so what it did is not known."
+        lines = [l.strip() for l in (stderr or "").strip().split("\n") if l.strip()][-5:]
+        if lines:
+            text += " Its last error output: \"{}\"".format(_said(" / ".join(lines), 500))
+    denied = []
+    for denial in result.get("permission_denials") or []:
+        if isinstance(denial, dict) and denial.get("tool_name"):
+            given = denial.get("tool_input") if isinstance(denial.get("tool_input"), dict) else {}
+            what = given.get("command") or given.get("file_path") or given.get("pattern") or ""
+            denied.append("{}{}".format(denial["tool_name"], " ({})".format(_said(what, 80)) if what else ""))
+    if denied:
+        text += " It was refused permission for: {}.".format("; ".join(dict.fromkeys(denied)))
+    return "{} Its log: {}".format(text, log_path)
 
 
 def start(cfg):

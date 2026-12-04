@@ -1460,8 +1460,12 @@ function drawBuild() {
   const full = run ? run.project === S.project && run.full_build : b && b.state === 'ok' && b.full_build;
   const icon = full ? h('span', { class: 'full-icon', 'aria-hidden': 'true' }) : null;
   if (icon) icon.innerHTML = HOURGLASS;
-  st.replaceChildren(...(icon ? [icon] : []), text);
-  st.title = full ? `Full compile instead of a chapter compile: ${full}. Click for the build log` : 'Show the build log';
+  // a clean finished build: only an info icon, its text on hover (a click opens the log as before)
+  const clean = !run && b && b.state === 'ok' && !(b.latex_errors || []).length && !b.marks_dropped;
+  st.replaceChildren(...(icon ? [icon] : []), clean ? 'ⓘ' : text);
+  st.setAttribute('aria-label', text);
+  st.title = full ? `${clean ? text + '\n' : ''}Full compile instead of a chapter compile: ${full}. Click for the build log`
+    : clean ? `${text}\nClick for the build log` : 'Show the build log';
   st.hidden = !text;
   if (!$('build-dialog').open) return;
   drawBuildDialog();

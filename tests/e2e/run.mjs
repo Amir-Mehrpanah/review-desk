@@ -1708,8 +1708,8 @@ try {
     const before = await page.evaluate(() => ({ bundle: window.reviewDesk.S.manifest.bundle_id, page: window.reviewDesk.pdf.currentPage() }));
     const lineBefore = (await state()).line;
     await page.click('#compile');
-    await page.waitForFunction(() => /Compiling|Compiled/.test(document.getElementById('build-status').textContent));
-    const shown = await page.textContent('#build-status');
+    await page.waitForFunction(() => /Compiling|Compiled/.test(document.getElementById('build-status').getAttribute('aria-label')));
+    const shown = await page.getAttribute('#build-status', 'aria-label');
     check('compiling shows the running build and who started it', shown.includes(args.user), shown);
     await page.waitForFunction((b) => window.reviewDesk.S.manifest.bundle_id !== b, before.bundle, { timeout: 180000 });
     await page.waitForFunction(() => /up to date/.test(document.getElementById('message').textContent), null, { timeout: 60000 });
@@ -1740,7 +1740,7 @@ try {
     check('a chapter compile running as a full one shows an hourglass, "Full compile (bib/cites changed)" and the reason on hover',
       full.icon && full.text.startsWith('Full compile (bib/cites changed)') && full.text.includes(args.user) &&
       full.title.includes('1 citation (e2efull) new since the last full build') &&
-      /^Compiled/.test(await page.textContent('#build-status')), `${JSON.stringify(full)} | then ${await page.textContent('#build-status')}`);
+      /^Compiled/.test(await page.getAttribute('#build-status', 'aria-label')), `${JSON.stringify(full)} | then ${await page.getAttribute('#build-status', 'aria-label')}`);
     await page.click('#build-status');
     await page.click('#build-close');
     // the edit is in the new bundle: the line map is the identity again and forward search still lands

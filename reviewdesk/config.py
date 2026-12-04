@@ -41,6 +41,7 @@ example paper.
                                                    texRoot latex_root, each with links resolved)
           "agent": {                                 optional: Claude answers @claude requests
             "cwd": "/path/to/repo",                (agent.py has all its keys)
+            "max_sessions": 4,                     optional: Claude sessions run at once (default 4)
             "models": {"opus": "opus",             optional: mention -> claude --model value;
                        "fable": "fable"}           these two are built in, @claude asks
           }                                        the default model (no --model)

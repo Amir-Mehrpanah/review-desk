@@ -17,7 +17,11 @@ Everything is a plain JSON file under <data>/review/<project>/:
 A pending request is "queued" until Claude claims it (`claim`): the entry then
 carries state "working", the claim time and a short note, until the answer
 moves it to done/ with its final state ("answered"; or "withdrawn", "removed",
-"deleted" when it leaves unanswered).
+"deleted" when it leaves unanswered). Each request has its own state: an
+answer closes the thread's claimed requests (all of its requests when none is
+claimed), so one queued on the thread while a session works stays queued.
+Every read-modify-write here holds the store's file lock, so several Claude
+sessions (agent.py) and the server may write at once.
 
 A thread with `claude_chat: true` (opened with "Ask Claude") queues every
 reviewer message in it, with or without an @claude mention. A Claude chat
@@ -47,6 +51,7 @@ web server takes it from the session, the CLI from its own arguments.
 """
 import os
 import re
+import tempfile
 
 from . import anchor as anchor_mod
 from . import util
@@ -96,6 +101,12 @@ class Store:
 
     def _locked(self):
         return util.file_lock(os.path.join(self.root, ".lock"))
+
+    def commit_lock(self):
+        """The project's save-and-commit lock: the file server.App.lock holds for
+        the desk's Save and Commit, held by `queue commit` too, so one commit
+        (or save) of the project's sources is made at a time."""
+        return util.file_lock(os.path.join(self.root, ".commit.lock"))
 
     # ---- comments ----------------------------------------------------
     def _thread_path(self, thread_id):
@@ -216,7 +227,7 @@ class Store:
             message["verdict"] = verdict
         mentioned, model = mention(text, self.models) if author != CLAUDE else (False, None)
         if author == CLAUDE:
-            asked = [e for e in self.queue() if e["thread"] == thread["id"]]
+            asked = [e for _, e in self._answered(thread["id"])]
             if asked and asked[-1].get("model"):
                 message["model"] = asked[-1]["model"]
             if asked:
@@ -290,9 +301,10 @@ class Store:
         path = os.path.join(self.root, "blobs", sha)
         if not os.path.exists(path):
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp = path + ".tmp-{}".format(os.getpid())
-            with open(tmp, "w", encoding="utf-8", newline="") as handle:
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")   # one per writer (threads too)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
                 handle.write(text)
+            os.chmod(tmp, 0o644)
             os.replace(tmp, path)
         return sha
 
@@ -441,15 +453,25 @@ class Store:
                 entry = util.read_json(os.path.join(pending, name)) or {}
                 self._to_done(name, entry, "removed")
 
-    def _queue_done(self, thread_id, answer_id):
+    def _answered(self, thread_id):
+        """The pending requests an answer on the thread closes: the ones being
+        worked on (claimed) when there are any, else all of the thread's. A
+        request queued while a session works on the thread stays queued for
+        the next session. -> [(file name, entry)]"""
         pending = self._queue_dir("pending")
         if not os.path.isdir(pending):
-            return
+            return []
+        mine = []
         for name in sorted(os.listdir(pending)):
             if name.startswith(thread_id + "--") and name.endswith(".json"):
-                entry = util.read_json(os.path.join(pending, name)) or {}
-                entry["answer"] = answer_id
-                self._to_done(name, entry, "answered")
+                mine.append((name, util.read_json(os.path.join(pending, name)) or {}))
+        working = [(name, entry) for name, entry in mine if entry.get("state") == "working"]
+        return working or mine
+
+    def _queue_done(self, thread_id, answer_id):
+        for name, entry in self._answered(thread_id):
+            entry["answer"] = answer_id
+            self._to_done(name, entry, "answered")
 
     def _to_done(self, name, entry, how):
         """Pending entry `name` leaves the queue: to done/, its `state` the final one
