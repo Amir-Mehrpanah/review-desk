@@ -16,6 +16,13 @@ import { findBar } from './findbar.js';   // editor search box
 const $ = (id) => document.getElementById(id);
 const CM = window.CodeMirror;
 
+// the header status icons (stale PDF, clean build, full compile): one 24-unit viewBox at 14 px, stroked in currentColor
+const statusSvg = (d) => '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path fill="none" ' +
+  `stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="${d}"/></svg>`;
+const WARNING = statusSvg('M12 3 2 21h20zM12 10v5M12 18v.01');
+const INFO = statusSvg('M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20zM12 11v6M12 7v.01');
+const HOURGLASS = statusSvg('M6 3h12M6 21h12M8 3v2l4 7-4 7v2M16 3v2l-4 7 4 7v2');
+
 // ---- small helpers ---------------------------------------------------------
 
 class ApiError extends Error {
@@ -301,7 +308,7 @@ function updateStale() {
   el.hidden = !changed.length;
   if (changed.length) {
     const msg = `PDF is older than the source: ${changed.length} file${changed.length > 1 ? 's' : ''} edited since the build`;
-    el.textContent = '⚠';
+    el.innerHTML = WARNING;
     el.setAttribute('aria-label', msg);
     el.title = `${msg}\n${changed.join('\n')}`;
   }
@@ -1418,8 +1425,6 @@ function runningBuild() {
 function secondsSince(build) { return Math.round(build.elapsed + (performance.now() - B.at) / 1000); }
 
 // the short status text of a chapter compile that runs as a full one (the reason: bundle.full_build_reason)
-const HOURGLASS = '<svg viewBox="0 0 24 24" width="14" height="14" focusable="false"><path fill="none" stroke="currentColor" ' +
-  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M6 3h12M6 21h12M8 3v2l4 7-4 7v2M16 3v2l-4 7 4 7v2"/></svg>';
 function fullShort(reason) {
   return /citation|\.bib/.test(reason) ? 'Full compile (bib/cites changed)' : 'Full compile (refs changed)';
 }
@@ -1462,7 +1467,12 @@ function drawBuild() {
   if (icon) icon.innerHTML = HOURGLASS;
   // a clean finished build: only an info icon, its text on hover (a click opens the log as before)
   const clean = !run && b && b.state === 'ok' && !(b.latex_errors || []).length && !b.marks_dropped;
-  st.replaceChildren(...(icon ? [icon] : []), clean ? 'ⓘ' : text);
+  if (clean) {   // no text: the icon style of #stale, not a link; the hourglass beside it at the same height
+    st.className = 'status-icon info';
+    if (icon) icon.classList.add('status-icon');
+  }
+  st.replaceChildren(...(icon ? [icon] : []), ...(clean ? [] : [text]));
+  if (clean) st.insertAdjacentHTML('beforeend', INFO);
   st.setAttribute('aria-label', text);
   st.title = full ? `${clean ? text + '\n' : ''}Full compile instead of a chapter compile: ${full}. Click for the build log`
     : clean ? `${text}\nClick for the build log` : 'Show the build log';

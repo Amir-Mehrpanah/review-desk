@@ -294,6 +294,14 @@ div.CodeMirror span.CodeMirror-nonmatchingbracket { color: var(--cm-nomatch); }
 #build-status.running { color: var(--muted); text-decoration: none; }
 #build-status.failed { color: var(--err); }
 #build-status .full-icon { display: inline-block; vertical-align: -2px; margin-right: 4px; line-height: 0; color: var(--warn); }
+/* header status icons (#stale, the clean #build-status and its hourglass): a bare square SVG, no box, no underline,
+   stretched to the top bar's content height */
+#top .status-icon { display: inline-flex; align-self: stretch; align-items: stretch; padding: 0; border: 0; background: none;
+  line-height: 0; text-decoration: none; }
+#top .status-icon svg { height: 100%; width: auto; }
+.status-icon.warn { color: var(--warn); }
+.status-icon.info { color: var(--muted); cursor: pointer; }
+.status-icon.info:hover { color: var(--accent); }
 dialog#build-dialog { width: min(900px, 92vw); max-height: 85vh; padding: 12px 16px; border: 1px solid var(--line); border-radius: 8px;
                       background: var(--panel); color: var(--text); display: none; flex-direction: column; gap: 6px; }
 dialog#build-dialog[open] { display: flex; }

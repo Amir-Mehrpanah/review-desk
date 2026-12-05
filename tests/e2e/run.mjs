@@ -1778,6 +1778,36 @@ try {
       /^Compiled/.test(await page.getAttribute('#build-status', 'aria-label')), `${JSON.stringify(full)} | then ${await page.getAttribute('#build-status', 'aria-label')}`);
     await page.click('#build-status');
     await page.click('#build-close');
+    // the stale-PDF icon next to the clean-build icon (a status poll that reports an edited file): one icon style
+    await page.route('**/api/p/*/status', async (route) => {
+      const res = await route.fetch(), body = await res.json();
+      body.repo = Object.assign({}, body.repo, { changed: [plan.hitlFile] });
+      await route.fulfill({ response: res, json: body });
+    });
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.waitForFunction(() => !document.getElementById('stale').hidden, null, { timeout: 5000 }).catch(() => {});
+    const { bar, icons } = await page.evaluate(() => {
+      const top = document.getElementById('top'), tcs = getComputedStyle(top), ids = ['stale', 'build-status'];
+      const height = () => top.getBoundingClientRect().height;
+      const withIcons = height();
+      ids.forEach((id) => { document.getElementById(id).hidden = true; });   // the bar without the icons
+      const without = height();
+      ids.forEach((id) => { document.getElementById(id).hidden = false; });
+      return { bar: { withIcons, without, content: top.clientHeight - parseFloat(tcs.paddingTop) - parseFloat(tcs.paddingBottom) },
+        icons: ids.map((id) => {
+          const el = document.getElementById(id), r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+          return { id, w: r.width, h: r.height, deco: cs.textDecorationLine, bg: cs.backgroundColor, svg: !!el.querySelector('svg'), text: el.textContent,
+            label: el.getAttribute('aria-label') };
+        }) };
+    });
+    await page.unroute('**/api/p/*/status');
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.waitForFunction(() => document.getElementById('stale').hidden, null, { timeout: 5000 }).catch(() => {});
+    const [ic1, ic2] = icons;
+    check('the stale-PDF and clean-build icons: equal square SVGs as tall as the top bar\'s content, no text, underline or box; the bar no taller',
+      icons.every((i) => i.svg && !i.text && i.deco === 'none' && i.bg === 'rgba(0, 0, 0, 0)' && i.label &&
+        Math.abs(i.h - bar.content) <= 1 && i.w === i.h) &&
+      ic1.w === ic2.w && ic1.h === ic2.h && bar.withIcons === bar.without, JSON.stringify({ bar, icons }));
     // the edit is in the new bundle: the line map is the identity again and forward search still lands
     await page.evaluate(() => window.reviewDesk.pdf.highlight([]));
     await page.evaluate(async (line) => {
