@@ -480,6 +480,22 @@ try {
   check('selection comment: Esc hides the icon; a click on it opens the composer on the selected lines and hides it',
     escHidden && await page.evaluate(() => document.activeElement === document.querySelector('#detail textarea') &&
       document.querySelector('.sel-comment').hidden));
+  // hiding the pane that holds the selection takes the selection icons with it
+  const iconsShown = () => page.evaluate(() => [...document.querySelectorAll('.sel-comment')].filter((b) => !b.hidden).length);
+  const panesBefore = await page.evaluate(() => [...window.reviewDesk.layout.visible]);
+  await page.evaluate((line) => { const { cm, layout } = window.reviewDesk; layout.show('editor'); layout.show('pdf'); cm.focus();
+    cm.setSelection({ line: line - 1, ch: 0 }, { line: line - 1, ch: cm.getLine(line - 1).length }); }, plan.clickLine);
+  await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
+  const edBefore = await iconsShown();
+  await page.click('.pane-close[data-pane="editor"]');
+  const edAfter = await iconsShown();
+  await page.evaluate((v) => window.reviewDesk.layout.set(v), panesBefore);
+  check('selection comment: with the editor and PDF open, hiding the editor hides the icons of an editor selection',
+    edBefore === 2 && edAfter === 0, JSON.stringify([edBefore, edAfter]));
+  await page.evaluate((line) => { const { cm } = window.reviewDesk; cm.focus();
+    cm.setSelection({ line: line - 1, ch: 0 }, { line: line - 1, ch: cm.getLine(line - 1).length }); }, plan.clickLine);
+  await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
+  await page.click('.sel-comment');
   await page.fill('#detail textarea', 'Is this sentence needed here? @claude what does the plan say?');
   await page.click('#detail form.composer button[type=submit]');
   await page.waitForSelector('#detail .thread');
@@ -719,6 +735,25 @@ try {
     });
     check('selection comment: selecting text in the PDF shows the icon just above the selection\'s end',
       pdfIcon.shown && pdfIcon.above && pdfIcon.near && pdfIcon.text.includes(plan.select.word), JSON.stringify(pdfIcon));
+    // hiding the PDF pane takes the icons of a PDF selection with it
+    await page.click('.pane-close[data-pane="pdf"]');
+    const pdfHid = await page.evaluate(() => [...document.querySelectorAll('.sel-comment')].filter((b) => !b.hidden).length);
+    await page.evaluate(() => window.reviewDesk.layout.show('pdf'));
+    check('selection comment: with the editor and PDF open, hiding the PDF hides the icons of a PDF selection',
+      pdfIcon.shown && pdfHid === 0, JSON.stringify([pdfIcon.shown, pdfHid]));
+    await page.evaluate((n) => window.reviewDesk.pdf.scrollTo(n), plan.select.page);
+    const sp1 = await page.evaluate(([n, text]) => {
+      const span = [...document.querySelectorAll(`.page[data-page-number="${n}"] .textLayer span`)].find((e) => e.textContent.includes(text));
+      span.scrollIntoView({ block: 'center' });
+      const r = span.getBoundingClientRect();
+      return { left: r.left, right: r.right, y: (r.top + r.bottom) / 2 };
+    }, [plan.select.page, plan.select.word]);
+    await page.evaluate(() => window.getSelection().removeAllRanges());
+    await page.mouse.move(sp1.left + 1, sp1.y);
+    await page.mouse.down();
+    await page.mouse.move(sp1.right - 1, sp1.y, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
     await page.evaluate(() => { window.reviewDesk.S.selected = null; document.getElementById('detail').textContent = ''; });
     await page.click('.sel-comment');
     await page.waitForFunction((f) => ((document.querySelector('#detail h2') || {}).textContent || '').startsWith(f + ':'),

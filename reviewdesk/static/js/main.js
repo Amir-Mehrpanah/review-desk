@@ -1778,6 +1778,7 @@ async function boot() {
       placeDetail();
       if (shown.includes('editor')) cm.refresh();
       if (shown.includes('files')) drawFiles();
+      window.reviewDesk.selComment.place();   // the selection icons go with their pane when it is hidden
     },
     resized: () => cm.refresh(),
   });
@@ -1797,7 +1798,7 @@ async function boot() {
     statusMenu: (sel, el) => openStatusMenu(sel, el) });   // status edit
   window.reviewDesk.statusMarks = statusMarks;
   // selection comment: an icon above a selection in the editor or the PDF opens the composer
-  window.reviewDesk.selComment = new SelComment({ cm, pdf, S, compose, pdfWords });
+  window.reviewDesk.selComment = new SelComment({ cm, pdf, S, compose, pdfWords, shown: (id) => layout.isShown(id) });
   // grounding: citation verdict icons in the PDF and the editor (grounding.js)
   // redo: a Claude chat on exactly one \cite (a record's, or an unchecked one's: ground it, or
   // for a placeholder suggest citations), or the pending one, opened in the comments pane

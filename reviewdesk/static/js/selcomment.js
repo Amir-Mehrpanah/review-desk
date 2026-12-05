@@ -8,7 +8,8 @@
 // Claude: what is sent goes to Claude's queue without an @claude mention, for the
 // reviewer's default model (the settings panel; app.S.defaultModel) unless it mentions another.
 // The icon hides when the selection collapses, when its end scrolls out of view,
-// on Esc, and once the composer opens. An editor selection counts only while the
+// on Esc, once the composer opens, and when its pane is hidden (main.js calls place() on a
+// layout change). An editor selection counts only while the
 // editor has the focus (a jump that selects lines programmatically shows no icon).
 import { h } from './dom.js';
 
@@ -23,7 +24,7 @@ const star = (x, y, r) => `M${x} ${y - r}Q${x} ${y} ${x + r} ${y}Q${x} ${y} ${x}
 export const SPARKLES = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">' +
   `<path fill="currentColor" d="${star(10, 13, 8)}${star(18.5, 5, 4)}${star(19.5, 18.5, 2.5)}"/></svg>`;
 
-// app: {cm, pdf, S, compose(sel), pdfWords(a, b, opts)}
+// app: {cm, pdf, S, compose(sel), pdfWords(a, b, opts), shown(pane): whether the layout shows that pane}
 export class SelComment {
   constructor(app) {
     this.app = app;
@@ -78,9 +79,11 @@ export class SelComment {
     return el.getBoundingClientRect();
   }
 
-  // show the icons above the point (x, y) in window coordinates, or hide them when off the area:
+  // show the icons above the point (x, y) in window coordinates, or hide them when their pane
+  // ('editor' | 'pdf', the layout's pane ids) is hidden or the point is off its area:
   // the comment icon centred on x, the sparkles just right of it
   show(owner, x, y) {
+    if (!this.app.shown(owner)) { this.hide(); return; }
     const a = this.areaOf(owner);
     if (!a.width || y < a.top - 2 || y > a.bottom + 2 || x < a.left - 2 || x > a.right + 2) { this.hide(); return; }
     this.owner = owner;
