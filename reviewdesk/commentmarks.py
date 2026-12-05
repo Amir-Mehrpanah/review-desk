@@ -68,11 +68,9 @@ import gzip
 import json
 import os
 import re
-import shutil
-import subprocess
 
 from . import anchor as anchor_mod
-from .citemarks import CITE, DOCUMENTCLASS, LABELLED, _code_end, _markable, annotations
+from .citemarks import CITE, DOCUMENTCLASS, LABELLED, _code_end, _markable, annotations, pdf_words
 
 MACRO_FILE = "rdpins.tex"
 MACROS = r"""% review desk: exact comment and word positions (reviewdesk/commentmarks.py); build copy only
@@ -853,7 +851,6 @@ def read(path, instrumented, pdf):
     `instrumented` made (`instrument`'s result). A mark typeset more than once,
     or not at all, gives no place (skipped, with the reason)."""
     ids, made = instrumented["ids"], instrumented["made"]
-    rects = annotations(pdf, "rdpm")
     seen = {}
     for parts in _rows(path, 5):
         try:
@@ -863,6 +860,7 @@ def read(path, instrumented, pdf):
         up, down = _pt(parts[3]), _pt(parts[4])
         if 0 <= n < len(ids) and up is not None and down is not None:
             seen.setdefault(ids[n], []).append((k, page, up, down))
+    rects = annotations(pdf, "rdpm", want=[row[0] for rows in seen.values() for row in rows])
     marks, skipped = {}, list(instrumented["skipped"])
     for tid in ids:
         rows = seen.get(tid, [])
@@ -1019,28 +1017,6 @@ class Words:
         if start >= end:
             return {"error": "no word there"}
         return {"file": name, "base": self.files[fa]["base"], "start": start, "end": end}
-
-
-WORD = re.compile(r'<page width="([\d.]+)" height="([\d.]+)">|xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">([^<]*)<')
-
-
-def pdf_words(pdf):
-    """The PDF's own word boxes (pdftotext -bbox), per page: [[(x0, y0, x1, y1, word)]]
-    in PDF points from the page's bottom left; None without pdftotext."""
-    if not shutil.which("pdftotext"):
-        return None
-    proc = subprocess.run(["pdftotext", "-bbox", pdf, "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    if proc.returncode != 0:
-        return None
-    pages, height = [], 0.0
-    for m in WORD.finditer(proc.stdout.decode("utf-8", errors="replace")):
-        if m.group(1):
-            height = float(m.group(2))
-            pages.append([])
-        elif pages:
-            x0, y0, x1, y1 = (float(m.group(i)) for i in range(3, 7))
-            pages[-1].append((x0, height - y1, x1, height - y0, m.group(7)))
-    return pages
 
 
 def ends_word(w, x, tolerance=0.6, after=2.0):

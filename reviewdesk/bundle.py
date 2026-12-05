@@ -64,6 +64,21 @@ BUILD_OUTPUTS = ("*.aux", "*.log", "*.pdf", "*.synctex.gz", "*.synctex", "*.sync
 # build's own (a stale .bbl or .aux would replace the last full build's); PDFs can be figures
 STALE_OUTPUTS = tuple(p for p in BUILD_OUTPUTS if p != "*.pdf")
 
+
+def stale_outputs(main):
+    """STALE_OUTPUTS and the job's own PDF in the project folder, as rsync excludes: a
+    local build's PDF copied over the build's would be served, with the marks and
+    SyncTeX of another run, whenever latexmk finds nothing to do (other PDFs can be figures)."""
+    name = os.path.splitext(main)[0] + ".pdf"
+    return STALE_OUTPUTS + ("/" + re.sub(r"([*?\[\\])", r"\\\1", name),)
+
+
+# latexmk: what to leave out of the checksums it compares to decide on another pass.
+# biblatex's run.xml: its `<internal package="biblatex" ...>` line flips state after a
+# new citation without anything the next pass reads changing; luaotfload's .luc lookup
+# cache: shared by every lualatex run on the machine, rewritten by any of them
+LATEXMK_HASH_IGNORE = ('$hash_calc_ignore_pattern{q/xml/}=q/^\\s*<internal package="biblatex"/; '
+                       '$hash_calc_ignore_pattern{q/luc/}=q/^/;')
 # latexmk's line when it ran nothing: no input changed since its last run
 LATEXMK_UP_TO_DATE = re.compile(r"^Latexmk: All targets .* are up-to-date", re.M)
 # a skip-parts build runs the engine at most this often (run_build)
@@ -202,10 +217,10 @@ def run_build(project, source_dir, comments=None, with_marks=None, level="normal
         # references into the skipped parts, citations and the contents come from the last full build
         changed = skipparts.bib_changed(full, source_dir)
         copy_tree(full, src, mirror=True)
-        copy_tree(source_dir, src, skip=STALE_OUTPUTS)
+        copy_tree(source_dir, src, skip=stale_outputs(project["main"]))
     else:
         say("copying {} to {}".format(source_dir, src))
-        copy_tree(source_dir, src, mirror=True, skip=STALE_OUTPUTS)
+        copy_tree(source_dir, src, mirror=True, skip=stale_outputs(project["main"]))
     if changed:
         tool = skipparts.bib_tool(full, project["main"])
         try:
@@ -242,8 +257,8 @@ def run_build(project, source_dir, comments=None, with_marks=None, level="normal
     elif commands == "auto":
         engine = build.get("engine", "pdflatex")
         if shutil.which("latexmk", path=env.get("PATH")):
-            commands = [["latexmk", "-" + ("pdf" if engine == "pdflatex" else engine), "-synctex=1",
-                         "-interaction=nonstopmode", project["main"]]]
+            commands = [["latexmk", "-e", LATEXMK_HASH_IGNORE, "-" + ("pdf" if engine == "pdflatex" else engine),
+                         "-synctex=1", "-interaction=nonstopmode", project["main"]]]
         else:
             commands = [[sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "texbuild.py"),
                          "--engine", engine, project["main"]]]
@@ -524,8 +539,7 @@ def label_marks_read(path, pdf, src_dir, names, originals, on):
     rects = citemarks.annotations(pdf, "rdlb") if runs else {}
     boxes = {}
     if rects:
-        from pypdf import PdfReader
-        boxes = {n + 1: page.mediabox for n, page in enumerate(PdfReader(pdf).pages)}
+        boxes = {n + 1: page.mediabox for n, page in enumerate(citemarks.reader(pdf).pages)}
     same = {}
     for entry in found:
         same[(entry["key"], entry["line"])] = same.get((entry["key"], entry["line"]), 0) + 1
@@ -793,8 +807,9 @@ def build_bundle(project, out_base, do_build=True, comments=None, level="normal"
         util.write_json(os.path.join(staging, "commentmarks.json"), build_info["pins"] if build_info else commentmarks.empty())
         util.write_json(os.path.join(staging, "linemarks.json"), build_info["lines"] if build_info else linemarks.empty())
         util.write_json(os.path.join(staging, "labels.json"), build_info["labels"] if build_info else labels_empty())   # labels
-        with gzip.open(os.path.join(staging, "wordmarks.json.gz"), "wt", encoding="utf-8", compresslevel=6) as handle:
-            json.dump(build_info["words"] if build_info else commentmarks.empty_words(), handle, separators=(",", ":"))
+        raw = json.dumps(build_info["words"] if build_info else commentmarks.empty_words(), separators=(",", ":")).encode()
+        with gzip.open(os.path.join(staging, "wordmarks.json.gz"), "wb", compresslevel=6) as handle:
+            handle.write(raw)
         built = os.path.join(build_info["dir"], os.path.splitext(project["main"])[0]) if build_info else None
         util.write_json(os.path.join(staging, "bib.json"), bib.read(built + ".bbl", os.path.join(build_info["dir"], project["main"])) if built else {})
         manifest.update(_write_meta(project, staging, [f["path"] for f in files]))

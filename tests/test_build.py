@@ -251,7 +251,11 @@ class BuildTest(unittest.TestCase):
             first, said, marks = build()
             self.assertIn("Running 'pdflatex", said)
             self.assertIn('"page"', marks["citemarks.json"])
+            # a local build's PDF in the project folder is never copied over the build's own
+            helpers.write(os.path.join(root, "main.pdf"), "%PDF-1.5 a local build")
+            helpers.write(os.path.join(root, "figure.pdf"), "%PDF-1.5 a figure")
             again, said, marks_again = build()
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "build", "src", "figure.pdf")))
             self.assertNotIn("Running 'pdflatex", said)
             self.assertIn("up-to-date", said)
             self.assertEqual(again["pdf"]["sha256"], first["pdf"]["sha256"])

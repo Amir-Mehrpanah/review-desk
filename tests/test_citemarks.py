@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from reviewdesk import citemarks, grounding
 from tests import helpers
@@ -80,6 +81,80 @@ class Build(unittest.TestCase):
                                         "\\rotatebox{90}{Rotated \\cite{c} x}", engine)
             self.assertEqual(len(data["marks"]), 3)
             self.assertEqual((check["checked"], check["off"], check["unusual"]), (3, [], []), engine)
+
+    def test_object_stream_scan_is_the_page_walk(self):
+        """The marks read from the object streams are those pypdf finds on the pages."""
+        for engine in ("pdflatex", "lualatex"):
+            _, _, pdf = self.build("Plain \\cite{a} x.\\newpage\n\\rotatebox{90}{Rotated \\cite{b} x}", engine)
+            key = citemarks._stat_key(pdf)
+            scanned = citemarks._scanned(*key)
+            self.assertIsNotNone(scanned, engine)
+            self.assertEqual(scanned, citemarks._walked(*key), engine)
+            self.assertEqual(len(scanned), 2, engine)
+
+    def test_without_object_streams_the_pages_are_walked(self):
+        data, check, pdf = self.build("\\pdfobjcompresslevel=0 Plain \\cite{a} x.\\newpage\nMore \\cite{b} x.")
+        self.assertIsNone(citemarks._scanned(*citemarks._stat_key(pdf)))
+        self.assertEqual((len(data["marks"]), data["unplaced"]), (2, 0))
+        self.assertEqual((check["off"], check["unusual"]), ([], []))
+
+    def test_a_mark_the_scan_misses_is_read_from_the_pages(self):
+        _, _, pdf = self.build("Plain \\cite{a} x \\cite{b}.", "lualatex")
+        key = citemarks._stat_key(pdf)
+        walked = citemarks._walked(*key)
+        missing = dict(walked)
+        missing.pop(("rdcm", 2))
+        with mock.patch.object(citemarks, "_scanned", return_value=missing):
+            self.assertEqual(sorted(citemarks.annotations(pdf)), [1])   # nothing wanted: the scan's
+            self.assertEqual(citemarks.annotations(pdf, want=[1, 2]),
+                             {k: rect[:2] for (kind, k), rect in walked.items() if kind == "rdcm"})
+
+
+BBOX = (b'<page width="100.0" height="200.0">\n<word xMin="10.0" yMin="20.0" xMax="30.0" yMax="30.0">[1]</word>\n'
+        b'</page>\n')
+
+
+class SharedWords(unittest.TestCase):
+    """pdftotext -bbox runs once per version of a PDF for all the checks of a build."""
+    def setUp(self):
+        citemarks._words.cache_clear()
+        self.addCleanup(citemarks._words.cache_clear)
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        self.pdf = os.path.join(d, "doc.pdf")
+        with open(self.pdf, "wb") as h:
+            h.write(b"%PDF-1.5 one")
+        self.calls = []
+
+        def run(command, **kwargs):
+            self.calls.append(command)
+            return subprocess.CompletedProcess(command, 0, stdout=BBOX)
+        for target, value in ((citemarks.subprocess, run), (citemarks.shutil, lambda name: "/usr/bin/" + name)):
+            patch = mock.patch.object(target, "run" if target is citemarks.subprocess else "which", value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_one_run_for_every_check(self):
+        from reviewdesk import commentmarks, linemarks
+        cite = {"marks": [{"file": "f.tex", "line": 1, "nth": 0, "page": 1, "x": 30.0, "y": 172.0, "size": 10}]}
+        self.assertEqual(citemarks.verify(self.pdf, cite)["off"], [])
+        pin = {"marks": {"c-1": {"file": "f.tex", "line": 1, "page": 1, "x": 30.0, "y": 172.0}}}
+        self.assertEqual(commentmarks.verify(self.pdf, pin)["off"], [])
+        lines = {"files": {"f.tex": {"1": {"start": [1, 10.0, 180.0, 170.0], "end": [1, 30.0, 180.0, 170.0]}}}}
+        self.assertEqual(linemarks.verify(self.pdf, lines), {"checked": 2, "off": []})
+        self.assertEqual(citemarks.pdf_words(self.pdf), [[(10.0, 170.0, 30.0, 180.0, "[1]")]])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_changed_pdf_is_read_again(self):
+        citemarks.pdf_words(self.pdf)
+        with open(self.pdf, "wb") as h:
+            h.write(b"%PDF-1.5 changed")
+        citemarks.pdf_words(self.pdf)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_no_pdf_no_words(self):
+        self.assertIsNone(citemarks.pdf_words(self.pdf + ".missing"))
+        self.assertEqual(self.calls, [])
 
 
 class Join(unittest.TestCase):

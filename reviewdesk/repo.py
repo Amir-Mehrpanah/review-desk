@@ -136,11 +136,11 @@ class Repo:
                     modes[path] = meta.split()[0]
             else:
                 self.git("read-tree", "--empty", env=env)
+            names = [entry["path"] for entry in source.get("files", [])]
+            shas = self.hash_files([os.path.join(bundle_dir, "source", name) for name in names])
             lines = []
-            for entry in source.get("files", []):
-                full = os.path.join(bundle_dir, "source", entry["path"])
-                sha = self.out("hash-object", "-w", "--no-filters", full)
-                path = (prefix + "/" if prefix else "") + entry["path"]
+            for name, sha in zip(names, shas):
+                path = (prefix + "/" if prefix else "") + name
                 lines.append("{} {}\t{}".format(modes.get(path, "100644"), sha, path))
             self.git("update-index", "--add", "--index-info", env=env,
                      data=("\n".join(lines) + "\n").encode())
@@ -164,6 +164,17 @@ class Repo:
                      "legacy_review": self.legacy_review(), "time": util.now()}
             util.write_json(self.state_path, state)
             return state
+
+    def hash_files(self, paths):
+        """Write the files as blobs (no filters); -> their ids, in order. One git process
+        for all of them (--stdin-paths takes a path per line: one with a newline in its
+        name gets its own process; absolute, so none starts with the quote git unquotes)."""
+        paths = [os.path.abspath(p) for p in paths]
+        plain = [p for p in paths if "\n" not in p]
+        shas = dict(zip(plain, self.out("hash-object", "-w", "--no-filters", "--stdin-paths",
+                                        data=b"".join(os.fsencode(p) + b"\n" for p in plain)).split()
+                        if plain else []))
+        return [shas[p] if p in shas else self.out("hash-object", "-w", "--no-filters", "--", p) for p in paths]
 
     def legacy_review(self):
         """Saves on an old `review` branch that its `published` lacks (never touched here)."""

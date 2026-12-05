@@ -36,7 +36,7 @@ import json
 import os
 
 from . import commentmarks
-from .citemarks import DOCUMENTCLASS, annotations
+from .citemarks import DOCUMENTCLASS, annotations, pdf_words
 
 MACRO_FILE = "rdlines.tex"
 MACROS = r"""% review desk: exact line positions (reviewdesk/linemarks.py); build copy only
@@ -163,7 +163,6 @@ def read(path, instrumented, pdf):
     """Join `<job>.rdlin` with the PDF's `rdlm-K` annotations for the marks
     `instrumented` made. A mark typeset more than once, or not at all, gives no place."""
     ids = instrumented["ids"]
-    rects = annotations(pdf, "rdlm", box=True)
     seen, pages = {}, {}
     if path and os.path.isfile(path):
         with open(path, encoding="utf-8", errors="replace") as handle:
@@ -178,6 +177,7 @@ def read(path, instrumented, pdf):
                             seen.setdefault(n, []).append((k, page))
                 except ValueError:
                     continue
+    rects = annotations(pdf, "rdlm", box=True, want=[row[0] for rows in seen.values() for row in rows])
     files, placed = {}, 0
     for n, (name, line, kind) in enumerate(ids):
         rows = seen.get(n, [])
@@ -250,11 +250,11 @@ def bars(hunks, data, name, line_map=None):
 
 
 def verify(pdf, data, tolerance=0.6):
-    """Check every mark against the PDF's own word boxes (commentmarks.pdf_words): a
+    """Check every mark against the PDF's own word boxes (citemarks.pdf_words): a
     start sits where a word starts, an end where one ends (commentmarks.ends_word, as
     a comment's end mark), the word inside the mark's line band.
     -> {"checked", "off": [{"file", "line", "kind", "page", "x"}]}, or None without pdftotext."""
-    pages = commentmarks.pdf_words(pdf) if data.get("files") else None
+    pages = pdf_words(pdf) if data.get("files") else None
     if pages is None:
         return None
     out = {"checked": 0, "off": []}

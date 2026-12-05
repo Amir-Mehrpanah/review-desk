@@ -13,8 +13,9 @@ typeset it gets a new occurrence number K and leaves two traces:
   page and the font size.
 
 The rewrite stays on the same line, so SyncTeX lines are the source's. The PDF
-is compressed as usual; the annotations are read with pypdf (vendored in
-reviewdesk/vendor). `read` joins the two into
+is compressed as usual; the annotations are read from its object streams, or
+with pypdf (vendored in reviewdesk/vendor) when that is not exact for the file.
+`read` joins the two into
 
     {"version": 1, "marks": [{"file", "line", "nth", "page", "x", "y", "size"}]}
 
@@ -33,7 +34,10 @@ import functools
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import zlib
 
 from .grounding import CITE
 
@@ -156,16 +160,38 @@ def instrument(src_dir, main, names):
 NAMED = re.compile(r"(rd[a-z]+)-(\d+)\Z")
 
 
+def _stat_key(pdf):
+    """(absolute path, (mtime, size)) of a file: what the caches below are keyed on, so
+    a PDF is read once for its kinds of marks and its checks; None when it is missing."""
+    try:
+        stat = os.stat(pdf)
+    except (OSError, TypeError):
+        return None
+    return os.path.abspath(pdf), (stat.st_mtime_ns, stat.st_size)
+
+
 @functools.lru_cache(maxsize=2)
-def _named(pdf, _stamp):
-    """{(prefix, K): /Rect} of the PDF's annotations named `<prefix>-K` (/NM), read
-    with pypdf. `_stamp`: the file's (mtime, size), so a PDF is parsed once for its
-    three kinds of marks."""
+def _reader(pdf, _stamp):
     from pypdf import PdfReader
+    return PdfReader(pdf)
+
+
+def reader(pdf):
+    """A pypdf reader of the PDF, shared while the file is unchanged."""
+    key = _stat_key(pdf)
+    if key is None:
+        raise FileNotFoundError(pdf)
+    return _reader(*key)
+
+
+@functools.lru_cache(maxsize=2)
+def _walked(pdf, _stamp):
+    """{(prefix, K): /Rect} of the annotations named `<prefix>-K` (/NM) on the PDF's
+    pages, read with pypdf (any PDF pypdf reads; slow on a large one)."""
     from pypdf.errors import PyPdfError
     out = {}
     try:
-        for page in PdfReader(pdf).pages:
+        for page in _reader(pdf, _stamp).pages:
             for ref in (page["/Annots"] if "/Annots" in page else []):
                 annot = ref.get_object()
                 m = NAMED.match(str(annot.get("/NM", "")))
@@ -178,25 +204,142 @@ def _named(pdf, _stamp):
     return out
 
 
-def annotations(pdf, prefix="rdcm", box=False):
+OBJSTM = re.compile(rb"/Type\s*/ObjStm\b")
+OBJ_HEAD = re.compile(rb"\d+\s+\d+\s*\Z")
+STM_N = re.compile(rb"/N\s+(\d+)\b")
+STM_FIRST = re.compile(rb"/First\s+(\d+)\b")
+STM_FLATE = re.compile(rb"/Filter\s*/FlateDecode\b")
+STM_DATA = re.compile(rb"stream\r?\n")
+MARK_NM = re.compile(rb"/NM\s*\((rd[a-z]+)-(\d+)\)")
+MARK_RECT = re.compile(rb"/Rect\s*\[([^\]]*)\]")
+
+
+def _inflate(data, start):
+    """The FlateDecode stream that starts at `start` in `data`, inflated up to its end."""
+    view, inflate, out, at = memoryview(data), zlib.decompressobj(), [], start
+    while not inflate.eof and at < len(data):
+        out.append(inflate.decompress(view[at:at + (1 << 16)]))
+        at += 1 << 16
+    return b"".join(out) if inflate.eof else None
+
+
+@functools.lru_cache(maxsize=2)
+def _scanned(pdf, _stamp):
+    """{(prefix, K): /Rect} of the objects named `<prefix>-K` (/NM) inside the PDF's
+    object streams (what TeX engines write the annotations into): each stream
+    inflated once and cut by its own offset table. None when that is not exact for
+    this file: more than one revision (an object could be stale), no object stream,
+    or one this does not read (a filter other than plain FlateDecode, a nested dict).
+    A name found twice, or without one plain /Rect, is left out."""
+    try:
+        with open(pdf, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    if data.count(b"startxref") != 1:
+        return None
+    out, twice, streams = {}, set(), 0
+    for m in OBJSTM.finditer(data):
+        head = data.rfind(b"obj", max(0, m.start() - 4096), m.start())
+        body = STM_DATA.search(data, m.end(), m.end() + 4096)
+        if head < 0 or not body or not OBJ_HEAD.search(data, max(0, head - 40), head):
+            return None
+        meta = data[head + 3:body.start()].strip()
+        if not (meta.startswith(b"<<") and meta.endswith(b">>") and meta.count(b"<<") == 1 and meta.count(b">>") == 1):
+            return None
+        n, first = STM_N.search(meta), STM_FIRST.search(meta)
+        if not (n and first and STM_FLATE.search(meta)) or b"/DecodeParms" in meta or b"[" in meta:
+            return None
+        plain = _inflate(data, body.end())
+        if plain is None:
+            return None
+        first = int(first.group(1))
+        table = plain[:first].split()
+        if len(table) != 2 * int(n.group(1)):
+            return None
+        offsets = [first + int(v) for v in table[1::2]] + [len(plain)]
+        streams += 1
+        for at, end in zip(offsets, offsets[1:]):
+            obj = plain[at:end]
+            if b"/NM" not in obj:
+                continue
+            names, rects = MARK_NM.findall(obj), MARK_RECT.findall(obj)
+            if len(names) != 1 or len(rects) != 1:
+                continue
+            values = rects[0].split()
+            try:
+                rect = tuple(float(v) for v in values)
+            except ValueError:
+                continue
+            key = (names[0][0].decode(), int(names[0][1]))
+            if len(rect) != 4 or key in twice:
+                continue
+            if key in out:
+                twice.add(key)
+                del out[key]
+                continue
+            out[key] = rect
+    return out if streams else None
+
+
+def _named(pdf, stamp, want=()):
+    """{(prefix, K): /Rect} of the PDF's annotations named `<prefix>-K` (/NM): from its
+    object streams (_scanned), or, when that is not exact for this file or misses a
+    name of `want`, from its pages with pypdf (_walked)."""
+    found = _scanned(pdf, stamp)
+    if found is None or any(key not in found for key in want):
+        return _walked(pdf, stamp)
+    return found
+
+
+def annotations(pdf, prefix="rdcm", box=False, want=()):
     """The `<prefix>-K` annotations of the PDF: {K: (x, y)} from their /Rect (`box`:
-    the whole /Rect, (x0, y0, x1, y1) with x0 <= x1 and y0 <= y1)."""
-    if not pdf or not os.path.isfile(pdf):
+    the whole /Rect, (x0, y0, x1, y1) with x0 <= x1 and y0 <= y1). `want`: the K the
+    caller's marks file names (those must all be found if the PDF has them)."""
+    key = _stat_key(pdf) if pdf and os.path.isfile(pdf) else None
+    if key is None:
         return {}
-    stat = os.stat(pdf)
     out = {}
-    for (kind, k), (x0, y0, x1, y1) in _named(os.path.abspath(pdf), (stat.st_mtime_ns, stat.st_size)).items():
+    for (kind, k), (x0, y0, x1, y1) in _named(*key, want=frozenset((prefix, k) for k in want)).items():
         if kind == prefix:
             out[k] = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)) if box else (x0, y0)
     return out
+
+
+WORD = re.compile(r'<page width="([\d.]+)" height="([\d.]+)">|xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">([^<]*)<')
+
+
+@functools.lru_cache(maxsize=2)
+def _words(pdf, _stamp):
+    proc = subprocess.run(["pdftotext", "-bbox", pdf, "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if proc.returncode != 0:
+        return None
+    pages, height = [], 0.0
+    for m in WORD.finditer(proc.stdout.decode("utf-8", errors="replace")):
+        if m.group(1):
+            height = float(m.group(2))
+            pages.append([])
+        elif pages:
+            x0, y0, x1, y1 = (float(m.group(i)) for i in range(3, 7))
+            pages[-1].append((x0, height - y1, x1, height - y0, m.group(7)))
+    return pages
+
+
+def pdf_words(pdf):
+    """The PDF's own word boxes (pdftotext -bbox), per page: [[(x0, y0, x1, y1, word)]]
+    in PDF points from the page's bottom left; None without pdftotext. Run once per
+    version of the file (keyed on its path, mtime and size) for all the checks."""
+    if not shutil.which("pdftotext"):
+        return None
+    key = _stat_key(pdf)
+    return _words(*key) if key else None
 
 
 def read(path, ids, pdf):
     """Join `<job>.rdcite` (None or missing: no marks) with the PDF's `rdcm-K`
     annotations for the citations `ids`. -> the marks, plus "unplaced": rows
     without an annotation (should be 0)."""
-    marks, unplaced = [], 0
-    rects = annotations(pdf)
+    marks, unplaced, rows = [], 0, []
     if path and os.path.isfile(path):
         with open(path, encoding="utf-8", errors="replace") as handle:
             for row in handle:
@@ -208,14 +351,16 @@ def read(path, ids, pdf):
                     size = float(parts[3])
                 except ValueError:
                     continue
-                if not 0 <= n < len(ids):
-                    continue
-                if k not in rects:
-                    unplaced += 1
-                    continue
-                name, line, nth = ids[n]
-                x, y = rects[k]
-                marks.append({"file": name, "line": line, "nth": nth, "page": page, "x": x, "y": y, "size": size})
+                if 0 <= n < len(ids):
+                    rows.append((n, k, page, size))
+    rects = annotations(pdf, want=[k for _n, k, _page, _size in rows])
+    for n, k, page, size in rows:
+        if k not in rects:
+            unplaced += 1
+            continue
+        name, line, nth = ids[n]
+        x, y = rects[k]
+        marks.append({"file": name, "line": line, "nth": nth, "page": page, "x": x, "y": y, "size": size})
     return {"version": 1, "marks": marks, "unplaced": unplaced}
 
 
@@ -234,8 +379,6 @@ def load(path):
 
 
 
-WORD = re.compile(r'<page width="([\d.]+)" height="([\d.]+)">|xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">([^<]*)<')
-
 
 def verify(pdf, data, tolerance=0.6):
     """Check every mark against the PDF's own word boxes (pdftotext -bbox): a mark
@@ -245,21 +388,9 @@ def verify(pdf, data, tolerance=0.6):
     for a rotated word of its height, either direction (box shapes do not tell
     it). At a word's end without a bracket: "unusual" (a label without brackets). -> {"checked", "off": [mark +
     {"near"}], "unusual": [mark + {"word"}]}, or None without pdftotext."""
-    import shutil
-    import subprocess
-    if not shutil.which("pdftotext") or not data.get("marks"):
+    pages = pdf_words(pdf) if data.get("marks") else None
+    if pages is None:
         return None
-    proc = subprocess.run(["pdftotext", "-bbox", pdf, "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    if proc.returncode != 0:
-        return None
-    pages, height = [], 0.0
-    for m in WORD.finditer(proc.stdout.decode("utf-8", errors="replace")):
-        if m.group(1):
-            height = float(m.group(2))
-            pages.append([])
-        elif pages:
-            x0, y0, x1, y1 = (float(m.group(i)) for i in range(3, 7))
-            pages[-1].append((x0, height - y1, x1, height - y0, m.group(7)))   # from the page's bottom left
     out = {"checked": 0, "off": [], "unusual": []}
     for mark in data["marks"]:
         out["checked"] += 1
