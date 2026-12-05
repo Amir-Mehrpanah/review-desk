@@ -532,6 +532,23 @@ try {
     (await page.locator('#detail .request-chip').count()) === 0 &&
     typing[0] === 'half a reply' && typing[1] === 'TEXTAREA' && await page.inputValue(replyBox) === 'half a reply', JSON.stringify(typing));
   await page.fill(replyBox, '');
+  // -- Ctrl+Enter in the reply box sends, as Reply does; plain Enter is a newline, an empty box sends nothing --
+  const msgCount = () => page.locator(`#detail .thread[data-thread="${mine.id}"] .msg`).count();
+  const before = await msgCount();
+  await page.click(replyBox);
+  await page.keyboard.press('Control+Enter');   // empty: nothing sent
+  await page.keyboard.type('Sent by Ctrl+Enter.');
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('Second line.');
+  const typed = [await page.inputValue(replyBox), await msgCount()];
+  await page.keyboard.press('Control+Enter');
+  await page.waitForFunction(([id, x]) => [...document.querySelectorAll(`#detail .thread[data-thread="${id}"] .msg-text`)].some((e) => e.textContent === x),
+    [mine.id, 'Sent by Ctrl+Enter.\nSecond line.'], { timeout: 5000 }).catch(() => {});
+  const sent = [await msgCount(), await page.inputValue(replyBox)];
+  check('reply box: Ctrl+Enter posts the reply to the thread and clears the box; plain Enter inserts a newline; empty sends nothing',
+    typed[0] === 'Sent by Ctrl+Enter.\nSecond line.' && typed[1] === before && sent[0] === before + 1 && sent[1] === '',
+    JSON.stringify([before, typed, sent]));
+  await page.evaluate(() => document.activeElement.blur());
   await shot('4-source-comment-claude');
 
   // -- comment marks in the editor: light blue highlight, hover popover, click opens; resolved: grey comment glyph --
@@ -710,6 +727,33 @@ try {
     check('the pins follow a zoom and a fit, their size fixed on screen', Math.abs(zoomedPin.left - zoomedPin.want) < 0.5 &&
       Math.abs(fittedPin.left - fittedPin.want) < 0.5 && Math.abs(zoomedPin.left - fittedPin.left) > 1 &&
       zoomedPin.width === 13 && fittedPin.width === 13, JSON.stringify([zoomedPin, fittedPin]));
+  }
+
+  // -- Ctrl+wheel over the PDF zooms the PDF, not the page, keeping the point under the pointer --
+  {
+    const bb = await page.$eval('.pdf-scroll', (el) => { const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+    const look = () => page.evaluate(([x, y]) => {
+      const el = document.elementFromPoint(x, y), pg = el && el.closest('.page'), r = pg && pg.getBoundingClientRect();
+      return { scale: window.reviewDesk.pdf.viewer.currentScale, dpr: window.devicePixelRatio, vv: window.visualViewport.scale,
+               at: r && [pg.dataset.pageNumber, (x - r.left) / r.width, (y - r.top) / r.height] };
+    }, [bb.x, bb.y]);
+    await page.mouse.move(bb.x, bb.y);
+    const before = await look();
+    await page.keyboard.down('Control');
+    await page.mouse.wheel(0, -100);
+    await page.mouse.wheel(0, -100);
+    await page.waitForTimeout(200);
+    const zin = await look();
+    await page.mouse.wheel(0, 100);   // one notch back: zoomed in, so no scroll edge clamps the anchor
+    await page.waitForTimeout(200);
+    const zout = await look();
+    await page.keyboard.up('Control');
+    const kept = (a, b) => !!a.at && !!b.at && a.at[0] === b.at[0] && Math.abs(a.at[1] - b.at[1]) < 0.01 && Math.abs(a.at[2] - b.at[2]) < 0.01;
+    check('Ctrl+wheel over the PDF zooms the PDF in and out, the page zoom unchanged, the point under the pointer kept',
+      zin.scale > before.scale && zout.scale < zin.scale && zout.scale > before.scale &&
+      zin.dpr === before.dpr && zout.dpr === before.dpr && zin.vv === before.vv && zout.vv === before.vv &&
+      kept(before, zin) && kept(zin, zout), JSON.stringify([before, zin, zout]));
+    await page.evaluate(() => window.reviewDesk.pdf.fit());
   }
 
   // -- selection comment: a PDF text selection shows the icon; its composer queues @claude --
@@ -1078,7 +1122,7 @@ try {
         !!inPdf && inPdf.svg && inPdf.stale === 'false' && /grounded/.test(inPdf.label) && inEd.length === 1 &&
         inEd[0].verdict === 'grounded' && inEd[0].stale === 'false' && inEd[0].svg, JSON.stringify([inPdf, inEd]));
     }
-    // a deliberate hover: the popover opens only after the pointer stayed 2 s on the icon; focus opens it at once
+    // a deliberate hover: the popover opens only after the pointer stayed 1 s on the icon; focus opens it at once
     const grSel = pdfIconSel(g.page, '[data-verdict="grounded"]');
     await toPageG(g.page);
     await page.waitForSelector(grSel, { timeout: 5000 }).catch(() => {});
@@ -1086,11 +1130,11 @@ try {
     await page.mouse.move(2, 2);
     await page.waitForSelector('#gr-pop', { state: 'hidden', timeout: 3000 }).catch(() => {});
     await page.hover(grSel);
-    await page.waitForTimeout(1000);
-    const at1s = await page.isVisible('#gr-pop');
-    await page.waitForTimeout(1300);
-    const at2s = await page.isVisible('#gr-pop');
-    check('grounding: hovering an icon shows no popover at 1 s, the popover after 2 s', !at1s && at2s, JSON.stringify([at1s, at2s]));
+    await page.waitForTimeout(500);
+    const atHalf = await page.isVisible('#gr-pop');
+    await page.waitForTimeout(800);
+    const atLater = await page.isVisible('#gr-pop');
+    check('grounding: hovering an icon shows no popover at 0.5 s, the popover after 1.3 s', !atHalf && atLater, JSON.stringify([atHalf, atLater]));
     await page.mouse.move(2, 2);
     await page.waitForSelector('#gr-pop', { state: 'hidden', timeout: 3000 }).catch(() => {});
     const focused = await page.evaluate((sel) => { document.querySelector(sel).focus(); return !document.getElementById('gr-pop').hidden; }, grSel);
@@ -1124,7 +1168,7 @@ try {
       }, [args.project, redoThread, stored.messages[0].id]);
     }
     // a citation with no record: a hollow "not checked" shield in the PDF and the editor; its popover
-    // (after 2 s of hover) asks Claude to ground it. A placeholder \cite{todo...}: a dashed shield whose
+    // (after 1 s of hover) asks Claude to ground it. A placeholder \cite{todo...}: a dashed shield whose
     // popover asks for suggestions first.
     if (g.unchecked) {
       const u = g.unchecked;
@@ -1149,12 +1193,12 @@ try {
         await page.mouse.move(2, 2);
         await page.waitForSelector('#gr-pop', { state: 'hidden', timeout: 3000 }).catch(() => {});
         await page.hover(uSel);
-        await page.waitForTimeout(1000);
+        await page.waitForTimeout(500);
         const early = await page.isVisible('#gr-pop');
-        await page.waitForTimeout(1300);
+        await page.waitForTimeout(800);
         const late = await page.isVisible('#gr-pop');
         const upop = await page.textContent('#gr-pop');
-        check('grounding: a not-checked icon\'s popover appears only after 2 s of hover, with "Ground this citation"',
+        check('grounding: a not-checked icon\'s popover appears only after 1 s of hover, with "Ground this citation"',
           !early && late && /^Not checked/.test(upop) && /has not been grounded yet/.test(upop) &&
           (await page.textContent('#gr-pop button.gr-ask')).trim() === 'Ground this citation', JSON.stringify([early, late, upop]));
         await page.click('#gr-pop button.gr-ask');
@@ -1658,7 +1702,17 @@ try {
   await page.keyboard.press('Control+s');            // the editor has focus
   await page.waitForFunction(() => /Saved .* to the working tree/.test(document.getElementById('message').textContent));
   s = await state();
-  check('after saving, the page says the PDF is older than the source', s.stale, await page.getAttribute('#stale', 'aria-label'));
+  const staleAt = await page.evaluate(() => { const el = document.getElementById('stale');
+    return { prev: el.previousElementSibling && el.previousElementSibling.id, inPdfBar: !!el.closest('#right .bar'), inTop: !!el.closest('#top'),
+      title: el.title, visible: !!el.offsetParent, source: document.getElementById('mid').innerText }; });
+  check('after saving, the PDF bar shows the stale-PDF icon next to Dim with its hover text; nothing about it in the source pane',
+    s.stale && staleAt.prev === 'pdf-dim' && staleAt.inPdfBar && !staleAt.inTop && staleAt.visible &&
+    /^PDF is older than the source: \d+ files? edited since the build/.test(staleAt.title) && !/edited since/.test(staleAt.source),
+    JSON.stringify(Object.assign({}, staleAt, { source: undefined })));
+  await page.click('.pane-toggle[data-pane="pdf"]');
+  const staleHidden = await page.evaluate(() => !document.getElementById('stale').offsetParent);
+  await page.click('.pane-toggle[data-pane="pdf"]');
+  check('with the PDF pane hidden the stale-PDF icon is not shown', staleHidden);
   const onDisk = fs.readFileSync(srcFile, 'utf8');
   const st = gitSrc('status', '--porcelain', '--', path.join(args.prefix || '', plan.hitlFile));
   check('the save is in the source working tree, uncommitted, with no new commit or branch',
@@ -1757,12 +1811,12 @@ try {
     await page.click('#build-status');
     check('the build log opens from the status', await page.isVisible('#build-dialog') && /Started by/.test(await page.textContent('#build-summary')));
     await page.click('#build-close');
-    // a chapter compile that runs as a full one (compile.py reads the reason from the publish log):
+    // a skip-parts compile that runs as a full one (compile.py reads the reason from the publish log):
     // the last build shown as such a running build; the next poll brings the real state back
     await page.route('**/api/p/*/status', async (route) => {
       const res = await route.fetch(), body = await res.json();
       const b = body.compile.build;
-      body.compile.build = Object.assign({}, b, { state: 'running', chapter: 'sections/intro.tex', elapsed: 3, started_at: Date.now() / 1000,
+      body.compile.build = Object.assign({}, b, { state: 'running', level: 'skip', elapsed: 3, started_at: Date.now() / 1000,
         full_build: '1 citation (e2efull) new since the last full build' });
       await route.fulfill({ response: res, json: body });
     });
@@ -1772,13 +1826,13 @@ try {
       return { text: st.textContent, title: st.title, icon: !!st.querySelector('.full-icon svg') }; });
     await page.unroute('**/api/p/*/status');
     await page.waitForFunction(() => !/Full compile/.test(document.getElementById('build-status').textContent), null, { timeout: 8000 }).catch(() => {});
-    check('a chapter compile running as a full one shows an hourglass, "Full compile (bib/cites changed)" and the reason on hover',
+    check('a skip-parts compile running as a full one shows an hourglass, "Full compile (bib/cites changed)" and the reason on hover',
       full.icon && full.text.startsWith('Full compile (bib/cites changed)') && full.text.includes(args.user) &&
       full.title.includes('1 citation (e2efull) new since the last full build') &&
       /^Compiled/.test(await page.getAttribute('#build-status', 'aria-label')), `${JSON.stringify(full)} | then ${await page.getAttribute('#build-status', 'aria-label')}`);
     await page.click('#build-status');
     await page.click('#build-close');
-    // the stale-PDF icon next to the clean-build icon (a status poll that reports an edited file): one icon style
+    // the stale-PDF icon (PDF bar) and the clean-build icon (top bar), a status poll that reports an edited file: one icon style
     await page.route('**/api/p/*/status', async (route) => {
       const res = await route.fetch(), body = await res.json();
       body.repo = Object.assign({}, body.repo, { changed: [plan.hitlFile] });
@@ -1786,28 +1840,25 @@ try {
     });
     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     await page.waitForFunction(() => !document.getElementById('stale').hidden, null, { timeout: 5000 }).catch(() => {});
-    const { bar, icons } = await page.evaluate(() => {
-      const top = document.getElementById('top'), tcs = getComputedStyle(top), ids = ['stale', 'build-status'];
-      const height = () => top.getBoundingClientRect().height;
-      const withIcons = height();
-      ids.forEach((id) => { document.getElementById(id).hidden = true; });   // the bar without the icons
-      const without = height();
-      ids.forEach((id) => { document.getElementById(id).hidden = false; });
-      return { bar: { withIcons, without, content: top.clientHeight - parseFloat(tcs.paddingTop) - parseFloat(tcs.paddingBottom) },
-        icons: ids.map((id) => {
-          const el = document.getElementById(id), r = el.getBoundingClientRect(), cs = getComputedStyle(el);
-          return { id, w: r.width, h: r.height, deco: cs.textDecorationLine, bg: cs.backgroundColor, svg: !!el.querySelector('svg'), text: el.textContent,
-            label: el.getAttribute('aria-label') };
-        }) };
-    });
+    const icons = await page.evaluate(() => [['stale', document.querySelector('#right .bar')], ['build-status', document.getElementById('top')]]
+      .map(([id, bar]) => {
+        const el = document.getElementById(id), bcs = getComputedStyle(bar), height = () => bar.getBoundingClientRect().height;
+        const withIcon = height();
+        el.hidden = true; const without = height(); el.hidden = false;   // the bar without the icon
+        const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+        // the content height of the icon's flex line: the bar's content box (one line; the PDF bar may wrap)
+        const content = bar.clientHeight - parseFloat(bcs.paddingTop) - parseFloat(bcs.paddingBottom);
+        return { id, w: r.width, h: r.height, deco: cs.textDecorationLine, bg: cs.backgroundColor, svg: !!el.querySelector('svg'), text: el.textContent,
+          label: el.getAttribute('aria-label'), color: cs.color, withIcon, without, content };
+      }));
+    const warnColor = await page.evaluate(() => { const p = document.createElement('span'); p.style.color = 'var(--warn)';
+      document.body.append(p); const c = getComputedStyle(p).color; p.remove(); return c; });
     await page.unroute('**/api/p/*/status');
     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     await page.waitForFunction(() => document.getElementById('stale').hidden, null, { timeout: 5000 }).catch(() => {});
-    const [ic1, ic2] = icons;
-    check('the stale-PDF and clean-build icons: equal square SVGs as tall as the top bar\'s content, no text, underline or box; the bar no taller',
+    check('the stale-PDF and clean-build icons: square SVGs as tall as their bar\'s content, no text, underline or box; the bars no taller; stale in --warn',
       icons.every((i) => i.svg && !i.text && i.deco === 'none' && i.bg === 'rgba(0, 0, 0, 0)' && i.label &&
-        Math.abs(i.h - bar.content) <= 1 && i.w === i.h) &&
-      ic1.w === ic2.w && ic1.h === ic2.h && bar.withIcons === bar.without, JSON.stringify({ bar, icons }));
+        Math.abs(i.h - i.content) <= 1 && i.w === i.h && i.withIcon === i.without) && icons[0].color === warnColor, JSON.stringify({ icons, warnColor }));
     // the edit is in the new bundle: the line map is the identity again and forward search still lands
     await page.evaluate(() => window.reviewDesk.pdf.highlight([]));
     await page.evaluate(async (line) => {
@@ -1853,6 +1904,49 @@ try {
       atMark.size && atMark.size[0] === 13 && atMark.size[1] === 13 && atMark.dx >= 0 && atMark.dx <= 3 && atMark.dy <= 2 &&
       atMark.line && atMark.text && atMark.text.inside && atMark.built && atMark.built.off === 0 && atMark.built.ends, JSON.stringify(atMark));
     await shot('9-compiled');
+
+    // compile level (settings): skip listed parts (review-desk.json lists sections/related.tex
+    // for the example), then full again
+    const normal = await page.evaluate(() => ({ bundle: window.reviewDesk.S.manifest.bundle_id, pages: window.reviewDesk.S.manifest.pdf.pages }));
+    const compileAt = async (level) => {
+      await inSettings(() => page.selectOption('#compile-level', level));
+      const stored = await page.evaluate(() => localStorage.getItem('rd-compile-level'));
+      const was = await page.evaluate(() => window.reviewDesk.S.manifest.bundle_id);
+      await page.click('#compile');
+      await page.waitForFunction(() => /Compiling/.test(document.getElementById('build-status').getAttribute('aria-label') || ''), null, { timeout: 10000 }).catch(() => {});
+      const running = await page.getAttribute('#build-status', 'aria-label');
+      await page.waitForFunction((b) => window.reviewDesk.S.manifest.bundle_id !== b, was, { timeout: 180000 });
+      await page.waitForFunction(() => /^Compiled/.test(document.getElementById('build-status').getAttribute('aria-label') || ''), null, { timeout: 10000 });
+      const shown = await page.evaluate(() => { const st = document.getElementById('build-status'), { S } = window.reviewDesk;
+        return { label: st.getAttribute('aria-label'), title: st.title, build: S.manifest.build, pages: S.manifest.pdf.pages,
+                 header: document.getElementById('bundle-info').textContent }; });
+      const build = (await (await page.request.get(`${args.base}/api/p/${args.project}/compile`)).json()).build;
+      await page.click('#build-status');
+      const dialog = await page.textContent('#build-title') + ' | ' + await page.textContent('#build-summary');
+      await page.click('#build-close');
+      const pdfFile = path.join(args.data, 'bundles', args.project, build.bundle, 'document.pdf');
+      return { stored, running, shown, build, dialog, pdfFile, pdf: fs.readFileSync(pdfFile, 'latin1'),
+               text: execFileSync('pdftotext', [pdfFile, '-']).toString() };
+    };
+    const opts = await page.evaluate(() => [...document.querySelectorAll('#compile-level option')].map((o) => ({ value: o.value, hidden: o.hidden, disabled: o.disabled, title: o.title, text: o.textContent })));
+    check('compile level: a dropdown in the settings (the project lists parts to skip), the skip option naming them on hover; no gain shown without a measurement; no Compile chapter button',
+      !(await page.$eval('#compile-level-label', (el) => el.hidden)) && opts.map((o) => o.value).join() === 'normal,skip' &&
+      opts.every((o) => !o.hidden && !o.disabled) && opts.map((o) => o.text).join('|') === 'Full|Skip listed parts' &&
+      opts[1].title.includes('sections/related.tex') && !(await page.$('#compile-chapter')) && !(await page.$('#fast-compile')), JSON.stringify(opts));
+    const skip = await compileAt('skip');
+    const skipMain = fs.readFileSync(path.join(path.dirname(skip.build.build_log), 'skip-src', 'main.tex'), 'utf8');
+    check('skip listed parts: the level reaches the build, the listed part is commented out in the build copy only and missing from the PDF, the rest typeset',
+      skip.stored === 'skip' && skip.build.level === 'skip' && !skip.build.full_build &&
+      skip.shown.build.level === 'skip' && JSON.stringify(skip.shown.build.skipped) === '["sections/related.tex"]' &&
+      /^%% skipped \(compile level\): \\input\{sections\/related\}$/m.test(skipMain) &&
+      !skip.text.includes('Two older works') && /Introduction/.test(skip.text) && !skip.text.includes('??') &&
+      skip.shown.label.includes('without sections/related.tex') && skip.dialog.includes('without sections/related.tex') &&
+      /parts skipped/.test(skip.shown.header),
+      JSON.stringify({ stored: skip.stored, build: skip.build.level, full: skip.build.full_build, shown: skip.shown, dialog: skip.dialog }));
+    const back = await compileAt('normal');
+    check('compile level back to full: the whole document again, nothing about the level in the header',
+      back.stored === 'normal' && back.shown.build.level === 'normal' && back.text.includes('Two older works') &&
+      back.shown.pages === normal.pages && back.shown.header === '', JSON.stringify({ stored: back.stored, shown: back.shown }));
   }
 
   // commit: a hunk committed from the editor's change view into the source repository
@@ -2433,6 +2527,43 @@ try {
       !!movedMark && movedMark.id === fresh, JSON.stringify(movedMark));
     fs.writeFileSync(srcPath, after);
     await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, after, { timeout: 15000 }).catch(() => {});
+    // d2. a node made on disk by an agent (its plan file and its marker; no desk click, no build, no reload): the next
+    // live poll reads the plan again and its status mark shows at its marker line; also in a file with no marker before
+    const writeNode = (id, file) => fs.writeFileSync(planFile(id), `---\nplan: ${id}\nparent: ${M.parent}\nstatus: done\n` +
+      `title: 3 ${id} -- A node written on disk.\nplace: marker\n---\n\n**Source:** \`${file}\`\n`);
+    const liveMark = async (id, file, text, line) => {
+      writeNode(id, file);
+      const lines = text.split('\n'); lines.splice(line - 1, 0, `% plan: ${id}`);
+      fs.writeFileSync(path.join(args.source, args.prefix, file), lines.join('\n'));
+      await page.waitForFunction(([i, l]) => { const m = (window.reviewDesk.cm.lineInfo(l - 1).gutterMarkers || {})['rd-status'];
+        return m && m.dataset.id === i; }, [id, line], { timeout: 20000 }).catch(() => {});
+      return { mark: await gutterAt(line), inPlan: await page.evaluate((i) => !!window.reviewDesk.S.plan.nodes[i], id) };
+    };
+    const agentNode = `${M.parent}-agent`, agentAt = M.lines[1] + 1;
+    const agentMark = await liveMark(agentNode, M.file, after, agentAt);
+    check('a plan file and its marker written on disk after the page loaded: its status mark shows at the marker line after one live poll (no build, no reload)',
+      agentMark.inPlan && !!agentMark.mark && agentMark.mark.id === agentNode && agentMark.mark.text === '✓' && /st-done/.test(agentMark.mark.cls),
+      JSON.stringify(agentMark));
+    fs.writeFileSync(srcPath, after);
+    fs.unlinkSync(planFile(agentNode));
+    await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, after, { timeout: 15000 }).catch(() => {});
+    if (M.emptyFile) {   // a file whose marker set was empty
+      const emptyPath = path.join(args.source, args.prefix, M.emptyFile), emptyText = fs.readFileSync(emptyPath, 'utf8');
+      await page.evaluate((f) => window.reviewDesk.openFile(f), M.emptyFile);
+      await page.waitForFunction((f) => window.reviewDesk.S.current === f, M.emptyFile, { timeout: 10000 }).catch(() => {});
+      const emptyNode = `${M.parent}-agent-empty`;
+      const emptyMark = await liveMark(emptyNode, M.emptyFile, emptyText, M.emptyLine);
+      check('a plan file and its marker in a file with no marker before: its status mark shows after one live poll (no build, no reload)',
+        !emptyText.includes('% plan: ') && emptyMark.inPlan && !!emptyMark.mark && emptyMark.mark.id === emptyNode && emptyMark.mark.text === '✓',
+        JSON.stringify(emptyMark));
+      fs.writeFileSync(emptyPath, emptyText);
+      fs.unlinkSync(planFile(emptyNode));
+      await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, emptyText, { timeout: 15000 }).catch(() => {});
+      await page.evaluate((f) => window.reviewDesk.openFile(f), M.file);
+      await page.waitForFunction((f) => window.reviewDesk.S.current === f, M.file, { timeout: 10000 }).catch(() => {});
+    }
+    await page.waitForFunction((ids) => ids.every((i) => !window.reviewDesk.S.plan.nodes[i]),
+      [agentNode, `${M.parent}-agent-empty`], { timeout: 15000 }).catch(() => {});
 
     // e. a paragraph not written yet: a marker over a blank line. Create node writes its placeholder line; the node's
     // Goal tab (under its comments) takes the goal into its goal data, asks Claude for angles, takes an

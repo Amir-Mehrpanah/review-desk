@@ -12,7 +12,8 @@
       "build": {
         "work_dir": "var/build/paper",
         "engine": "pdflatex",
-        "commands": "auto"
+        "commands": "auto",
+        "skip": ["sections/related.tex"]
       }
     }
   }

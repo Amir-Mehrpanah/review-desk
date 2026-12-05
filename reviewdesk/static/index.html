@@ -20,9 +20,7 @@
   <span class="brand">Review desk</span>
   <select id="project" title="Project" aria-label="Project"></select>
   <span id="bundle-info" class="muted"></span>
-  <span id="stale" class="status-icon warn" role="img" hidden></span>
   <button id="compile" type="button" hidden title="Rebuild the whole PDF and the SyncTeX index from the saved edits">Compile</button>
-  <button id="compile-chapter" type="button" hidden title="Compile only the chapter of the open file: a few engine passes, references and citations from the last full compile">Compile chapter</button>
   <button id="build-status" type="button" class="link small" hidden title="Show the build log"></button>
   <span class="spacer"></span>
   <span id="message" class="muted" role="status"></span>
@@ -33,7 +31,7 @@
     <button type="button" class="pane-toggle" data-pane="pdf" aria-pressed="true" aria-controls="right" title="Show or hide the PDF">PDF</button>
     <button type="button" class="pane-toggle" data-pane="side" aria-pressed="true" aria-controls="side" title="Show or hide the human-in-the-loop items (to decide, review or approve) and the comments">HITL</button>
   </div>
-  <button id="settings-btn" type="button" class="gear" popovertarget="settings" aria-label="Settings" title="Settings: build facts, theme, Claude's default model, marks, account"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" focusable="false"><path fill="currentColor" fill-rule="evenodd" d="M10.3 2h3.4l.5 2.6a8 8 0 0 1 1.9 1.1l2.5-.9 1.7 2.9-2 1.8a8 8 0 0 1 0 2.2l2 1.8-1.7 2.9-2.5-.9a8 8 0 0 1-1.9 1.1l-.5 2.6h-3.4l-.5-2.6a8 8 0 0 1-1.9-1.1l-2.5.9-1.7-2.9 2-1.8a8 8 0 0 1 0-2.2l-2-1.8 1.7-2.9 2.5.9a8 8 0 0 1 1.9-1.1zM12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8z"/></svg></button>
+  <button id="settings-btn" type="button" class="gear" popovertarget="settings" aria-label="Settings" title="Settings: build facts, theme, Claude's default model, marks, account">&#9881;&#xFE0E;</button>
 </header>
 
 <!-- settings: the gear's panel (main.js wireSettings) -->
@@ -46,9 +44,17 @@
   <section>
     <label class="field"><span>Theme</span>
       <select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
-    <label class="field"><span>Claude's default model</span>
-      <select id="default-model" aria-describedby="default-model-note"><option value="default">default</option></select></label>
-    <p id="default-model-note" class="muted small">Asked by the &#10024; button and by any request without @claude, @opus or @fable; a mention still wins; default leaves the choice to the claude CLI. Saved for you on the server.</p>
+    <label class="field"><span>Claude's default model <span id="default-model-info" class="info-icon" role="img" aria-label="Asked by the &#10024; button and by any request without @claude, @opus or @fable; a mention still wins; default leaves the choice to the claude CLI. Saved for you on the server." title="Asked by the &#10024; button and by any request without @claude, @opus or @fable; a mention still wins; default leaves the choice to the claude CLI. Saved for you on the server."></span></span>
+      <select id="default-model"><option value="default">default</option></select></label>
+  </section>
+  <section aria-labelledby="build-opts-title">
+    <h3 id="build-opts-title">Build</h3>
+    <!-- compile level: per viewer (main.js compileLevel); the skip option only when the project lists parts to skip -->
+    <label id="compile-level-label" class="field" hidden><span>Compile</span>
+      <select id="compile-level" title="What Compile builds">
+        <option value="normal" title="The whole document as it will be printed">Full</option>
+        <option value="skip" data-label="Skip listed parts" hidden>Skip listed parts</option>
+      </select></label>
   </section>
   <section aria-labelledby="marks-title">
     <h3 id="marks-title">Show</h3>
@@ -103,6 +109,7 @@
       <button id="zoom-fit" type="button" title="Fit the page width">Fit</button>
       <label>Page <input id="page" type="number" min="1" value="1"> / <span id="page-count">?</span></label>
       <button id="pdf-dim" type="button" aria-pressed="false" title="Dim the PDF page (off by default)">Dim</button>
+      <span id="stale" class="status-icon warn" role="img" hidden></span>
       <span class="spacer"></span>
       <button type="button" class="pane-close" data-pane="pdf" aria-label="Hide the PDF" title="Hide the PDF">&times;</button>
     </div>

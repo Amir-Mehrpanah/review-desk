@@ -5,6 +5,7 @@ It binds to 127.0.0.1 and refuses requests whose Host header is not a loopback
 name, so it is reachable only from this machine or through an ssh tunnel.
 Every write is stamped with the user of the session cookie.
 """
+import gzip
 import json
 import mimetypes
 import os
@@ -22,6 +23,7 @@ from . import grounding as grounding_mod   # live grounding
 from . import citemarks as citemarks_mod   # exact citation positions
 from . import commentmarks   # exact comment positions
 from . import linemarks   # exact line positions: the PDF change bars
+from . import synctex as synctex_mod   # the SyncTeX lookups the page asks for
 from . import agent as agent_mod   # the Goal tab's requests name the desk's command
 
 # The Goal tab's requests to Claude (a Claude chat on the plan node, store.ask_loop): fixed texts
@@ -78,6 +80,10 @@ class App:
         self.grounding_live = {}   # per project: the records with their editor places in the files on disk
         self.words_lock = threading.Lock()   # a bundle's word marks (commentmarks.Words), by bundle directory
         self.words_cache = {}
+        self.plan_lock = threading.Lock()   # the live plan (App.plan): per project, its key and JSON
+        self.plan_cache = {}
+        self.sync_lock = threading.Lock()   # SyncTeX lookups: the last bundle's index and its gzipped lines
+        self.sync_cache = None
 
     def source(self, project):   # commit: the project's own git repository, from the config only
         if not self.config:
@@ -109,6 +115,25 @@ class App:
             data, sha = published, repo.blob_sha(published)
         return data.decode("utf-8", errors="replace"), sha, published.decode("utf-8", errors="replace")
 
+    def plan(self, project, directory, manifest):
+        """The plan tree as it is on disk now (bundle.live_plan: every plan file and goal
+        data file, placed in the bundle's sources), as JSON bytes, read again when the
+        bundle or a plan file changes (plantree.stamp): a node added on disk after the
+        last build is on the page without a build."""
+        try:
+            entry = self.config.project(project) if self.config else None
+        except config_mod.ConfigError:
+            entry = None
+        plan_dir = entry and entry.get("plan_dir")
+        key = (manifest["bundle_id"], plantree.stamp(plan_dir) if plan_dir and os.path.isdir(plan_dir) else None)
+        with self.plan_lock:
+            cached = self.plan_cache.get(project)
+            if cached and cached[0] == key:
+                return cached[1]
+            data = json.dumps(bundle.live_plan(entry, directory, manifest, log=lambda text: None)).encode()
+            self.plan_cache[project] = (key, data)
+            return data
+
     def words(self, directory):
         """The word marks of the bundle at `directory` (commentmarks.Words), read once."""
         with self.words_lock:
@@ -117,6 +142,23 @@ class App:
                 words = commentmarks.Words(commentmarks.load_words(os.path.join(directory, "wordmarks.json.gz")))
                 self.words_cache = {directory: words}   # only the current bundle's
             return words
+
+    def sync_index(self, directory):
+        """The bundle's SyncTeX index (synctex.Index) and its forward map as gzipped
+        JSON (Index.lines), made once per bundle. -> (index, gzipped bytes)"""
+        with self.sync_lock:
+            if self.sync_cache and self.sync_cache[0] == directory:
+                return self.sync_cache[1:]
+        path = os.path.join(directory, "synctex.json.gz")
+        data = {"files": [], "pages": []}
+        if os.path.isfile(path):
+            with gzip.open(path, "rt", encoding="utf-8") as handle:
+                data = json.load(handle)
+        index = synctex_mod.Index(data)
+        lines = gzip.compress(json.dumps({"lines": index.lines()}, separators=(",", ":")).encode("utf-8"), 6)
+        with self.sync_lock:
+            self.sync_cache = (directory, index, lines)
+        return index, lines
 
     def published_text(self, manifest, directory, path):
         """The text the bundle's build compiled for `path` (its source copy), or None."""
@@ -340,6 +382,8 @@ class Handler(BaseHTTPRequestHandler):
             parts = [urllib.parse.unquote(p) for p in url.path.split("/") if p]
             self.route(parts, query)
         except HttpError as error:
+            if self.headers.get("Content-Length", "0") != "0":   # a body perhaps unread: never parse it as the next request
+                self.close_connection = True
             self.send_json({"error": error.message}, error.status)
         except (store.StoreError, auth_mod.AuthError) as error:
             self.send_json({"error": str(error)}, 400)
@@ -388,9 +432,8 @@ class Handler(BaseHTTPRequestHandler):
             if what == "compile" and not rest:
                 if post:
                     body = self.read_json() or {}
-                    # {"chapter": "chapters/x.tex"}: only the top-level part holding that file
-                    chapter = self.app.builds.unit(project, str(body["chapter"])) if body.get("chapter") else None
-                    build, started = self.app.builds.start(project, user, chapter)
+                    # {"level": "figures"}: the compile level (bundle.LEVELS), default normal
+                    build, started = self.app.builds.start(project, user, str(body.get("level") or "normal"))
                     return self.send_json(dict(self.app.builds.status(project), build=build, started=started))
                 if get:
                     return self.send_json(self.app.builds.status(project))
@@ -399,6 +442,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(dict(data, stamp=stamp))
             if post and what == "grounding" and rest == ["redo"]:   # redo a grounding check
                 return self.redo_grounding(project, directory, manifest, user)
+            if post and what == "grounding" and rest == ["unsaved"]:   # the editor's unsaved text: its icons
+                return self.grounding_unsaved(manifest)
             if get and what == "live" and not rest:   # the page's cheap poll: a new bundle, new grounding records, a new HEAD
                 source = self.app.source(project)   # head: a commit outside the desk moves the diff base
                 # files: each source file's blob id in the working tree now, so the editor
@@ -418,9 +463,31 @@ class Handler(BaseHTTPRequestHandler):
                 if not os.path.isfile(path):
                     return self.send_json({"version": 1, "labels": []})
                 return self.send_file(path, "application/json", {"Cache-Control": "no-cache"})
-            if get and what in ("plan", "hitl") and not rest:
+            if get and what == "plan" and not rest:   # the plan on disk now (App.plan)
+                data = self.app.plan(project, directory, manifest)
+                self._headers(200, "application/json; charset=utf-8", len(data), {"Cache-Control": "no-store"})
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+                return None
+            if get and what == "hitl" and not rest:
                 return self.send_file(os.path.join(directory, what + ".json"), "application/json",
                                       {"Cache-Control": "no-cache"})
+            if get and what == "synctex" and rest == ["lines"]:   # every line's PDF rects (synctex.Index.lines)
+                etag = '"lines-{}"'.format(manifest["bundle_id"])
+                if self.headers.get("If-None-Match") == etag:
+                    return self._headers(304, "application/json", 0, {"ETag": etag, "Cache-Control": "private, no-cache"})
+                body = self.app.sync_index(directory)[1]
+                self._headers(200, "application/json", len(body),
+                              {"Content-Encoding": "gzip", "Cache-Control": "private, no-cache", "ETag": etag})
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+                return None
+            if get and what == "synctex" and rest == ["inverse"]:   # a PDF point -> its source line (synctex.Index.inverse)
+                try:
+                    page, x, y = (float(query[k][0]) for k in ("page", "x", "y"))
+                except (KeyError, ValueError):
+                    raise HttpError(400, "page, x and y are required")
+                return self.send_json({"hit": self.app.sync_index(directory)[0].inverse(int(page), x, y)})
             if get and what == "synctex" and not rest:
                 path = os.path.join(directory, "synctex.json.gz")
                 if not os.path.isfile(path):
@@ -614,21 +681,14 @@ class Handler(BaseHTTPRequestHandler):
             return None
 
     def plan_stamp(self, project):
-        """A stamp of the plan files on disk (name, mtime, size of each .md), or None:
-        with the source files' blob ids of /live, the page knows when to check again."""
+        """A stamp of the plan files on disk (plantree.stamp: each .md and .goal.json), or
+        None: with the source files' blob ids of /live, the page knows when to read the
+        plan (App.plan) and check its places (plan_check) again."""
         entry = self.plan_entry(project)
         plan_dir = entry and entry.get("plan_dir")
         if not plan_dir or not os.path.isdir(plan_dir):
             return None
-        parts = []
-        for name in sorted(os.listdir(plan_dir)):
-            if name.endswith(".md") and not name.startswith("."):
-                try:
-                    st = os.stat(os.path.join(plan_dir, name))
-                except OSError:
-                    continue
-                parts.append("{}:{}:{}".format(name, st.st_mtime_ns, st.st_size))
-        return repo.blob_sha("\n".join(parts).encode())
+        return repo.blob_sha(plantree.stamp(plan_dir).encode())
 
     def plan_check(self, project, directory, manifest):
         """The plan tree placed in the source files as they are on disk now, and its
@@ -890,6 +950,23 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(409, "{}: {}; reload it and select the text again".format(path, error))
         self.app.store(project).put_blob(text)
         return made
+
+    def grounding_unsaved(self, manifest):
+        """The editor's grounding icons for its unsaved text of a source file
+        (grounding.unsaved, the same rules as for the file on disk): the body
+        {"path", "text", "marks": [{"key", "key_index", "cite": [was, now], "claims":
+        [[was, now]]}]} -> {"marks": [{"state", "key", "previous"}], "cites": [...]}."""
+        body = self.read_json()
+        path, text, marks = body.get("path"), body.get("text"), body.get("marks") or []
+        if not isinstance(path, str) or not isinstance(text, str) or not isinstance(marks, list):
+            raise HttpError(400, "path, text and marks are required")
+        if path not in {f["path"] for f in manifest["source"]["files"]}:
+            raise HttpError(404, "no such file")
+        try:
+            out = grounding_mod.unsaved(path, text, marks)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise HttpError(400, "each mark needs key, key_index, cite [was, now] and claims [[was, now]]")
+        return self.send_json(out)
 
     def redo_grounding(self, project, directory, manifest, user):
         """Ask Claude about one citation: a Claude chat anchored on exactly its \\cite

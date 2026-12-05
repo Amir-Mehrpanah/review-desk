@@ -1,21 +1,25 @@
-"""Chapter builds: compile only the part of the document that holds one file.
+"""Skip-parts builds: compile the document without some of its top-level parts.
 
 A unit is a top-level `\\input{X}` or `\\include{X}` line of the main file's body
 (after `\\begin{document}`, not commented out): a chapter, the front matter
-pieces, the appended papers. `unit_of` finds the unit whose input tree holds a
-file. A chapter build (bundle.run_build with `chapter`) runs in its own build
-directory, seeded with the full build's outputs (.aux, .bbl, .toc, ...) so
-references, citations and the contents resolve from the last full build; it
-comments out every other unit in its copy of the main file (`restrict`, same
-line count, so SyncTeX lines stay the source's) and runs the engine again while a
-pass writes a label with a value other than the one it read (at most bundle.CHAPTER_PASSES), with no latexmk
-and no bibliography run (unless a .bib changed, see below). The project and the full build's
-directory are never written.
-`missing` lists what the chapter needs that the full build did not resolve: cited
+pieces, a part appended after the bibliography. A project lists in its build
+config the units to skip at the fastest compile level ("skip": the files X,
+relative to the LaTeX root; `configured` checks each is a unit). A skip-parts build
+(bundle.run_build, level "skip") runs in its own build directory, seeded with the
+full build's outputs (.aux, .bbl, .toc, ...) so references into the skipped parts,
+citations and the contents resolve from the last full build; it comments out the
+skipped units in its copy of the main file (`restrict`, same line count, so SyncTeX
+lines stay the source's) and runs the engine again while a pass writes a label with
+a value other than the one it read (at most bundle.PARTIAL_PASSES), with no latexmk
+and no bibliography run (unless a .bib changed, see below). The project and the
+full build's directory are never written.
+`missing` lists what the kept units need that the full build did not resolve: cited
 keys without an entry in its .bbl and referenced labels without a \\newlabel in its
-.aux. Then the passes would print keys and ??, and a bibliography run on the
-chapter alone would number the citations differently from the whole document, so
-the build falls back to a full one. When only a .bib file changed since the full
+.aux. Then the passes would print keys and ??, and a bibliography run on part of
+the document could number the citations differently from the whole document, so
+the build falls back to a full one; so it does when its last pass reports a citation or
+reference undefined that the full build's log did not (`undefined`: a key the full
+build resolved only in another bibliography section, say). When only a .bib file changed since the full
 build (`bib_changed`), the build reruns the bibliography tool the full build used
 (`bib_tool`: biber or bibtex) in its own directory, on the full build's .bcf or .aux
 with the current .bib files, before the first pass: the citations are the same, so the
@@ -31,6 +35,7 @@ REF = re.compile(r"\\(?:[cC]ref|ref|eqref|autoref|pageref|nameref|vref)\*?\s*\{(
 ENTRY = re.compile(r"\\entry\{([^}]+)\}|\\bibitem(?:\[[^\]]*\])?\{([^}]+)\}")
 NEWLABEL = re.compile(r"\\newlabel\{([^}]+)\}")
 UNDEFINED = re.compile(r"(?:Citation|Reference) [`']([^']+)' on page \S+ undefined")
+MARK = "%% skipped (compile level): "
 
 
 def _code(line):
@@ -46,9 +51,10 @@ def _code(line):
     return line
 
 
-def _tex(name):
+def _norm(name):
+    """A unit name as units() gives it: relative, normalized, with .tex."""
     name = name.strip()
-    return name if name.endswith(".tex") else name + ".tex"
+    return os.path.normpath(name if name.endswith(".tex") else name + ".tex").replace(os.sep, "/")
 
 
 def units(text):
@@ -61,8 +67,34 @@ def units(text):
         code = _code(lines[i]).strip()
         hits = list(INPUT.finditer(code))
         if hits and code.startswith("\\"):      # a line that only pulls in a part
-            out.append((i, _tex(hits[0].group(2))))
+            out.append((i, _norm(hits[0].group(2))))
     return out
+
+
+def _main_units(root, main):
+    with open(os.path.join(root, main), encoding="utf-8", errors="replace") as handle:
+        return [target for _, target in units(handle.read())]
+
+
+def configured(root, main, names):
+    """The build config's "skip" list `names` as units of `main` (sorted, normalized);
+    [] for none. ValueError for an entry that is not a top-level \\input or \\include
+    of the main file's body."""
+    if not names:
+        return []
+    have = set(_main_units(root, main))
+    out = set()
+    for name in names:
+        unit = _norm(str(name))
+        if unit not in have:
+            raise ValueError("build.skip: {} is not a top-level \\input or \\include of {}".format(name, main))
+        out.add(unit)
+    return sorted(out)
+
+
+def kept(root, main, skip):
+    """The units of `main` that are not in `skip`."""
+    return [u for u in _main_units(root, main) if u not in set(skip)]
 
 
 def _tree(root, name, seen):
@@ -77,36 +109,24 @@ def _tree(root, name, seen):
         return seen
     for line in text.split("\n"):
         for m in INPUT.finditer(_code(line)):
-            _tree(root, os.path.normpath(_tex(m.group(2))).replace(os.sep, "/"), seen)
+            _tree(root, _norm(m.group(2)), seen)
     return seen
 
 
-def unit_of(root, main, name):
-    """The unit (target path) whose input tree holds `name`, or None."""
-    with open(os.path.join(root, main), encoding="utf-8", errors="replace") as handle:
-        text = handle.read()
-    name = os.path.normpath(name).replace(os.sep, "/")
-    for _, target in units(text):
-        if name in _tree(root, os.path.normpath(target).replace(os.sep, "/"), set()):
-            return target
-    return None
-
-
-def restrict(src_dir, main, unit):
-    """Comment out every body unit but `unit` in the build copy of `main`.
+def restrict(src_dir, main, skip):
+    """Comment out the body units in `skip` in the build copy of `main` (same line count).
     -> the original bytes of main (for the bundle's sources)."""
     path = os.path.join(src_dir, main)
     with open(path, "rb") as handle:
         data = handle.read()
     lines = data.decode("utf-8").split("\n")
-    kept = False
+    found = set()
     for i, target in units("\n".join(lines)):
-        if target == unit:
-            kept = True
-        else:
-            lines[i] = "%% chapter build: " + lines[i]
-    if not kept:
-        raise ValueError("{} is not a top-level part of {}".format(unit, main))
+        if target in skip:
+            found.add(target)
+            lines[i] = MARK + lines[i]
+    if found != set(skip):
+        raise ValueError("{}: not a top-level part of {}".format(", ".join(sorted(set(skip) - found)), main))
     with open(path, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines))
     return data
@@ -120,13 +140,15 @@ def _read(path):
         return None
 
 
-def missing(src_dir, main, unit, outputs=None):
-    """What the unit (its sources read from `src_dir`) cites or references that the
+def missing(src_dir, main, keep, outputs=None):
+    """What the units `keep` (their sources read from `src_dir`) cite or reference that the
     full build's outputs (in `outputs`, default `src_dir`) do not resolve: {"cites": [key], "labels": [label]} (sorted; empty lists when all
     resolve). A missing .bbl or .aux counts every key or label as missing; what the
     full build's .log reports undefined is not counted (it is undefined there too)."""
-    cites, labels = set(), set()
-    for name in _tree(src_dir, os.path.normpath(unit).replace(os.sep, "/"), set()):
+    cites, labels, names = set(), set(), set()
+    for unit in keep:
+        _tree(src_dir, _norm(unit), names)
+    for name in names:
         text = _read(os.path.join(src_dir, name)) or ""
         for line in text.split("\n"):
             code = _code(line)
@@ -143,6 +165,11 @@ def missing(src_dir, main, unit, outputs=None):
     have |= known
     cites.discard("*")
     return {"cites": sorted(cites - have), "labels": sorted(labels - known)}
+
+
+def undefined(log_path):
+    """The citation keys and labels a TeX log reports undefined (a set; empty without the log)."""
+    return set(UNDEFINED.findall(_read(log_path) or ""))
 
 
 def bib_changed(full_dir, source_dir):

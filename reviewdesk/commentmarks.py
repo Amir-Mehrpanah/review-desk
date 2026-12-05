@@ -313,6 +313,18 @@ def _scan(text, starts, ends, main, places=()):
             out_end[origin] = (None, reason)
         carried.clear()
 
+    def end_math():
+        """The math ends: a `[` opened in it and not closed was no optional argument (a
+        command whose optional argument it is would have closed it), as in the half-open
+        interval `[0,1)`; TeX typesets it as a character, so its frame goes."""
+        nonlocal math, lead
+        for k in range(1, len(stack)):
+            if stack[k]["kind"] == "opt" and stack[k].get("math") is math:
+                lead = stack[k]["lead"]
+                del stack[k:]
+                break
+        math = None
+
     def end_here(origin):
         """Judge an end query at i (a token's start), or carry it past the `}` there."""
         verdict = judge_end()
@@ -486,7 +498,7 @@ def _scan(text, starts, ends, main, places=()):
                     last, pending = ("close", key, 0), (key, 0)
                 else:
                     if math and math["close"] == env:
-                        math = None
+                        end_math()
                     for k in range(len(stack) - 1, 0, -1):
                         if stack[k]["kind"] == "env" and stack[k]["env"] == env:
                             del stack[k:]
@@ -502,7 +514,7 @@ def _scan(text, starts, ends, main, places=()):
             if name in (")", "]"):
                 ended = math and math["close"] == "\\" + name
                 if ended:
-                    math = None
+                    end_math()
                 # after a display (\]) TeX drops the next space; a mark there would keep it
                 last, pending = (("display",) if ended and name == "]" else ("char",)), None
                 continue
@@ -517,7 +529,7 @@ def _scan(text, starts, ends, main, places=()):
             close = "$$" if two else "$"
             ended = math and math["close"] == close
             if ended:
-                math = None
+                end_math()
             elif not math:
                 math = {"close": close}
             i += 2 if two else 1
@@ -560,7 +572,7 @@ def _scan(text, starts, ends, main, places=()):
         if c == "[" and after_cmd:
             cmd, k = pending
             stack.append({"kind": "opt", "text": False, "why": "in an optional argument of {}".format(_label(cmd)),
-                          "cmd": cmd, "args": k, "lead": was})
+                          "cmd": cmd, "args": k, "lead": was, "math": math})
             last, pending = ("open",), None
             i += 1
             continue
@@ -775,7 +787,7 @@ def instrument(src_dir, source_dir, main, threads, blob, files=()):
             continue
         if disk != data:
             for t in commented:
-                skip(t, "the build's copy of the file is not the file on disk (a chapter build's main file, or an edit during the build)")
+                skip(t, "the build's copy of the file is not the file on disk (a skip-parts build's main file, or an edit during the build)")
             continue
         inserts = _comment_marks(name, text, commented, blob, main, ids, made, skip) if commented else []
         if name in word_files:

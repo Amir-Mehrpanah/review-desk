@@ -141,6 +141,35 @@ class PlanNodeTest(unittest.TestCase):
         helpers.write(os.path.join(self.plans, "01-intro-p9.md"), plan_md("01-intro-p9", "01-intro"))
         self.assertNotEqual(self.client.call("/api/p/demo/live")[1]["plan"], stamp)
 
+    def test_a_node_added_on_disk_is_in_the_plan_without_a_build(self):
+        """GET plan is the plan on disk now: a node file and its marker written after the
+        last publish (in a file with markers, and in one with none before) are in the
+        served plan, with their status, and placed by the check; /live's stamp moves."""
+        stamp = self.client.call("/api/p/demo/live")[1]["plan"]
+        self.assertNotIn("01-intro-p9", self.client.call("/api/p/demo/plan")[1]["nodes"])
+        helpers.write(self.intro, INTRO.replace("\nSecond", "\n% plan: 01-intro-p9\nSecond"))
+        helpers.write(os.path.join(self.plans, "01-intro-p9.md"), plan_md("01-intro-p9", "01-intro", "place: marker\n"))
+        main = os.path.join(self.project["latex_root"], "main.tex")   # no marker in it before
+        with open(main, encoding="utf-8") as handle:
+            text = handle.read()
+        helpers.write(main, text.replace("\\input{sec/intro}", "% plan: 01-intro-main\nA main paragraph.\n\n\\input{sec/intro}"))
+        helpers.write(os.path.join(self.plans, "01-intro-main.md"),
+                      plan_md("01-intro-main", "01-intro", "place: marker\n").replace("status: trial", "status: done"))
+        self.assertNotEqual(self.client.call("/api/p/demo/live")[1]["plan"], stamp)
+        nodes = self.client.call("/api/p/demo/plan")[1]["nodes"]
+        self.assertEqual((nodes["01-intro-p9"]["status"], nodes["01-intro-main"]["status"]), ("trial", "done"))
+        self.assertIn("01-intro-main", nodes["01-intro"]["children"])
+        self.assertNotIn("01-intro-p9", self.served_plan())   # the bundle is as it was
+        places = self.check()["nodes"]
+        self.assertEqual((places["01-intro-p9"]["how"], places["01-intro-p9"]["file"], places["01-intro-p9"]["marker_line"]),
+                         ("marker", "sec/intro.tex", 6))
+        self.assertEqual((places["01-intro-main"]["how"], places["01-intro-main"]["file"], places["01-intro-main"]["marker_line"]),
+                         ("marker", "main.tex", 3))
+        # a status set on disk is in the next read too (the stamp holds every plan file)
+        helpers.write(os.path.join(self.plans, "01-intro-p9.md"), plan_md("01-intro-p9", "01-intro", "place: marker\n")
+                      .replace("status: trial", "status: live"))
+        self.assertEqual(self.client.call("/api/p/demo/plan")[1]["nodes"]["01-intro-p9"]["status"], "live")
+
     def test_create_node_for_a_marker_naming_no_node(self):
         helpers.write(self.intro, INTRO.replace("\nSecond", "\n% plan: 01-intro-new\nSecond"))
         stray = [c for c in self.check()["conflicts"] if c["reason"] == "a marker naming no plan node"]

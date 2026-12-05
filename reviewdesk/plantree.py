@@ -85,6 +85,21 @@ def _order_key(node):
     return (order, node["id"])
 
 
+def stamp(plan_dir):
+    """The name, mtime and size of every file the plan is read from (each `.md` and
+    `.goal.json` of the plan dir), as one string: it changes when a plan file or a
+    node's goal data is added, changed or deleted."""
+    parts = []
+    for name in sorted(os.listdir(plan_dir)):
+        if name.endswith((".md", ".goal.json")) and not name.startswith("."):
+            try:
+                st = os.stat(os.path.join(plan_dir, name))
+            except OSError:
+                continue
+            parts.append("{}:{}:{}".format(name, st.st_mtime_ns, st.st_size))
+    return "\n".join(parts)
+
+
 def load(plan_dir):
     """-> {"roots": [id...], "nodes": {id: node}}; node has id, parent, children,
     status, title, note, order, source, place, body, file."""

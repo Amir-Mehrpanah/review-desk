@@ -1,8 +1,5 @@
 import gzip
-import json
 import os
-import shutil
-import subprocess
 import tempfile
 import unittest
 
@@ -11,13 +8,6 @@ from reviewdesk import synctex
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURE = os.path.join(HERE, "fixtures", "sample.synctex")
 SYNC_JS = os.path.join(HERE, "..", "reviewdesk", "static", "js", "sync.js")
-
-QUERIES = {
-    "forward": [["sec/a.tex", 3], ["sec/a.tex", 4], ["sec/a.tex", 5], ["sec/a.tex", 6], ["sec/a.tex", 50],
-                ["sec/a.tex", 1], ["main.tex", 12], ["main.tex", 1], ["nope.tex", 1]],
-    "inverse": [[1, 100, 95], [1, 200, 95], [1, 200, 115], [1, 100, 115], [2, 100, 116], [2, 100, 95],
-                [1, 100, 300], [1, 10, 95], [3, 10, 10], [0, 1, 1]],
-}
 
 
 class ParseTest(unittest.TestCase):
@@ -91,30 +81,22 @@ class ParseTest(unittest.TestCase):
                 hit = self.index.inverse(rect["page"], rect["x"] + rect["w"] / 2, rect["y"] + rect["h"] / 2)
                 self.assertEqual(hit, {"file": "sec/a.tex", "line": line})
 
-    @unittest.skipUnless(shutil.which("node"), "node is not installed")
-    def test_browser_lookup_agrees_with_python(self):
-        """static/js/sync.js must answer every query as synctex.Index does."""
-        script = """
-import { SyncIndex } from %s;
-import fs from 'node:fs';
-const [data, queries] = JSON.parse(fs.readFileSync(0, 'utf8'));
-const ix = new SyncIndex(data);
-console.log(JSON.stringify({
-  forward: queries.forward.map(([f, l]) => ix.forward(f, l)),
-  inverse: queries.inverse.map(([p, x, y]) => ix.inverse(p, x, y)),
-}));
-""" % json.dumps("file://" + os.path.abspath(SYNC_JS))
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "run.mjs")
-            with open(path, "w") as handle:
-                handle.write(script)
-            proc = subprocess.run(["node", path], input=json.dumps([self.data, QUERIES]).encode(),
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
-        got = json.loads(proc.stdout.decode())
-        want = {"forward": [self.index.forward(f, l) for f, l in QUERIES["forward"]],
-                "inverse": [self.index.inverse(p, x, y) for p, x, y in QUERIES["inverse"]]}
-        self.assertEqual(got, want)
+    def test_lines_is_every_forward_answer(self):
+        """Index.lines (what the page downloads) holds exactly forward's answer for every line."""
+        lines = self.index.lines()
+        for name, by_line in lines.items():
+            for line, rects in by_line.items():
+                self.assertEqual(self.index.forward(name, line),
+                                 [{"page": r[0], "line": line, "x": r[1], "y": r[2], "w": r[3], "h": r[4]} for r in rects])
+        self.assertEqual(self.index.forward("sec/a.tex", 50), [])
+        self.assertEqual(self.index.forward("nope.tex", 1), [])
+
+    def test_the_page_has_no_lookup_of_its_own(self):
+        """static/js/sync.js only reads the server's answers: no box search, no sorting rule."""
+        with open(SYNC_JS) as handle:
+            js = handle.read().split("export class LabelIndex")[0]
+        for rule in ("inverse(", ".sort(", "byFile", "unit, rects"):
+            self.assertNotIn(rule, js)
 
 
 if __name__ == "__main__":

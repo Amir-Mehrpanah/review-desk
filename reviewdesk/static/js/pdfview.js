@@ -36,6 +36,14 @@ export class PdfView {
     this.bus.on('pagerendered', redraw);
     this.bus.on('scalechanging', redraw);
     this.box.addEventListener('scroll', () => this.reportPage(), { passive: true });
+    // Ctrl+wheel (or a trackpad pinch) zooms the PDF, not the browser page; a wheel notch is
+    // one zoom-button step, a pinch's small deltas zoom smoothly
+    this.box.addEventListener('wheel', (ev) => {
+      if (!ev.ctrlKey && !ev.metaKey) return;
+      ev.preventDefault();
+      const d = Math.max(-100, Math.min(100, ev.deltaMode ? ev.deltaY * 33 : ev.deltaY));
+      if (d && this.doc) this.zoom(Math.pow(1.2, -d / 100), ev);
+    }, { passive: false });
     // Like Overleaf: a click or drag selects text, a double-click (or Ctrl+click) is inverse search.
     this.box.addEventListener('dblclick', (ev) => this.pointer(ev, 'inverse'));
     this.box.addEventListener('click', (ev) => {   // capture: before a link under the pointer navigates
@@ -103,7 +111,15 @@ export class PdfView {
     this.viewer.currentScaleValue = 'page-width';
   }
 
-  zoom(factor) { this.setScale(this.viewer.currentScale * factor); }
+  // zoom by a factor; with a pointer event `at`, the point under the pointer stays in place
+  zoom(factor, at) {
+    const page = at && at.target.closest && at.target.closest('.page'), r = page && page.getBoundingClientRect();
+    this.setScale(this.viewer.currentScale * factor);
+    if (!r) return;
+    const s = page.getBoundingClientRect();
+    this.box.scrollLeft += s.left - r.left + (at.clientX - r.left) * (s.width / r.width - 1);
+    this.box.scrollTop += s.top - r.top + (at.clientY - r.top) * (s.height / r.height - 1);
+  }
 
   // offset of page n's top inside the scroll container (its offsetParent)
   top(n) { return this.pageEl(n).offsetTop; }

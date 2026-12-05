@@ -16,3 +16,13 @@ export function h(tag, attrs, ...children) {
   }
   return el;
 }
+
+// Ctrl+Enter (Cmd+Enter on a Mac) in a chat or comment box: send, as its submit button does
+// (the form's submit handler checks the text; a form marked busy is sending already).
+// Plain Enter keeps inserting a newline. Use as the box's onkeydown.
+export function sendOnCtrlEnter(ev) {
+  if (ev.key !== 'Enter' || !(ev.ctrlKey || ev.metaKey) || ev.isComposing) return;
+  ev.preventDefault();
+  const form = ev.target.form;
+  if (form && !form.dataset.busy) form.requestSubmit();
+}

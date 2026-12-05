@@ -81,7 +81,7 @@ a { color: var(--accent); }
 
 /* pane toggles (js/layout.js), in the top bar */
 #layoutbar { display: flex; align-items: center; gap: 4px; flex: none; background: var(--panel); }
-#top button.gear { border: 0; background: none; padding: 3px; line-height: 0; color: var(--muted); border-radius: 4px; }
+#top button.gear { border: 0; background: none; padding: 0 3px; font-size: 19px; line-height: 1; color: var(--muted); border-radius: 4px; }
 #top button.gear:hover, #top button.gear[aria-expanded=true] { color: var(--accent); }
 
 /* settings: the gear's popover (main.js wireSettings places it under the gear) */
@@ -93,6 +93,8 @@ a { color: var(--accent); }
 #settings section { padding: 8px 0; border-top: 1px solid var(--row-line); display: flex; flex-direction: column; gap: 6px; }
 #settings .facts { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
 #settings .field { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#settings .info-icon { display: inline-flex; vertical-align: -2px; color: var(--muted); cursor: help; }
+#settings .info-icon:hover { color: var(--accent); }
 #settings .field select { padding: 2px 4px; border: 1px solid var(--line); border-radius: 4px; min-width: 120px; }
 #settings p { margin: 0; }
 #settings .marks { display: flex; gap: 4px; flex-wrap: wrap; }
@@ -294,11 +296,13 @@ div.CodeMirror span.CodeMirror-nonmatchingbracket { color: var(--cm-nomatch); }
 #build-status.running { color: var(--muted); text-decoration: none; }
 #build-status.failed { color: var(--err); }
 #build-status .full-icon { display: inline-block; vertical-align: -2px; margin-right: 4px; line-height: 0; color: var(--warn); }
-/* header status icons (#stale, the clean #build-status and its hourglass): a bare square SVG, no box, no underline,
-   stretched to the top bar's content height */
-#top .status-icon { display: inline-flex; align-self: stretch; align-items: stretch; padding: 0; border: 0; background: none;
+/* status icons (#stale in the PDF bar; the clean #build-status and its hourglass in the header): a bare square SVG,
+   no box, no underline, as tall as its bar's content */
+#top .status-icon, .bar .status-icon { display: inline-flex; align-self: stretch; align-items: stretch; padding: 0; border: 0; background: none;
   line-height: 0; text-decoration: none; }
-#top .status-icon svg { height: 100%; width: auto; }
+#top .status-icon svg, .bar .status-icon svg { height: 100%; width: auto; }
+/* a wrapping bar gives a stretched item no definite height: there the icon is as tall as the bar's buttons (line, padding, border) */
+.bar .status-icon { align-self: center; line-height: inherit; height: calc(1lh + 8px); }
 .status-icon.warn { color: var(--warn); }
 .status-icon.info { color: var(--muted); cursor: pointer; }
 .status-icon.info:hover { color: var(--accent); }

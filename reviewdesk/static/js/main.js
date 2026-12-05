@@ -3,7 +3,7 @@ import { CiteHover } from './citehover.js';
 import { SyncIndex, LabelIndex } from './sync.js';
 import { PdfView } from './pdfview.js';
 import { Layout } from './layout.js';
-import { h } from './dom.js';
+import { h, sendOnCtrlEnter } from './dom.js';
 import { hitlPane } from './hitlpane.js';
 import { DiffDesk } from './diff.js';         // diff gutter
 import { StatusMarks } from './statusmarks.js';   // status marks
@@ -16,7 +16,7 @@ import { findBar } from './findbar.js';   // editor search box
 const $ = (id) => document.getElementById(id);
 const CM = window.CodeMirror;
 
-// the header status icons (stale PDF, clean build, full compile): one 24-unit viewBox at 14 px, stroked in currentColor
+// the status icons (stale PDF in the PDF bar; clean build, full compile in the header): one 24-unit viewBox at 14 px, stroked in currentColor
 const statusSvg = (d) => '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path fill="none" ' +
   `stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="${d}"/></svg>`;
 const WARNING = statusSvg('M12 3 2 21h20zM12 10v5M12 18v.01');
@@ -297,7 +297,6 @@ function updateFileState() {
   const entry = S.current && S.docs.get(S.current);
   let text = '';
   if (entry && entry.dirty) text = 'unsaved changes (Ctrl+S saves)';
-  else if (S.repo && S.repo.changed && S.repo.changed.includes(S.current)) text = 'edited since the PDF was built';
   $('file-state').textContent = text;
   $('file-state').classList.toggle('warn-text', !!text);
 }
@@ -434,8 +433,8 @@ function showPage(page, y, go = {}) {
 }
 
 async function inverse(where) {
-  // only a point inside a typeset box has a source place: no nearest box stands in
-  const hit = S.sync.inverse(where.page, where.x, where.y);
+  // only a point inside a typeset box has a source place: no nearest box stands in (the server's lookup)
+  const { hit } = await api(`/api/p/${S.project}/synctex/inverse?page=${where.page}&x=${where.x}&y=${where.y}`);
   if (!hit) {
     say(S.manifest && S.manifest.synctex.available ? 'No source place here: no typeset source line holds this point'
       : 'No source place here (the bundle has no SyncTeX data)');
@@ -584,6 +583,15 @@ function refreshPlanCheck() {
     if (statusMarks) statusMarks.update();   // the editor's plan marks: the places on disk now
   }).catch(() => {}).finally(() => { planCheckRun = null; });
   return planCheckRun;
+}
+// the plan read again (GET plan: the plan files on disk now), after the /live poll's plan stamp changed
+function refreshPlan() {
+  const project = S.project;
+  return api(`/api/p/${project}/plan`).then((plan) => {
+    if (project !== S.project || JSON.stringify(plan) === JSON.stringify(S.plan)) return;
+    S.plan = plan;
+    render();   // the plan pane, the detail panel and the status marks
+  }).catch(() => {});
 }
 // a plan node's children as shown: paragraph nodes in their markers' order in the file on disk now (the
 // check's order), the bundle's children not in it after them
@@ -1054,20 +1062,24 @@ function claudeBadge() {
 // opts.ask: a chat with Claude (sparkles): the thread's messages go to Claude without @claude
 // opts.angle: a plan node's angle unit: "Add as angle" posts the box's text as an angle of it (angles/<unit>/propose)
 function composer(label, anchor, opts = {}) {
-  const text = h('textarea', { rows: 3, 'aria-label': label,
+  const text = h('textarea', { rows: 3, 'aria-label': label, onkeydown: sendOnCtrlEnter,
     placeholder: opts.ask ? `Ask Claude about this… (${modelName(S.defaultModel)}; @claude, @opus or @fable picks another)` : 'Write a comment. Mention @claude, @opus or @fable to ask Claude.' });
   const form = h('form', { class: 'composer' + (opts.ask ? ' ask-claude' : '') + (opts.angle ? ' node-comment' : ''), onsubmit: async (ev) => {
     ev.preventDefault();
-    if (!text.value.trim()) return;
-    // a source comment: its place was taken from the editor's copy of the file; edited since? (sha, dirty)
-    // (from the PDF's words: the range of the text the build compiled, `base`; the server checks it)
-    const doc = anchor.type === 'source' && S.docs.get(anchor.file);
-    const sent = anchor.type === 'source' && !anchor.base ? { ...anchor, dirty: anchor.dirty || !doc || doc.dirty || doc.sha !== anchor.sha } : anchor;
-    const t = await act('comments', { anchor: sent, text: text.value, ...(opts.ask ? { ask_claude: true } : {}) }, (t) => {
-      text.value = '';
-      if (anchor.type === 'source' || anchor.type === 'pdf') S.selected = { kind: 'thread', id: t.id };
-    });
-    if (t) say(opts.ask ? 'Asked Claude' : 'Comment added');
+    const form = ev.currentTarget;
+    if (form.dataset.busy || !text.value.trim()) return;
+    form.dataset.busy = '1';   // sending: the button and Ctrl+Enter wait for it
+    try {
+      // a source comment: its place was taken from the editor's copy of the file; edited since? (sha, dirty)
+      // (from the PDF's words: the range of the text the build compiled, `base`; the server checks it)
+      const doc = anchor.type === 'source' && S.docs.get(anchor.file);
+      const sent = anchor.type === 'source' && !anchor.base ? { ...anchor, dirty: anchor.dirty || !doc || doc.dirty || doc.sha !== anchor.sha } : anchor;
+      const t = await act('comments', { anchor: sent, text: text.value, ...(opts.ask ? { ask_claude: true } : {}) }, (t) => {
+        text.value = '';
+        if (anchor.type === 'source' || anchor.type === 'pdf') S.selected = { kind: 'thread', id: t.id };
+      });
+      if (t) say(opts.ask ? 'Asked Claude' : 'Comment added');
+    } finally { delete form.dataset.busy; }
   } }, opts.ask ? h('div', { class: 'ask-head' }, claudeBadge(), 'Ask Claude', h('span', { class: 'muted ask-model' }, ' · ' + modelName(S.defaultModel))) : null, text,
     opts.angle ? h('div', { class: 'buttons' }, h('button', { type: 'submit' }, label),
       h('button', { type: 'button', class: 'add-as-angle', title: 'Add this text as an angle of the node (not a comment)', onclick: async () => {
@@ -1107,10 +1119,13 @@ function threadView(t, withAnchor) {
   }
   if (t.request) box.append(requestChip(t.request));
   if (t.claude_chat && !withAnchor) box.prepend(h('div', { class: 'ask-head' }, claudeBadge(), 'Chat with Claude'));
-  const reply = h('textarea', { rows: 2, placeholder: t.claude_chat ? 'Reply to Claude' : 'Reply (@claude, @opus or @fable asks Claude)', 'aria-label': 'Reply' });
+  const reply = h('textarea', { rows: 2, placeholder: t.claude_chat ? 'Reply to Claude' : 'Reply (@claude, @opus or @fable asks Claude)', 'aria-label': 'Reply', onkeydown: sendOnCtrlEnter });
   box.append(h('form', { class: 'composer', onsubmit: async (ev) => {
     ev.preventDefault();
-    if (reply.value.trim()) act(`comments/${t.id}/reply`, { text: reply.value }, () => { reply.value = ''; });
+    const form = ev.currentTarget;
+    if (form.dataset.busy || !reply.value.trim()) return;
+    form.dataset.busy = '1';   // sending: Reply and Ctrl+Enter wait for it
+    try { await act(`comments/${t.id}/reply`, { text: reply.value }, () => { reply.value = ''; }); } finally { delete form.dataset.busy; }
   } }, reply, h('div', { class: 'buttons' },
     h('button', { type: 'submit' }, 'Reply'),
     h('button', { type: 'button', class: 'quiet',
@@ -1270,7 +1285,7 @@ async function refreshReview(force) {
 async function loadProject(id) {
   storePlace();                     // the place in the project being left
   S.project = id; placed = false;
-  S.docs.clear(); S.selected = null; S.planCheck = null; S.planStamp = undefined;
+  S.docs.clear(); S.selected = null; S.planCheck = null; S.planStamp = undefined; S.planFiles = undefined;
   clearEditor();
   say('Loading…');
   await Promise.all([fetchBundle(id), loadSettings(id)]);
@@ -1294,11 +1309,11 @@ async function loadPdf(place) {
 
 // The bundle's manifest, plan, hitl and SyncTeX index.
 async function fetchBundle(id) {
-  const [info, plan, hitl, sync, labels] = await Promise.all([
+  const [info, plan, hitl, sync, syncLines, labels] = await Promise.all([
     api(`/api/p/${id}/manifest`), api(`/api/p/${id}/plan`), api(`/api/p/${id}/hitl`),
-    api(`/api/p/${id}/synctex`),
+    api(`/api/p/${id}/synctex`), api(`/api/p/${id}/synctex/lines`),   // the server's forward lookups (sync.js)
     api(`/api/p/${id}/labels`).catch(() => null)]);   // a server without labels: no label has a place
-  S.manifest = info.manifest; S.repo = info.repo; S.plan = plan; S.hitl = hitl; S.sync = new SyncIndex(sync);
+  S.manifest = info.manifest; S.repo = info.repo; S.plan = plan; S.hitl = hitl; S.sync = new SyncIndex(sync, syncLines);
   S.labels = new LabelIndex(labels);
   S.files = new Set(S.manifest.source.files.map((f) => f.path));
   if (groundingMarks) groundingMarks.load(id).catch((e) => say(e.message, true));   // grounding
@@ -1306,17 +1321,17 @@ async function fetchBundle(id) {
   drawFiles();
   const src = S.manifest.source;
   $('bundle-info').classList.remove('warn-text');
-  const part = S.manifest.build && S.manifest.build.chapter;   // a chapter build: only that part is in the PDF
-  // the build facts are in the settings panel (gear); the header keeps only "Chapter draft"
+  // the build facts are in the settings panel (gear); the header keeps only the compile level
   const b = S.manifest.build;
+  const level = b && b.level && b.level !== 'normal' ? b.level : null;   // compile level (bundle.LEVELS)
   $('bundle-facts').replaceChildren(...[
-    (part ? `Chapter draft of ${part}, built ${when(S.manifest.created)}` : `PDF built ${when(S.manifest.created)}`) +
+    `PDF built ${when(S.manifest.created)}` +
       (src.commit ? ` from ${src.commit.slice(0, 8)}${src.dirty ? '+' : ''}` : ''),
     S.manifest.pdf.pages ? `${S.manifest.pdf.pages} pages` + (b ? `, compiled in ${b.seconds} s` : '') +
       (b && b.passes ? ` (${b.passes} LaTeX pass${b.passes > 1 ? 'es' : ''})` : '') : null,
     S.manifest.synctex.available ? null : 'No SyncTeX data: links use page numbers',
-    part ? 'Compile for the whole document' : null].filter(Boolean).map((t) => h('span', { class: 'tip-line' }, t)));
-  $('bundle-info').textContent = part ? 'Chapter draft' : '';
+    level ? `Compiled ${levelText(b)}; compile Full for the final PDF` : null].filter(Boolean).map((t) => h('span', { class: 'tip-line' }, t)));
+  $('bundle-info').textContent = level ? levelText(b, true) : '';
   document.title = `${S.manifest.title} · Review desk`;
 }
 
@@ -1404,6 +1419,10 @@ async function pollLive() {
   // HEAD moved (a commit made outside the desk): the change bars are against the new HEAD
   if (live.head !== undefined && S.head !== undefined && live.head !== S.head && diffDesk) diffDesk.reset();
   S.head = live.head;
+  // a plan file or goal data changed on disk (a node added, a status set outside the desk): the plan read
+  // again (the server's plan is the one on disk now), so its nodes and their marks show without a build
+  if (S.planFiles !== undefined && live.plan !== S.planFiles && live.bundle === S.manifest.bundle_id) refreshPlan();
+  S.planFiles = live.plan;
   // plan markers: a source file or a plan file changed on disk (open in the editor or not): check again
   const planStamp = JSON.stringify([live.plan, live.files]);
   if (S.planStamp !== undefined && planStamp !== S.planStamp) refreshPlanCheck();
@@ -1424,7 +1443,23 @@ function runningBuild() {
 
 function secondsSince(build) { return Math.round(build.elapsed + (performance.now() - B.at) / 1000); }
 
-// the short status text of a chapter compile that runs as a full one (the reason: bundle.full_build_reason)
+// compile level (bundle.LEVELS): per viewer, default normal; the select offers "skip" only
+// when the project lists parts to skip (Builds.skip)
+function compileLevel() {
+  let v = null;
+  try { v = localStorage.getItem('rd-compile-level'); } catch (e) { /* private mode */ }
+  const opt = v && [...$('compile-level').options].find((o) => o.value === v && !o.hidden && !o.disabled);
+  return opt ? v : 'normal';
+}
+// what a build at the skip level leaves out: a build status or manifest.build (its
+// `skipped` parts), or a running build (the parts the project lists now); '' for a full build
+function levelText(b, short) {
+  if (b.level !== 'skip') return '';
+  const parts = b.skipped || (B.info && B.info.skip) || [];
+  return short ? 'parts skipped' : `without ${parts.join(', ')}`;
+}
+
+// the short status text of a skip-parts compile that runs as a full one (the reason: bundle.full_build_reason)
 function fullShort(reason) {
   return /citation|\.bib/.test(reason) ? 'Full compile (bib/cites changed)' : 'Full compile (refs changed)';
 }
@@ -1433,25 +1468,36 @@ function drawBuild() {
   const info = B.info || {}, btn = $('compile'), st = $('build-status');
   btn.hidden = !info.can_build;
   const run = runningBuild(), b = info.build;
-  const cbtn = $('compile-chapter');
-  cbtn.hidden = !info.can_build;
-  cbtn.disabled = !!run;
-  btn.textContent = run ? (run.chapter ? 'Compiling chapter…' : 'Compiling…') : 'Compile';
+  // compile level: offered when the project lists parts to skip (or lists them wrongly: the error on hover)
+  const skips = (info.skip || []).length > 0;
+  $('compile-level-label').hidden = !info.can_build || !(skips || info.skip_error);
+  const skipOpt = $('compile-level').querySelector('option[value="skip"]');
+  skipOpt.hidden = !(skips || info.skip_error);
+  skipOpt.disabled = !skips;
+  skipOpt.title = skips ? `Without ${info.skip.join(', ')} (the build config's "skip"); ` +
+    'references to them come from the last full compile' : info.skip_error || '';
+  for (const o of $('compile-level').options) {   // the gain the project measured for the level (build config "faster")
+    const n = info.faster && info.faster[o.value];
+    const label = o.dataset.label && (n ? `${o.dataset.label} (${Math.round(n)}% faster)` : o.dataset.label);
+    if (label && o.textContent !== label) o.textContent = label;
+  }
+  if ($('compile-level').value !== compileLevel()) $('compile-level').value = compileLevel();
+  btn.textContent = run ? 'Compiling…' : 'Compile';
   btn.setAttribute('aria-busy', run ? 'true' : 'false');
   st.className = 'link small';
   let text = '';
   if (run && run.project !== S.project) {
     text = `Another build is running (${run.project}, started by ${run.user}, ${secondsSince(run)} s)`;
     st.classList.add('running');
-  } else if (run && run.full_build) {   // a chapter build that turned into a full one: minutes, not seconds
+  } else if (run && run.full_build) {   // a skip-parts build that turned into a full one: minutes, not seconds
     text = `${fullShort(run.full_build)} · ${secondsSince(run)} s · started by ${run.user}`;
     st.classList.add('running');
   } else if (run) {
-    text = `Compiling${run.chapter ? ' ' + run.chapter : ''} · ${secondsSince(run)} s · started by ${run.user}`;
+    text = `Compiling${levelText(run) ? ' · ' + levelText(run) : ''} · ${secondsSince(run)} s · started by ${run.user}`;
     st.classList.add('running');
   } else if (b && b.state === 'ok') {
     const n = (b.latex_errors || []).length;
-    text = (b.full_build ? 'Compiled (full)' : `Compiled${b.chapter ? ' ' + b.chapter : ''}`) +
+    text = (b.full_build ? 'Compiled (full)' : `Compiled${levelText(b) ? ' · ' + levelText(b) : ''}`) +
       ` in ${b.seconds} s by ${b.user}` + (n ? ` · ${n} LaTeX error${n > 1 ? 's' : ''}` : '') +
       // the build with the desk's marks failed, so this PDF was built without them (bundle.run_build)
       (b.marks_dropped ? ` · built without marks: the build with marks failed (${b.marks_dropped})` : '');
@@ -1474,8 +1520,8 @@ function drawBuild() {
   st.replaceChildren(...(icon ? [icon] : []), ...(clean ? [] : [text]));
   if (clean) st.insertAdjacentHTML('beforeend', INFO);
   st.setAttribute('aria-label', text);
-  st.title = full ? `${clean ? text + '\n' : ''}Full compile instead of a chapter compile: ${full}. Click for the build log`
-    : clean ? `${text}\nClick for the build log` : 'Show the build log';
+  st.title = full ? `${clean ? text + '\n' : ''}Full compile instead of skipping parts: ${full}. Click for the build log`
+    : clean ? `${text}\nClick for the build log` : levelText(run || b || {}) ? `${text}\nShow the build log` : 'Show the build log';
   st.hidden = !text;
   if (!$('build-dialog').open) return;
   drawBuildDialog();
@@ -1486,8 +1532,9 @@ function drawBuildDialog() {
   if (!b) return;
   const state = { running: `running for ${secondsSince(b)} s`, ok: `finished in ${b.seconds} s`, failed: `failed after ${b.seconds} s`,
                   interrupted: 'interrupted' }[b.state] || b.state;
-  $('build-title').textContent = `Build of ${b.project}${b.chapter ? ', ' + b.chapter + ' only' : ''}`;
+  $('build-title').textContent = `Build of ${b.project}${levelText(b) ? ', ' + levelText(b) : ''}`;
   $('build-summary').textContent = `Started by ${b.user} at ${when(b.started)}, ${state}` +
+    (levelText(b) ? ' · not the final PDF' : '') +
     (b.state === 'failed' && b.message ? ` — ${b.message}` : '') + (b.bundle && b.state === 'ok' ? ` · bundle ${b.bundle}` : '') +
     (b.marks_dropped ? ` · built without marks: the build with marks failed (${b.marks_dropped}); its log is build-marked.log` : '');
   const errs = b.latex_errors || [];
@@ -1534,11 +1581,10 @@ async function buildDone(b) {
   say(`Compiled in ${b.seconds} s; the PDF and the plan are up to date`);
 }
 
-// chapter: compile only the top-level part of the document holding that file (the server finds it)
-async function compile(chapter) {
+async function compile() {
   if (dirtyFiles().length && !confirm('Unsaved edits are not part of the build: it compiles what was saved. Compile anyway?')) return;
   try {
-    const out = await api(`/api/p/${S.project}/compile`, chapter ? { chapter } : {});
+    const out = await api(`/api/p/${S.project}/compile`, { level: compileLevel() });
     showBuild(out);
     if (!out.started) {
       const run = runningBuild();
@@ -1637,6 +1683,7 @@ async function loadSettings(id) {
 }
 
 function drawSettings() {
+  $('default-model-info').innerHTML = INFO;   // its note is the icon's hover
   const sel = $('default-model');
   sel.replaceChildren(h('option', { value: 'default' }, 'default'),
     ...S.models.map((m) => h('option', { value: m }, m)));
@@ -1700,12 +1747,14 @@ function wire() {
   $('compile').addEventListener('click', () => {
     if (runningBuild()) { $('build-dialog').showModal(); drawBuildDialog(); } else compile();
   });
-  $('compile-chapter').addEventListener('click', () => {
-    if (runningBuild()) return;
-    if (!S.current) { say('Open a file of the chapter first', true); return; }
-    compile(S.current);
-  });
   $('build-status').addEventListener('click', () => { $('build-dialog').showModal(); drawBuildDialog(); });
+  try {   // compile level, per viewer; the old Fast compile checkbox's key has no level now
+    localStorage.removeItem('rd-fast-compile');
+  } catch (e) { /* private mode */ }
+  $('compile-level').value = compileLevel();
+  $('compile-level').addEventListener('change', () => {
+    try { localStorage.setItem('rd-compile-level', $('compile-level').value); } catch (e) { /* private mode */ }
+  });
   $('build-close').addEventListener('click', () => $('build-dialog').close());
   // selection comment: the Comment buttons are gone; selecting text shows an icon (selcomment.js)
   $('zoom-in').addEventListener('click', () => pdf.zoom(1.2));
@@ -1813,7 +1862,7 @@ async function boot() {
   // redo: a Claude chat on exactly one \cite (a record's, or an unchecked one's: ground it, or
   // for a placeholder suggest citations), or the pending one, opened in the comments pane
   const openThread = (id) => { ensureDetail(); select({ kind: 'thread', id }, { stay: true }); };
-  groundingMarks = new Grounding({ cm, pdf, S, api, curLineOf, openThread,
+  groundingMarks = new Grounding({ cm, pdf, S, api, curLineOf, openThread, bib: () => citeHover.entries(),
     redo: async (body, what) => {
       const out = await act('grounding/redo', body);
       if (out) { openThread(out.thread.id); say(out.created ? `Asked Claude: ${what}` : `Already asked Claude: ${what}`); }

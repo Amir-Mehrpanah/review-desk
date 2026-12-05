@@ -160,6 +160,49 @@ def unchecked_editor(data, texts):
     return out
 
 
+def squeeze(text):
+    """`text` with all whitespace removed: unsaved text is compared so (None stays None)."""
+    return None if text is None else "".join(str(text).split())
+
+
+def restate(mark):
+    """The state of one editor icon drawn from the server's places, in the editor's
+    unsaved text. `mark`: {"key", "key_index", "cite": [its \\cite's text when drawn,
+    now], "claims": [[a claim span's text when drawn, now (None: all deleted)]] (a
+    record's claim_spans; none for an unchecked item)}, compared with whitespace removed:
+      its key (key_index in the \\cite's key list) changed: "placeholder" for a
+        placeholder key, else "unchecked" (the new key);
+      else a claim whose spans all read otherwise: "unchecked", previous (the record);
+      else None: as drawn.
+    -> {"state", "key", "previous"}"""
+    key = str(mark.get("key") or "")
+    was, now = mark["cite"]
+    if squeeze(now) != squeeze(was):
+        m = CITE.fullmatch(now or "")
+        keys = _keys(m) if m else []
+        index = int(mark.get("key_index") or 0)
+        new = keys[index] if index < len(keys) else None
+        if new != key:
+            return {"state": "placeholder" if new and is_placeholder(new) else "unchecked", "key": new or key,
+                    "previous": False}
+    claims = mark.get("claims") or []
+    if claims and not any(b is not None and squeeze(a) == squeeze(b) for a, b in claims):
+        return {"state": "unchecked", "key": key, "previous": True}
+    return {"state": None, "key": key, "previous": False}
+
+
+def unsaved(name, text, marks):
+    """What the editor shows for its unsaved `text` of file `name`: each drawn icon's
+    state (restate, in the order of `marks`) and every live citation of the skill's
+    commands in it, one per key (detect; .tex files only, as unchecked_editor), where
+    the server would put its icon. -> {"marks": [restate], "cites": [{"line" (1-based),
+    "from", "ch", "key_index", "key", "state" placeholder | unchecked}]}"""
+    cites = [{"line": d["line"], "from": d["from"], "ch": d["ch"], "key_index": d["cite"]["key_index"], "key": d["key"],
+              "state": "placeholder" if is_placeholder(d["key"]) else "unchecked"}
+             for d in (detect(text) if name.endswith(".tex") else [])]
+    return {"marks": [restate(m) for m in marks], "cites": cites}
+
+
 def find_file(roots):
     """The first `<root>/cited_papers/grounding.json` that exists, or None."""
     for root in roots:

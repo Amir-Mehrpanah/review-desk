@@ -41,7 +41,7 @@ from . import commentmarks   # exact comment positions
 from . import linemarks   # exact line positions (the PDF change bars)
 from . import store   # the comments, for their marks
 from . import bib   # the bibliography for the citation hover card
-from . import chapter as chapter_mod   # chapter builds
+from . import skipparts   # the compile level that skips parts
 
 TEXT_EXT = (".tex", ".bib", ".sty", ".cls", ".bst", ".bbx", ".cbx", ".def", ".cfg",
             ".ltx", ".tikz", ".txt", ".md")
@@ -54,15 +54,23 @@ KEEP_BUNDLES = 3
 BUILD_OUTPUTS = ("*.aux", "*.log", "*.pdf", "*.synctex.gz", "*.synctex", "*.synctex(busy)", "*.toc", "*.lof",
                  "*.lot", "*.lol", "*.out", "*.bbl", "*.bcf", "*.blg", "*.run.xml", "*.fls", "*.fdb_latexmk",
                  "*.idx", "*.ind", "*.ilg", "*.glo", "*.gls", "*.glg", "*.acn", "*.acr", "*.alg", "*.ist",
-                 "*.slo", "*.sls", "*.slg", "*.nav", "*.snm", "*.vrb", "*.xdv")
+                 "*.slo", "*.sls", "*.slg", "*.nav", "*.snm", "*.vrb", "*.xdv",
+                 # the desk's marks, written by the same TeX run as the PDF: kept with it, so
+                 # a build that latexmk finds up-to-date reads the marks of that PDF
+                 "*.rdcite", "*.rdpin", "*.rdword", "*.rdlin", "*.rdlab")
 
 
 # outputs of a LaTeX run left in the project folder (a local build): never copied over the
 # build's own (a stale .bbl or .aux would replace the last full build's); PDFs can be figures
 STALE_OUTPUTS = tuple(p for p in BUILD_OUTPUTS if p != "*.pdf")
 
-# a chapter build runs the engine at most this often (run_build)
-CHAPTER_PASSES = 3
+# latexmk's line when it ran nothing: no input changed since its last run
+LATEXMK_UP_TO_DATE = re.compile(r"^Latexmk: All targets .* are up-to-date", re.M)
+# a skip-parts build runs the engine at most this often (run_build)
+PARTIAL_PASSES = 3
+# the compile levels (run_build): normal; without the parts the build config lists in
+# "skip" (skipparts.py)
+LEVELS = ("normal", "skip")
 
 
 class PublishError(Exception):
@@ -153,60 +161,65 @@ def _no_marks():
              "inserts": {}, "excluded": {}}, {"ids": [], "originals": {}}, {"ids": [], "originals": {}})
 
 
-def run_build(project, source_dir, chapter=None, comments=None, with_marks=None):
+def run_build(project, source_dir, comments=None, with_marks=None, level="normal"):
     """Copy the project into the build directory and run the build commands there.
-    With `chapter` (a top-level unit of the main file, chapter.py): only that unit,
-    in its own directory seeded with the full build's outputs, engine passes until its labels settle.
+    `level` (LEVELS): "normal"; "skip": without the top-level parts the build config
+    lists in "skip" (skipparts.py), in its own directory seeded with the full build's
+    outputs, engine passes until its labels settle.
     `comments`: (threads, blob) for the exact comment positions (commentmarks.py),
     or None. `with_marks`: put the position marks in the build copy (citemarks.py,
     commentmarks.py, linemarks.py); None: the build's "marks" setting (default
-    true). When the build with marks fails (no new PDF, or a TeX error in its log),
+    true). When the build with marks fails (no PDF, or a TeX error in its log),
     it is run again at once without any mark, its log kept as build-marked.log, and
     that PDF is the result, with `marks_dropped` saying why.
 
-    -> {"dir", "pdf", "synctex", "seconds", "peak_rss_mb", "commands", "passes", "chapter",
-    "marks_dropped"}; `commands`: each command run, one per engine pass in a chapter build;
-    `passes`: their number in a chapter build, None in a full build (latexmk counts its own)
+    -> {"dir", "pdf", "synctex", "seconds", "peak_rss_mb", "commands", "passes", "level",
+    "skipped", "marks_dropped"}; `commands`: each command run, one per engine pass in a
+    skip-parts build; `passes`: their number there, None in a full build (latexmk counts
+    its own); `skipped`: the units left out, None in a full build
     """
+    if level not in LEVELS:
+        raise PublishError("unknown compile level {!r}; one of {}".format(level, ", ".join(LEVELS)))
     build = project["build"]
     if with_marks is None:
         with_marks = build.get("marks", True) is not False
     full = os.path.join(build["work_dir"], "src")
-    src = os.path.join(build["work_dir"], "chapter-src") if chapter else full
+    skip = None
+    if level == "skip":
+        skip = skip_units(project, source_dir)
+        # decided before any copying, so the page shows a full build at once (compile.py)
+        reason = full_build_reason(project, source_dir, skip)
+        if reason:
+            say("skipping parts: {}; running the full build instead".format(reason))
+            return run_build(project, source_dir, comments, with_marks, "normal")
+    src = os.path.join(build["work_dir"], "skip-src") if skip else full
     env = dict(os.environ)
     if build.get("path"):
         env["PATH"] = os.pathsep.join(build["path"] + [env.get("PATH", "")])
     env.update(build.get("env", {}))
     changed = []
-    if chapter and os.path.isdir(full):
-        # decided before any copying, so the page shows a full build at once (compile.py)
-        reason = full_build_reason(project, source_dir, chapter)
-        if reason:
-            say("chapter build: {}; running the full build instead".format(reason))
-            return run_build(project, source_dir, None, comments, with_marks)
-        changed = chapter_mod.bib_changed(full, source_dir)
-    if chapter:
-        # references, citations and the contents come from the last full build
-        if os.path.isdir(full):
-            copy_tree(full, src, mirror=True)
-        else:
-            say("warning: no full build yet; references and citations show as ?? in the chapter build")
+    if skip:
+        # references into the skipped parts, citations and the contents come from the last full build
+        changed = skipparts.bib_changed(full, source_dir)
+        copy_tree(full, src, mirror=True)
         copy_tree(source_dir, src, skip=STALE_OUTPUTS)
     else:
         say("copying {} to {}".format(source_dir, src))
         copy_tree(source_dir, src, mirror=True, skip=STALE_OUTPUTS)
     if changed:
-        tool = chapter_mod.bib_tool(full, project["main"])
+        tool = skipparts.bib_tool(full, project["main"])
         try:
             seconds = rerun_bibliography(src, project["main"], tool, env)
         except PublishError as error:
-            say("chapter build: {} changed since the last full build and {}; running the full build instead".format(
+            say("skipping parts: {} changed since the last full build and {}; running the full build instead".format(
                 ", ".join(changed[:3]), error))
-            return run_build(project, source_dir, None, comments, with_marks)
-        say("chapter build: {} changed since the last full build; {} instead of a full build".format(
+            return run_build(project, source_dir, comments, with_marks, "normal")
+        say("skipping parts: {} changed since the last full build; {}".format(
             ", ".join(changed[:3]), "reran {} on the full build's citations ({:.1f} s)".format(tool, seconds)
             if tool else "no bibliography tool in the full build, nothing to rerun"))
-    main_original = chapter_mod.restrict(src, project["main"], chapter) if chapter else None
+    main_original = skipparts.restrict(src, project["main"], skip) if skip else None
+    if skip:
+        say("skipping parts: {}".format(", ".join(skip)))
     names = source_files(source_dir, tracked_only=bool(git_info(source_dir)))
     if with_marks:
         # exact comment and word positions: mark each source comment's end and the words in the build copy (commentmarks.py)
@@ -223,28 +236,38 @@ def run_build(project, source_dir, chapter=None, comments=None, with_marks=None)
         marked["originals"][project["main"]] = main_original
     labels_on = with_marks and label_marks_instrument(src, project["main"], marked["originals"])   # labels
     commands = build.get("commands") or "auto"
-    if chapter:   # the engine alone, rerun below; the aux and bbl of the full build resolve the rest
+    if skip:   # the engine alone, rerun below; the aux and bbl of the full build resolve the rest
         commands = [[{"pdflatex": "pdflatex", "xelatex": "xelatex"}.get(build.get("engine"), build.get("engine") or "pdflatex"),
                      "-synctex=1", "-interaction=nonstopmode", project["main"]]]
     elif commands == "auto":
         engine = build.get("engine", "pdflatex")
         if shutil.which("latexmk", path=env.get("PATH")):
-            commands = [["latexmk", "-g", "-" + ("pdf" if engine == "pdflatex" else engine), "-synctex=1",
+            commands = [["latexmk", "-" + ("pdf" if engine == "pdflatex" else engine), "-synctex=1",
                          "-interaction=nonstopmode", project["main"]]]
         else:
             commands = [[sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "texbuild.py"),
                          "--engine", engine, project["main"]]]
+    stem = os.path.splitext(project["main"])[0]
+    pdf = os.path.join(src, stem + ".pdf")
+    syncs = (os.path.join(src, stem + ".synctex.gz"), os.path.join(src, stem + ".synctex"))
+    before = {p: _stamp(p) for p in (pdf,) + syncs}
+    codes = []
     started = time.time()
     log_path = os.path.join(build["work_dir"], "build.log")
     with open(log_path, "wb") as log:
         def run(command):
             say("running " + " ".join(command))
+            log.flush()
+            start = log.tell()
             proc = subprocess.run(command, cwd=src, env=env, stdout=log, stderr=subprocess.STDOUT)
             if proc.returncode != 0:
                 say("warning: `{}` exited {} (see {})".format(command[0], proc.returncode, log_path))
-        if chapter:
+            with open(log_path, "rb") as handle:
+                handle.seek(start)
+                return proc.returncode, handle.read().decode("utf-8", errors="replace")
+        if skip:
             # the engine again while a pass wrote a cross-reference entry (\newlabel, \bibcite)
-            # whose value differs from the one it read. A pass writes only the chapter's
+            # whose value differs from the one it read. A pass writes only the kept parts'
             # entries to the main .aux, so each later pass reads the full build's main .aux
             # without the entries (and \@input lines) the last pass wrote, then the last pass's.
             main_aux = os.path.join(src, os.path.splitext(project["main"])[0] + ".aux")
@@ -259,36 +282,60 @@ def run_build(project, source_dir, chapter=None, comments=None, with_marks=None)
                     with open(main_aux, "wb") as handle:
                         handle.write(b"\n".join(kept) + b"\n" + last)
                 read = aux_entries(src)
-                run(command)
+                codes.append(run(command)[0])
                 commands.append(command)
                 wrote = aux_entries(src)
                 if all(read.get(key) == value for key, value in wrote.items()):
                     break
-                if len(commands) == CHAPTER_PASSES:
+                if len(commands) == PARTIAL_PASSES:
                     say("warning: cross-references still changed after {} passes; they may be stale".format(
-                        CHAPTER_PASSES))
+                        PARTIAL_PASSES))
                     break
         else:
             for command in commands:
-                run(command)
+                if command[0] == "latexmk" and "-g" not in command:
+                    lost = missing_outputs(src, project["main"])
+                    if lost:
+                        # latexmk tracks its inputs, not whether the outputs of its last run are all still there
+                        say("latexmk: {} of its last run's outputs missing ({}); forcing a run (-g)".format(
+                            len(lost), ", ".join(lost[:5])))
+                        command = command[:1] + ["-g"] + command[1:]
+                code, said = run(command)
+                if code != 0 and command[0] == "latexmk" and LATEXMK_UP_TO_DATE.search(said):
+                    # nothing changed since a run that failed: latexmk only repeats that it failed;
+                    # forced once (-g), so this build's log has the errors and its PDF is this build's
+                    say("latexmk: no input changed since its last run, which failed; running it again (-g)")
+                    code, said = run(command[:1] + ["-g"] + command[1:])
+                codes.append(code)
     seconds = time.time() - started
-    stem = os.path.splitext(project["main"])[0]
-    pdf = os.path.join(src, stem + ".pdf")
-    fresh = os.path.isfile(pdf) and os.path.getmtime(pdf) >= started - 1
     job = os.path.join(src, os.path.splitext(os.path.basename(project["main"]))[0])
+    if skip:
+        # what the passes left undefined and the full build did not: the full build's outputs
+        # do not resolve it for these parts (skipparts.missing could not tell), so build it all
+        gaps = sorted(skipparts.undefined(job + ".log") -
+                      skipparts.undefined(os.path.join(full, os.path.basename(job) + ".log")))
+        if gaps:
+            say("skipping parts: {} undefined without the skipped parts ({}); running the full build instead".format(
+                len(gaps), ", ".join(gaps[:5])))
+            return run_build(project, source_dir, comments, with_marks, "normal")
+    # this build's output: written by its commands, or left as it is by commands that all
+    # succeeded (latexmk exits 0 with "All targets are up-to-date" when no input changed)
+    clean = all(code == 0 for code in codes)
+    def current(path):
+        return _stamp(path) is not None and (clean or _stamp(path) != before[path])
+    fresh = current(pdf)
     if with_marks and (pins["originals"] or lines["originals"] or marked["ids"] or labels_on):   # labels: or labels_on
-        failed = first_tex_error(job + ".log", started - 1) or (None if fresh else "the build produced no new PDF")
+        failed = first_tex_error(job + ".log", started - 1) or (None if fresh else "the build produced no PDF")
         if failed:
             # the marks must never cost the PDF: build again at once without any
             shutil.copyfile(log_path, os.path.join(build["work_dir"], "build-marked.log"))
             say("marks dropped: the build with marks failed ({}); building again without marks".format(failed))
-            out = run_build(project, source_dir, chapter, comments, with_marks=False)
+            out = run_build(project, source_dir, comments, with_marks=False, level=level)
             out["marks_dropped"] = failed
             return out
     if not fresh:
-        raise PublishError("the build produced no new PDF; see {}".format(log_path))
-    sync = next((p for p in (os.path.join(src, stem + ".synctex.gz"), os.path.join(src, stem + ".synctex"))
-                 if os.path.isfile(p) and os.path.getmtime(p) >= started - 1), None)
+        raise PublishError("the build produced no PDF; see {}".format(log_path))
+    sync = next((p for p in syncs if current(p)), None)
     if not sync:
         say("warning: the build wrote no SyncTeX file; is -synctex=1 in the command?")
     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024.0
@@ -336,10 +383,10 @@ def run_build(project, source_dir, chapter=None, comments=None, with_marks=None)
     say("label marks: {} of {} labels placed exactly".format(sum(1 for e in labels["labels"] if "page" in e),
                                                              len(labels["labels"])))   # labels
     return {"dir": src, "pdf": pdf, "synctex": sync, "seconds": round(seconds, 1),
-            "peak_rss_mb": round(peak), "commands": commands, "passes": len(commands) if chapter else None,
+            "peak_rss_mb": round(peak), "commands": commands, "passes": len(commands) if skip else None,
             "originals": marked["originals"], "marks": marks,
-            "pins": pinned, "words": words, "lines": placed, "chapter": chapter, "marks_dropped": None,
-            "labels": labels}   # labels
+            "pins": pinned, "words": words, "lines": placed, "level": level, "skipped": skip,
+            "marks_dropped": None, "labels": labels}   # labels
 
 
 # ---- labels: the exact PDF place of every \label (labels.json) ----------------------
@@ -347,7 +394,7 @@ def run_build(project, source_dir, chapter=None, comments=None, with_marks=None)
 # TeX runs, LABEL_MACROS go on main's \documentclass line in the build copy (never the
 # project, never the bundle's sources) and add to LaTeX's `label` hook (the kernel runs it
 # inside every \label, between its \@bsphack and \@esphack, for pdflatex and lualatex
-# alike, in a full and a chapter build): a zero-size PDF annotation `rdlb-K` at the point
+# alike, in a full and a skip-parts build): a zero-size PDF annotation `rdlb-K` at the point
 # where the \label stands (the engine writes its /Rect in page coordinates) and a line
 # `K page line key` in `<job>.rdlab`, written at shipout (`line`: \inputlineno where the
 # \label ran). `label_marks_read` joins each line with its annotation and with the one
@@ -397,6 +444,36 @@ def label_marks_instrument(src_dir, main, originals):
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(text[:m.start()] + "\\makeatletter\\input{%s}\\makeatother" % LABEL_MACRO_FILE + text[m.start():])
     return True
+
+
+def missing_outputs(src, main):
+    """The files the last engine run wrote in `src` (OUTPUT lines of its -recorder file,
+    <job>.fls; files it wrote elsewhere, such as kpathsea's test file in a texmf tree, are
+    not this build's) that are not there now: [path]; [] without that file."""
+    try:
+        with open(os.path.join(src, os.path.splitext(os.path.basename(main))[0] + ".fls"), encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+    except OSError:
+        return []
+    out = []
+    for line in text.splitlines():
+        if line.startswith("OUTPUT "):
+            name = line[len("OUTPUT "):].strip()
+            path = os.path.normpath(os.path.join(src, name))
+            if os.path.relpath(path, src).startswith(".."):
+                continue
+            if name not in out and not os.path.exists(path):
+                out.append(name)
+    return out
+
+
+def _stamp(path):
+    """What tells a file's versions apart: (inode, size, mtime in ns); None when it is missing."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
 
 
 def labels_empty():
@@ -507,12 +584,26 @@ def aux_bytes(directory):
     return out
 
 
-def full_build_reason(project, source_dir, chapter):
-    """Why a chapter build of `chapter` must be a full build instead, or None: the
-    unit cites keys or references labels the last full build did not resolve
-    (chapter.missing). A changed .bib alone is no reason (rerun_bibliography)."""
+def skip_units(project, source_dir):
+    """The units the build config's "skip" list leaves out (skipparts.configured)."""
+    try:
+        skip = skipparts.configured(source_dir, project["main"], project["build"].get("skip"))
+    except (OSError, ValueError) as error:
+        raise PublishError(str(error))
+    if not skip:
+        raise PublishError("the build config lists no parts to skip (build.skip)")
+    return skip
+
+
+def full_build_reason(project, source_dir, skip):
+    """Why a build without the units `skip` must be a full build instead, or None:
+    there is no full build yet, or the kept units cite keys or reference labels the
+    last full build did not resolve (skipparts.missing). A changed .bib alone is no
+    reason (rerun_bibliography)."""
     full = os.path.join(project["build"]["work_dir"], "src")
-    gaps = chapter_mod.missing(source_dir, project["main"], chapter, outputs=full)
+    if not os.path.isfile(os.path.join(full, os.path.splitext(project["main"])[0] + ".aux")):
+        return "no full build yet"
+    gaps = skipparts.missing(source_dir, project["main"], skipparts.kept(source_dir, project["main"], skip), outputs=full)
     if not (gaps["cites"] or gaps["labels"]):
         return None
     what = ["{} citation{} ({})".format(len(gaps["cites"]), "" if len(gaps["cites"]) == 1 else "s", ", ".join(gaps["cites"][:5]))] if gaps["cites"] else []
@@ -521,7 +612,7 @@ def full_build_reason(project, source_dir, chapter):
 
 
 def rerun_bibliography(directory, main, tool, env):
-    """Run `tool` (chapter.bib_tool) in `directory`, a copy of the full build's
+    """Run `tool` (skipparts.bib_tool) in `directory`, a copy of the full build's
     outputs with the current .bib files, before the engine pass rewrites its .bcf
     or .aux: a fresh .bbl for the full build's citations. -> seconds"""
     if not tool:
@@ -626,7 +717,7 @@ def _write_meta(project, staging, files):
             "grounding": grounding.count(cites)}
 
 
-def build_bundle(project, out_base, do_build=True, chapter=None, comments=None):
+def build_bundle(project, out_base, do_build=True, comments=None, level="normal"):
     """Write a new bundle directory under out_base; -> (directory, manifest).
     `comments`: (threads, blob) for the exact comment positions, or None."""
     latex_root = project["latex_root"]
@@ -636,7 +727,7 @@ def build_bundle(project, out_base, do_build=True, chapter=None, comments=None):
     with _stage(out_base) as (bundle_id, staging):
         build_info = None
         if do_build and project.get("build"):
-            build_info = run_build(project, latex_root, chapter, comments)
+            build_info = run_build(project, latex_root, comments, level=level)
             read_root, pdf, sync = build_info["dir"], build_info["pdf"], build_info["synctex"]
         else:
             read_root, pdf, sync = latex_root, project.get("pdf"), project.get("synctex")
@@ -709,27 +800,39 @@ def build_bundle(project, out_base, do_build=True, chapter=None, comments=None):
         manifest.update(_write_meta(project, staging, [f["path"] for f in files]))
         manifest["build"] = ({"seconds": build_info["seconds"], "peak_rss_mb": build_info["peak_rss_mb"],
                               "commands": build_info["commands"], "passes": build_info["passes"],
-                              "chapter": build_info["chapter"], "marks_dropped": build_info["marks_dropped"]}
+                              "level": build_info["level"], "skipped": build_info["skipped"],
+                              "marks_dropped": build_info["marks_dropped"]}
                              if build_info else None)
         util.write_json(os.path.join(staging, "manifest.json"), manifest)
     return os.path.join(out_base, bundle_id), manifest
 
 
-def read_plan(project, files, read_source):
+def read_plan(project, files, read_source, log=say):
     """The plan tree with every node's place in the bundle's sources (see
     plantree.resolve_sources) and its goal data (goaldata.attach). Reads only."""
     if not (project.get("plan_dir") and os.path.isdir(project["plan_dir"])):
         return {"roots": [], "nodes": {}}
     plan = plantree.resolve_sources(plantree.load(project["plan_dir"]), read_source,
                                     files=files, main=project["main"])
-    goaldata.attach(plan, project["plan_dir"], lambda text: say("warning: " + text))
+    goaldata.attach(plan, project["plan_dir"], lambda text: log("warning: " + text))
     hows = {}
     for node in plan["nodes"].values():
         how = (node.get("source") or {}).get("how", "none")
         hows[how] = hows.get(how, 0) + 1
-    say("plan tree: {} nodes; places by {}".format(
+    log("plan tree: {} nodes; places by {}".format(
         len(plan["nodes"]), ", ".join("{} {}".format(k, v) for k, v in sorted(hows.items())) or "none"))
     return plan
+
+
+def live_plan(project, directory, manifest, log=say):
+    """The plan tree as it is on disk now (its plan files and goal data), placed in the
+    sources of the bundle at `directory` (read_plan): a node whose plan file came after
+    the bundle was published is in it (its editor place is the plan check's, on disk
+    now). Without the project's plan dir on this machine: the bundle's plan.json."""
+    if not (project and project.get("plan_dir") and os.path.isdir(project["plan_dir"])):
+        return util.read_json(os.path.join(directory, "plan.json"), default={"roots": [], "nodes": {}})
+    files = [f["path"] for f in manifest["source"]["files"]]
+    return read_plan(project, files, util.Sources(os.path.join(directory, "source"), files).text, log)
 
 
 def refresh_bundle(project, data_dir):
@@ -795,17 +898,17 @@ def build_lock_path(data_dir):
     return os.path.join(data_dir, "builds", ".build.lock")
 
 
-def publish(project, data_dir, do_build=True, plan_only=False, to=None, remote_command=None, chapter=None):
+def publish(project, data_dir, do_build=True, plan_only=False, to=None, remote_command=None, level="normal"):
     """The whole publish step for a project (a dict from config.Config.project),
     under the build lock. `to` is None for this machine's data directory, or
     "host:/path/to/data" to send the bundle to another machine with rsync and
-    activate it there over ssh."""
+    activate it there over ssh. `level`: the compile level (run_build, LEVELS)."""
     with util.file_lock(build_lock_path(data_dir)):
         if plan_only:
             directory, manifest = refresh_bundle(project, data_dir)
             activate(data_dir, project["id"], manifest["bundle_id"])
             return directory, manifest
-        return _publish(project, data_dir, do_build, to, remote_command, chapter)
+        return _publish(project, data_dir, do_build, to, remote_command, level)
 
 
 def _comments(data_dir, project_id):
@@ -814,7 +917,7 @@ def _comments(data_dir, project_id):
     return st.threads(), st.blob
 
 
-def _publish(project, data_dir, do_build, to, remote_command, chapter=None):
+def _publish(project, data_dir, do_build, to, remote_command, level="normal"):
     project_id = project["id"]
 
     source_repo = git_info(project["latex_root"]).get("toplevel")
@@ -822,7 +925,7 @@ def _publish(project, data_dir, do_build, to, remote_command, chapter=None):
     if to:
         host, _, remote_data = to.rpartition(":")
         stage = os.path.join(data_dir, "outgoing", util.safe_name(project_id))
-        directory, manifest = build_bundle(project, stage, do_build, chapter, _comments(data_dir, project_id))
+        directory, manifest = build_bundle(project, stage, do_build, _comments(data_dir, project_id), level)
         target = "{}/bundles/{}/{}/".format(remote_data.rstrip("/"), util.safe_name(project_id), manifest["bundle_id"])
         dest = (host + ":" if host else "") + target
         shell = (["ssh", host] if host else ["sh", "-c"])
@@ -837,7 +940,7 @@ def _publish(project, data_dir, do_build, to, remote_command, chapter=None):
         prune(stage, manifest["bundle_id"])
         return directory, manifest
 
-    directory, manifest = build_bundle(project, bundles_dir(data_dir, project_id), do_build, chapter,
-                                       _comments(data_dir, project_id))
+    directory, manifest = build_bundle(project, bundles_dir(data_dir, project_id), do_build,
+                                       _comments(data_dir, project_id), level)
     activate(data_dir, project_id, manifest["bundle_id"], source_repo=source_repo)
     return directory, manifest

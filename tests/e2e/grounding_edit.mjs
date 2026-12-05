@@ -73,6 +73,7 @@ export async function checkEditKeepsIcons(page, file, key, check) {
   const xsel = `.CodeMirror .gr-mark[data-key="x${key}"]`;
   const xstate = () => page.evaluate((sel) => { const el = document.querySelector(sel); return el && { shown: !!el.offsetParent, state: el.dataset.state }; }, xsel);
   await typeAt(where.line, where.brace + 1, 'x');
+  await page.waitForSelector(xsel, { timeout: 2000 }).catch(() => {});   // the server's answer (grounding/unsaved)
   const grey = await xstate();
   const greyOld = await state();
   await page.waitForTimeout(400);
@@ -214,7 +215,19 @@ export async function checkLocalCites(page, file, key, real, check) {
     .filter((m) => m.type === 'bookmark' && m.replacedWith && m.replacedWith.dataset.key === k)
     .map((m) => { const p = m.find(), d = m.replacedWith.dataset;
       return { state: d.state, verdict: d.verdict, unsaved: d.unsaved, line: p.line, ch: p.ch, shown: !!m.replacedWith.offsetParent }; }), k);
-  const frame = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => r())));
+  // the server's answer for the unsaved text (grounding/unsaved, ASK ms after the last key)
+  const answered = (k, n = 1) => page.waitForFunction(([k, n]) => window.reviewDesk.cm.getAllMarks()
+    .filter((m) => m.type === 'bookmark' && m.replacedWith && m.replacedWith.dataset.key === k).length === n, [k, n], { timeout: 2000 }).catch(() => {});
+  // the time from the last keystroke to the icon of key k in the editor (ms, in the page)
+  const watchIcon = (k) => page.evaluate((k) => {
+    const t = window.__grT = { key: 0, icon: 0 };
+    const onKey = () => { t.key = performance.now(); };
+    document.addEventListener('keydown', onKey, true);
+    const obs = new MutationObserver(() => {
+      if (document.querySelector(`.CodeMirror .gr-mark[data-key="${k}"]`)) { t.icon = performance.now(); obs.disconnect(); document.removeEventListener('keydown', onKey, true); }
+    });
+    obs.observe(document.querySelector('.CodeMirror'), { childList: true, subtree: true });
+  }, k);
   const typeAt = async (line, ch, text) => {
     await page.evaluate(([line, ch]) => { const { cm } = window.reviewDesk; cm.setCursor({ line, ch }); cm.focus(); }, [line, ch]);
     await page.keyboard.type(text);
@@ -243,8 +256,13 @@ export async function checkLocalCites(page, file, key, real, check) {
 
   // (a) \cite{todo} typed: the placeholder icon right after it, no save; its popover asks to save first
   const todo = ' \\cite{todo}';
+  await watchIcon('todo');
   await typeAt(where.away, where.end, todo);
-  await frame();
+  await answered('todo');
+  const delay = await page.evaluate(() => (window.__grT.icon ? Math.round(window.__grT.icon - window.__grT.key) : null));
+  console.log(`grounding local: keystroke to icon ${delay} ms`);
+  check('grounding local: the icon of a typed \\cite appears well under 300 ms after the last keystroke (the server\'s answer)',
+    delay !== null && delay < 300, `${delay} ms`);
   const a = await icons('todo');
   const pop = await page.evaluate(() => {
     const el = document.querySelector('.CodeMirror .gr-mark[data-key="todo"]');
@@ -265,9 +283,11 @@ export async function checkLocalCites(page, file, key, real, check) {
   // (c) a key added to the record's \cite: an icon for it after that \cite, the record's verdict kept; the key deleted: gone
   const added = ',' + real;
   await typeAt(where.line, where.ch - 1, added);
-  await frame();
+  await answered(real);
   const c = await icons(real), cOwn = await icons(key);
   await removeAt(where.line, where.ch - 1, added.length);
+  await answered(real, 0);
+  await page.waitForFunction((k) => !!document.querySelector(`.CodeMirror .gr-mark[data-key="${k}"][data-state="checked"]`), key, { timeout: 2000 }).catch(() => {});
   const c2 = await icons(real), c2Own = await icons(key);
   check('grounding local (c): a key added to an existing \\cite gets its own icon after it and the other key keeps its own; the key deleted, its icon goes and the verdict is back',
     c.length === 1 && c[0].state === 'unchecked' && c[0].unsaved === 'true' && c[0].line === where.line && c[0].ch === where.ch + added.length &&
@@ -277,7 +297,7 @@ export async function checkLocalCites(page, file, key, real, check) {
   // (d) \cite{<real key>} typed: "not checked" at once; saved: the server's icon at the same place, well before the poll
   const cite = ` \\cite{${real}}`;
   await typeAt(where.away, where.end, cite);
-  await frame();
+  await answered(real);
   const d = await icons(real);
   await page.evaluate((k) => {
     window.__grLocal = [];

@@ -1,4 +1,6 @@
+import contextlib
 import gzip
+import io
 import json
 import os
 import shutil
@@ -12,6 +14,8 @@ from tests import helpers
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEX_BIN = helpers.tex_bin()
+# the example paper without these parts: only its introduction (level "skip")
+SKIP = ["sections/method.tex", "sections/related.tex"]
 
 
 def tex_path():
@@ -84,7 +88,7 @@ class BuildTest(unittest.TestCase):
             with open(os.path.join(directory, "manifest.json")) as handle:
                 self.assertEqual(json.load(handle)["bundle_id"], manifest["bundle_id"])
 
-    def test_comment_marks_in_full_and_chapter_builds(self):
+    def test_comment_marks_in_full_and_skip_parts_builds(self):
         from reviewdesk import anchor, commentmarks
         with tempfile.TemporaryDirectory() as tmp:
             root = os.path.join(ROOT, "examples", "paper")
@@ -98,14 +102,14 @@ class BuildTest(unittest.TestCase):
                                                                       "base": base, "start": text.index("a^2"), "end": text.index("a^2") + 3}}]
             project = {"id": "paper", "title": "Paper", "main": "main.tex", "latex_root": root,
                        "build": {"work_dir": os.path.join(tmp, "build"), "commands": "auto", "engine": "pdflatex",
-                                 "path": [TEX_BIN], "env": {}}}
-            for chapter in (None, "sections/intro.tex"):
+                                 "path": [TEX_BIN], "env": {}, "skip": SKIP}}
+            for level in ("normal", "skip"):
                 directory, manifest = bundle.build_bundle(project, os.path.join(tmp, "out"), comments=(threads, {base: text}.get),
-                                                          chapter=chapter)
-                self.assertEqual(manifest["build"]["chapter"], chapter)
+                                                          level=level)
+                self.assertEqual((manifest["build"]["level"], manifest["build"]["skipped"]), (level, SKIP if level == "skip" else None))
                 self.assertIsNone(manifest["build"]["marks_dropped"])
                 data = commentmarks.load(os.path.join(directory, "commentmarks.json"))
-                self.assertEqual(list(data["marks"]), ["c-1"], chapter)
+                self.assertEqual(list(data["marks"]), ["c-1"], level)
                 self.assertEqual([(s["id"], s["reason"]) for s in data["skipped"]], [("c-2", "in math")])
                 mark = data["marks"]["c-1"]
                 self.assertEqual((mark["page"], mark["base"], mark["start"]), (1, base, start))
@@ -115,26 +119,26 @@ class BuildTest(unittest.TestCase):
                 with open(os.path.join(directory, "source", "main.tex")) as handle:
                     self.assertNotIn("rdpins", handle.read())
 
-    def test_label_places_in_full_and_chapter_builds(self):
+    def test_label_places_in_full_and_skip_parts_builds(self):
         """labels.json: a lone \\label line gets the label's exact place from the build,
-        between its heading and the text after it, in a full and a chapter build."""
+        between its heading and the text after it, in a full and a skip-parts build."""
         with tempfile.TemporaryDirectory() as tmp:
             project = {"id": "paper", "title": "Paper", "main": "main.tex", "latex_root": os.path.join(ROOT, "examples", "paper"),
                        "build": {"work_dir": os.path.join(tmp, "build"), "commands": "auto", "engine": "pdflatex",
-                                 "path": [TEX_BIN], "env": {}}}
-            for chapter in (None, "sections/intro.tex"):
-                directory, _ = bundle.build_bundle(project, os.path.join(tmp, "out"), chapter=chapter)
+                                 "path": [TEX_BIN], "env": {}, "skip": SKIP}}
+            for level in ("normal", "skip"):
+                directory, _ = bundle.build_bundle(project, os.path.join(tmp, "out"), level=level)
                 with open(os.path.join(directory, "labels.json")) as handle:
                     labels = {e["key"]: e for e in json.load(handle)["labels"]}
                 with gzip.open(os.path.join(directory, "synctex.json.gz")) as handle:
                     index = synctex.Index(json.load(handle))
                 intro = labels["sec:intro"]
-                self.assertEqual((intro["file"], intro["line"], intro["col"], intro["page"]), ("sections/intro.tex", 2, 0, 1), chapter)
+                self.assertEqual((intro["file"], intro["line"], intro["col"], intro["page"]), ("sections/intro.tex", 2, 0, 1), level)
                 self.assertEqual(index.forward("sections/intro.tex", 2), [])   # the line typesets nothing
                 heading, text = index.forward("sections/intro.tex", 1)[-1], index.forward("sections/intro.tex", 3)[0]
                 self.assertTrue(heading["y"] + heading["h"] <= intro["y"] <= text["y"], (heading, intro, text))
                 self.assertAlmostEqual(intro["x"], text["x"], delta=0.5)
-                if chapter:   # not in this PDF: no place
+                if level == "skip":   # not in this PDF: no place
                     self.assertNotIn("page", labels["sec:method"])
                     self.assertIn("did not typeset", labels["sec:method"]["why"])
                 else:
@@ -193,6 +197,101 @@ class BuildTest(unittest.TestCase):
             self.assertIn(b"Some words on a line.", subprocess.run(["pdftotext", pdf, "-"], stdout=subprocess.PIPE).stdout)
             with open(os.path.join(tmp, "build", "src", "main.tex")) as handle:
                 self.assertEqual(handle.read(), text)   # built from the file as it is
+
+    def test_skip_level_leaves_out_the_listed_part_and_its_labels_still_resolve(self):
+        """level skip: the part the build config lists is not typeset, the rest is as in a
+        normal build (figures drawn), and references into the skipped part resolve from the
+        last full build; the bundle's sources are the project's."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "project")
+            env = dict(os.environ, PATH=tex_path())
+            helpers.write(os.path.join(root, "fig.tex"), "\\documentclass{article}\\begin{document}FIGWORDONE\\end{document}\n")
+            subprocess.run(["pdflatex", "-interaction=nonstopmode", "fig.tex"], cwd=root, env=env, stdout=subprocess.DEVNULL, check=True)
+            for ext in (".tex", ".aux", ".log"):
+                os.unlink(os.path.join(root, "fig" + ext))
+            helpers.write(os.path.join(root, "main.tex"), "\\documentclass{article}\n\\usepackage{graphicx}\n"
+                          "\\begin{document}\n\\input{sec/a}\n\\input{sec/z}\n\\end{document}\n")
+            helpers.write(os.path.join(root, "sec", "z.tex"), "\\newpage\\section{Z}\\label{s:z}\nZEDWORD, back to \\ref{s:a}.\n")
+            helpers.write(os.path.join(root, "sec", "a.tex"), "\\section{A}\\label{s:a}\nSee \\ref{s:b}.\n"
+                          "\\includegraphics[width=3cm]{fig.pdf}\n\\section{B}\\label{s:b}\nEnd, then Section~\\ref{s:z}.\n")
+            project = {"id": "p", "title": "P", "main": "main.tex", "latex_root": root,
+                       "build": {"work_dir": os.path.join(tmp, "build"), "commands": "auto", "engine": "pdflatex",
+                                 "path": [TEX_BIN], "env": {}, "skip": ["sec/z.tex"]}}
+            seen = {}
+            for level in bundle.LEVELS:
+                directory, manifest = bundle.build_bundle(project, os.path.join(tmp, "out"), level=level)
+                self.assertEqual((manifest["build"]["level"], manifest["build"]["skipped"]),
+                                 (level, ["sec/z.tex"] if level == "skip" else None))
+                text = subprocess.run(["pdftotext", os.path.join(directory, "document.pdf"), "-"], stdout=subprocess.PIPE).stdout
+                seen[level] = (manifest["pdf"]["pages"], b"FIGWORDONE" in text, b"ZEDWORD" in text, b"Section 3" in text, b"??" in text)
+                with open(os.path.join(directory, "source", "main.tex")) as handle:
+                    self.assertNotIn("skipped", handle.read())   # the bundle's sources are the project's
+            self.assertEqual(seen["normal"], (2, True, True, True, False))
+            self.assertEqual(seen["skip"], (1, True, False, True, False))   # without Z; its number from the full build
+
+    def test_an_unchanged_tree_reuses_the_last_pdf(self):
+        """No forced latexmk run (no -g): a build of an unchanged tree runs no engine pass and its
+        bundle is the last build's PDF and SyncTeX; an edit builds again."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "project")
+            shutil.copytree(os.path.join(ROOT, "examples", "paper"), root)
+            project = {"id": "paper", "title": "Paper", "main": "main.tex", "latex_root": root,
+                       "build": {"work_dir": os.path.join(tmp, "build"), "commands": "auto", "engine": "pdflatex",
+                                 "path": [TEX_BIN], "env": {}}}
+            log = os.path.join(tmp, "build", "build.log")
+            def build():
+                directory, manifest = bundle.build_bundle(project, os.path.join(tmp, "out"))
+                with open(log, encoding="utf-8", errors="replace") as handle:
+                    said = handle.read()
+                marks = {}
+                for name in ("citemarks.json", "linemarks.json", "labels.json"):
+                    with open(os.path.join(directory, name)) as handle:
+                        marks[name] = handle.read()
+                return manifest, said, marks
+            first, said, marks = build()
+            self.assertIn("Running 'pdflatex", said)
+            self.assertIn('"page"', marks["citemarks.json"])
+            again, said, marks_again = build()
+            self.assertNotIn("Running 'pdflatex", said)
+            self.assertIn("up-to-date", said)
+            self.assertEqual(again["pdf"]["sha256"], first["pdf"]["sha256"])
+            self.assertEqual(again["synctex"], first["synctex"])
+            self.assertEqual(marks_again, marks)   # the marks of that PDF, kept beside it
+            os.unlink(os.path.join(tmp, "build", "src", "main.rdcite"))   # an output of that run gone
+            forced, said, marks_forced = build()
+            self.assertIn("Running 'pdflatex", said)
+            self.assertEqual(marks_forced, marks)
+            with open(os.path.join(root, "sections", "intro.tex"), "a") as handle:
+                handle.write("\nOne more sentence.\n")
+            edited, said, _ = build()
+            self.assertIn("Running 'pdflatex", said)
+            self.assertNotEqual(edited["pdf"]["sha256"], first["pdf"]["sha256"])
+
+    def test_missing_outputs_are_the_last_runs_files_in_the_build_directory_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            helpers.write(os.path.join(tmp, "main.pdf"), "%PDF")
+            helpers.write(os.path.join(tmp, "main.fls"), "PWD {0}\nINPUT main.tex\nOUTPUT main.pdf\nOUTPUT main.rdcite\n"
+                          "OUTPUT {0}/main.rdlin\nOUTPUT /elsewhere/texmf-var/m_t_x_t_e_s_t.tmp\n".format(tmp))
+            self.assertEqual(bundle.missing_outputs(tmp, "main.tex"), ["main.rdcite", tmp + "/main.rdlin"])
+            self.assertEqual(bundle.missing_outputs(tmp, "other.tex"), [])   # no recorder file
+
+    def test_an_unchanged_tree_after_a_tex_error_shows_the_error_again(self):
+        """latexmk only repeats that its last run failed when no input changed: forced once
+        (-g), so the build's log has the error and the PDF is this build's."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "project")
+            helpers.write(os.path.join(root, "main.tex"), "\\documentclass{article}\\begin{document}Hi \\undefinedmacro\\end{document}\n")
+            project = {"id": "p", "title": "P", "main": "main.tex", "latex_root": root,
+                       "build": {"work_dir": os.path.join(tmp, "build"), "commands": "auto", "engine": "pdflatex",
+                                 "path": [TEX_BIN], "env": {}, "marks": False}}
+            log = os.path.join(tmp, "build", "build.log")
+            for _ in range(2):
+                said = io.StringIO()
+                with contextlib.redirect_stderr(said):
+                    bundle.build_bundle(project, os.path.join(tmp, "out"))
+                with open(log, encoding="utf-8", errors="replace") as handle:
+                    self.assertIn("! Undefined control sequence.", handle.read())
+            self.assertIn("running it again (-g)", said.getvalue())
 
 
 if __name__ == "__main__":

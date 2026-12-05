@@ -68,8 +68,10 @@ human-in-the-loop items and citation checks drawn on both. It runs on
   each citation, from `cited_papers/grounding.json`
   ([format](docs/grounding-format.md)); hovering shows the claim, the quote
   from the cited paper with its page, and a **Redo check** button.
-- **Compile chapter** (fast engine passes for the open file's chapter, until
-  its labels settle) and a full **Compile**.
+- **Compile**, at the level chosen in the settings: everything, figures as
+  boxes, or (when the build config lists parts in `skip`) figures as boxes
+  without those parts, in engine passes until the labels settle. An unchanged
+  tree reuses the last PDF.
 - **Live reload**: a file or a grounding record changed on disk shows in the
   page within seconds, without a reload.
 
@@ -164,7 +166,7 @@ python3 tests/thesis_check.py --config review-desk.local.json --project thesis \
 project's PDF. In a scratch directory (it writes nowhere else, and waits while
 the live desk builds) it builds the project with marks (a comment at every word
 of the chapter too) and without any (`"marks": false`), each as a full build
-and as a chapter build, and compares every word box of every page (pdftotext
+and at the level that skips the build config's `skip` parts, and compares every word box of every page (pdftotext
 `-bbox`, 0.01 pt), the `.toc` and `.out` files and the PDF outline. It prints
 the marks placed, the build seconds and the PDF sizes, and PASS (exit 0) only
 when all four builds succeeded with their marks and everything is identical.
@@ -172,7 +174,7 @@ when all four builds succeeded with their marks and everything is identical.
 The tests that run TeX use the bin directory in `$REVIEW_DESK_TEX` when it is
 set, else the `pdflatex` on `PATH`, and skip when there is neither
 (`REVIEW_DESK_TEX=/path/to/texlive/bin/x86_64-linux python3 -m unittest ...`).
-The real `biber` build of a chapter's bibliography is slow and runs only with
+The real `biber` rerun of a skip-parts build's bibliography is slow and runs only with
 `REVIEW_DESK_SLOW_TESTS=1`; otherwise it is skipped with that reason.
 
 The unit tests cover the SyncTeX parser and both lookup directions (and that

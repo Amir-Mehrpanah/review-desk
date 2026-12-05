@@ -3,8 +3,8 @@
 
 Builds the project twice in a scratch directory, with the desk's marks (citation,
 comment, word and line marks; a comment at every word's end of the chapter) and
-without any (the build's "marks": false), each as a full build and then as a chapter
-build, and compares the two builds of each kind:
+without any (the build's "marks": false), each as a full build and then as a build at
+the level that skips the parts the build config lists in "skip", and compares the two builds of each kind:
 
 - every word box of every page (pdftotext -bbox): the same words, each corner
   within 0.01 pt;
@@ -120,14 +120,14 @@ def compare_words(a, b):
     return len(diffs), diffs[:5], sum(map(len, pa))
 
 
-def build(project, out, chapter, comments):
+def build(project, out, level, comments):
     """One build into a new bundle under `out`. -> (manifest, bundle dir, build dir, error or None)."""
     try:
-        directory, manifest = bundle.build_bundle(project, out, chapter=chapter, comments=comments)
+        directory, manifest = bundle.build_bundle(project, out, comments=comments, level=level)
     except Exception as error:   # the check reports any failure of the build
         return None, None, None, "{}: {}".format(type(error).__name__, error)
     work = project["build"]["work_dir"]
-    built = os.path.join(work, "chapter-src" if manifest["build"]["chapter"] else "src")
+    built = os.path.join(work, "skip-src" if manifest["build"]["skipped"] else "src")
     stem = os.path.splitext(os.path.basename(project["main"]))[0]
     error = bundle.first_tex_error(os.path.join(built, stem + ".log"))
     if manifest["build"].get("marks_dropped"):
@@ -152,7 +152,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True, help="a desk config with the project")
     parser.add_argument("--project", required=True)
-    parser.add_argument("--chapter", required=True, help="the file of the chapter build (a top-level \\input)")
+    parser.add_argument("--chapter", required=True, help="a file the skip level keeps: a comment at every word's end of it")
     parser.add_argument("--scratch", required=True, help="the directory the check writes to (emptied first)")
     parser.add_argument("--desk-builds", default=os.path.expanduser("~/review-desk/var/build"),
                         help="the live desk's build directory: wait while a TeX run works there")
@@ -172,10 +172,10 @@ def main():
     for variant in ("marked", "unmarked"):
         project = dict(base, build=dict(base["build"], work_dir=os.path.join(scratch, variant, "build"),
                                         marks=variant == "marked"))
-        for kind, chapter in (("full", None), ("chapter", args.chapter)):
+        for kind, level in (("full", "normal"), ("skip", "skip")):
             wait_for_desk(args.desk_builds)
             print("building {} {} ...".format(kind, variant), flush=True)
-            manifest, directory, built, error = build(project, os.path.join(scratch, variant, "out"), chapter,
+            manifest, directory, built, error = build(project, os.path.join(scratch, variant, "out"), level,
                                                       comments if variant == "marked" else None)
             keep = os.path.join(scratch, "result", kind, variant)
             os.makedirs(keep)
@@ -185,13 +185,13 @@ def main():
                 for ext in (".toc", ".out"):
                     if os.path.isfile(os.path.join(built, stem + ext)):
                         shutil.copyfile(os.path.join(built, stem + ext), os.path.join(keep, stem + ext))
-                if manifest["build"]["chapter"] != chapter:
-                    error = error or "the chapter build ran as a full build"
+                if manifest["build"]["level"] != level:
+                    error = error or "the skip-parts build ran as a full build"
             results[(kind, variant)] = {"manifest": manifest, "dir": directory, "keep": keep, "error": error}
             if error:
                 ok = False
 
-    for kind in ("full", "chapter"):
+    for kind in ("full", "skip"):
         m, u = results[(kind, "marked")], results[(kind, "unmarked")]
         print("{} build:".format(kind))
         for variant, r in (("marked", m), ("unmarked", u)):

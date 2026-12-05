@@ -1,3 +1,4 @@
+import gzip
 import json
 import os
 import tempfile
@@ -5,7 +6,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from reviewdesk import anchor, server, store
+from reviewdesk import anchor, bundle, grounding, server, store, synctex
 from tests import helpers
 from tests.helpers import Client
 
@@ -380,6 +381,63 @@ class ServerTest(unittest.TestCase):
                                                               "how": "label"})
         self.assertEqual(client.call("/api/p/demo/hitl")[1]["items"][0]["refs"], [{"file": "sec/intro.tex", "lines": [[3, 3]]}])
         self.assertEqual(client.call("/api/p/demo/synctex")[1]["pages"], [])
+
+
+class PageAsksTest(unittest.TestCase):
+    """The page applies no rule of its own: it asks the server (grounding/unsaved for the
+    editor's unsaved text, synctex/lines and synctex/inverse for SyncTeX lookups)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.project, self.data, self.top = helpers.make_project(self.tmp.name)
+        cfg = helpers.make_config(self.tmp.name, {"demo": {k: v for k, v in self.project.items() if k != "id"}}, self.data)
+        helpers.publish(self.project, self.data)
+        self.server, self.base = server.start_in_thread(self.data, config=cfg)
+        self.client = Client(self.base)
+        self.client.login("Ann Lee")
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def test_unsaved_text_gets_the_servers_icon_states(self):
+        text = "First~\\cite{knuth84,todo-a} words.\n% \\cite{off}\nSecond \\citet{zz}.\n"
+        marks = [{"key": "knuth84", "key_index": 0, "cite": ["\\cite{knuth84}", "\\cite{knuth84,todo-a}"],
+                  "claims": [["First words.", "First  words."]]},
+                 {"key": "old", "key_index": 0, "cite": ["\\citet{old}", "\\citet{zz}"], "claims": []},
+                 {"key": "k", "key_index": 0, "cite": ["\\cite{k}", "\\cite{todo}"], "claims": []},
+                 {"key": "c", "key_index": 0, "cite": ["\\cite{c}", "\\cite{c}"], "claims": [["Old claim.", "New claim."]]}]
+        body = {"path": "sec/intro.tex", "text": text, "marks": marks}
+        status, out, _ = self.client.call("/api/p/demo/grounding/unsaved", body)
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out, grounding.unsaved("sec/intro.tex", text, marks))   # the same function as for the disk
+        self.assertEqual([(m["state"], m["key"], m["previous"]) for m in out["marks"]],
+                         [(None, "knuth84", False), ("unchecked", "zz", False), ("placeholder", "todo", False),
+                          ("unchecked", "c", True)])
+        self.assertEqual([(c["line"], c["from"], c["ch"], c["key_index"], c["key"], c["state"]) for c in out["cites"]],
+                         [(1, 6, 27, 0, "knuth84", "unchecked"), (1, 6, 27, 1, "todo-a", "placeholder"),
+                          (3, 7, 17, 0, "zz", "unchecked")])
+        self.assertEqual(self.client.call("/api/p/demo/grounding/unsaved", dict(body, path="nope.tex"))[0], 404)
+        self.assertEqual(self.client.call("/api/p/demo/grounding/unsaved", dict(body, text=None))[0], 400)
+        self.assertEqual(self.client.call("/api/p/demo/grounding/unsaved", dict(body, marks=[{"key": "x"}]))[0], 400)
+        self.assertEqual(Client(self.base).call("/api/p/demo/grounding/unsaved", body)[0], 401)
+
+    def test_synctex_lookups_are_the_servers(self):
+        directory, _ = bundle.current_bundle(self.data, "demo")
+        data = synctex.parse(os.path.join(os.path.dirname(__file__), "fixtures", "sample.synctex"))
+        with gzip.open(os.path.join(directory, "synctex.json.gz"), "wt") as handle:
+            json.dump(data, handle)
+        index = synctex.Index(data)
+        status, raw, headers = self.client.call("/api/p/demo/synctex/lines")
+        self.assertEqual((status, headers["Content-Encoding"]), (200, "gzip"))
+        lines = json.loads(gzip.decompress(raw))["lines"]
+        self.assertEqual(lines, json.loads(json.dumps(index.lines())))
+        hit = self.client.call("/api/p/demo/synctex/inverse?page=1&x=73&y=95")[1]
+        self.assertEqual(hit, {"hit": {"file": "sec/a.tex", "line": 3}})
+        self.assertEqual(self.client.call("/api/p/demo/synctex/inverse?page=1&x=100&y=300")[1], {"hit": None})
+        self.assertEqual(self.client.call("/api/p/demo/synctex/inverse?page=1")[0], 400)
+        self.assertEqual(Client(self.base).call("/api/p/demo/synctex/lines")[0], 401)
 
 
 class LiveGroundingTest(unittest.TestCase):

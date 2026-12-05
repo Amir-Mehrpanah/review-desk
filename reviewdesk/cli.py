@@ -64,23 +64,12 @@ def _projects(cfg, name=None):
 
 
 # ---- publish / serve ---------------------------------------------------------
-def _chapter(project, name):
-    """--chapter FILE: the top-level part of the main file that holds FILE (chapter.py)."""
-    if not name:
-        return None
-    from . import chapter
-    unit = chapter.unit_of(project["latex_root"], project["main"], name)
-    if not unit:
-        raise SystemExit("--chapter {}: not part of any top-level \\input of {}".format(name, project["main"]))
-    return unit
-
-
 def cmd_publish(args):
     cfg = _config(args)
     directory, manifest = bundle.publish(cfg.project(args.project), cfg.data_dir, do_build=not args.no_build,
                                          plan_only=args.plan_only,
                                          to=args.to, remote_command=args.remote_command,
-                                         chapter=_chapter(cfg.project(args.project), args.chapter))
+                                         level=args.level)
     print("bundle {} at {}".format(manifest["bundle_id"], directory))
     print("  pdf: {} pages, {:.1f} MB".format(manifest["pdf"]["pages"], manifest["pdf"]["bytes"] / 1e6))
     sync = manifest["synctex"]
@@ -181,7 +170,11 @@ def _context(cfg, project, entry):
     out = {"project": project, "thread": thread, "asked": entry}
     directory, manifest = bundle.current_bundle(cfg.data_dir, project)
     target = thread["anchor"]
-    plan = util.read_json(os.path.join(directory, "plan.json"), default={"nodes": {}}) if directory else {"nodes": {}}
+    try:   # the plan on disk now (bundle.live_plan), as the page shows it
+        project_entry = cfg.project(project)
+    except config.ConfigError:
+        project_entry = None
+    plan = bundle.live_plan(project_entry, directory, manifest, log=lambda text: None) if directory else {"nodes": {}}
     nodes = []
     if target["type"] == "source" and directory:
         try:
@@ -504,8 +497,9 @@ def build_parser():
     p.add_argument("--plan-only", action="store_true", help="reread only the plan tree and the hitl file; keep PDF and sources")
     p.add_argument("--to", metavar="HOST:DATA_DIR", help="send the bundle to another machine's data directory (rsync, ssh)")
     p.add_argument("--remote-command", help="the review-desk command on that machine (default: review-desk)")
-    p.add_argument("--chapter", metavar="FILE", help="build only the top-level part of the document holding FILE "
-                   "(engine passes until its labels settle, references from the last full build)")
+    p.add_argument("--level", choices=bundle.LEVELS, default="normal",
+                   help="skip: without the top-level parts the build config lists in \"skip\" "
+                   "(references to them from the last full build)")
     p.set_defaults(func=cmd_publish)
 
     p = sub.add_parser("activate", help="serve a bundle already in the data directory (used by publish --to)")

@@ -26,14 +26,14 @@ LAUNCHER = os.path.join(ROOT, "review-desk")
 TAIL_LINES = 40
 KEEP_LOGS = 10
 ERROR_LINE = re.compile(r"^(! .*|.*:\d+: .*|.*(?:Error|error):.*)$")
-# bundle.run_build's line when a chapter build turns into a full one
-FULL_INSTEAD = re.compile(r"^publish: chapter build: (.*); running the full build instead$", re.M)
+# bundle.run_build's line when a skip-parts build turns into a full one
+FULL_INSTEAD = re.compile(r"^publish: skipping parts: (.*); running the full build instead$", re.M)
 # bundle.run_build's line when the build with marks failed and runs again without them
 MARKS_DROPPED = re.compile(r"^publish: marks dropped: (.*); building again without marks$", re.M)
 
 
 def full_build_reason(path, line=FULL_INSTEAD):
-    """Why a chapter build became a full build, from its publish log; None if it did
+    """Why a skip-parts build became a full build, from its publish log; None if it did
     not. `line`: MARKS_DROPPED for why the marks were dropped."""
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
@@ -124,30 +124,43 @@ class Builds:
             if build and build.get("state") == "running":     # the server stopped during that build
                 build = dict(build, state="interrupted", message="the server stopped during this build")
         other = running if running and running["project"] != project else None
-        if build and build.get("state") == "running" and build.get("chapter") and not build.get("full_build"):
+        if build and build.get("state") == "running" and build.get("level") == "skip" and not build.get("full_build"):
             # the fallback is the publish log's first lines: shown while the long build runs
             reason = full_build_reason(os.path.join(self._dir(project), build["log"]))
             if reason:
                 build["full_build"] = reason
-        return {"build": self.view(build), "other": self.view(other), "can_build": self.can_build(project)}
+        return dict({"build": self.view(build), "other": self.view(other), "can_build": self.can_build(project)},
+                    **self.skip(project))
 
-    def unit(self, project, name):
-        """The top-level part of the main file holding source file `name` (chapter.py)."""
-        from . import chapter
-        entry = self._project(project)
+    def skip(self, project):
+        """The parts the project's level "skip" leaves out (skipparts.configured):
+        {"skip": [unit], "faster": {level: percent}} ([] when it lists none: the page offers
+        no such level), with "skip_error" when the list names a file that is no top-level part."""
+        from . import skipparts
         try:
-            unit = chapter.unit_of(entry["latex_root"], entry["main"], name)
-        except OSError as error:
-            raise BuildError(500, str(error))
-        if not unit:
-            raise BuildError(400, "{} is not inside a top-level \\input of {}; compile the whole document".format(
-                name, entry["main"]))
-        return unit
+            entry = self._project(project)
+        except BuildError:
+            return {"skip": [], "faster": {}}
+        # "faster": the measured gain of each level over a normal build, in percent, as the
+        # project's build config records it (config.py); the page shows it beside the level
+        faster = {k: v for k, v in (entry["build"].get("faster") or {}).items()
+                  if k in bundle.LEVELS and isinstance(v, (int, float)) and v > 0}
+        try:
+            return {"skip": skipparts.configured(entry["latex_root"], entry["main"], entry["build"].get("skip")),
+                    "faster": faster}
+        except (OSError, ValueError) as error:
+            return {"skip": [], "skip_error": str(error), "faster": faster}
 
-    def start(self, project, user, chapter=None):
-        """Start a build (with `chapter`: only that top-level part, chapter.py), or
-        return the one in progress. -> (status, started)"""
+    def start(self, project, user, level="normal"):
+        """Start a build at compile `level` (bundle.LEVELS, bundle.run_build), or return the
+        one in progress. -> (status, started)"""
         entry = self._project(project)
+        if level not in bundle.LEVELS:
+            raise BuildError(400, "unknown compile level {!r}; one of {}".format(level, ", ".join(bundle.LEVELS)))
+        if level == "skip":
+            skip = self.skip(project)
+            if not skip["skip"]:
+                raise BuildError(400, skip.get("skip_error") or "the build config of '{}' lists no parts to skip".format(project))
         with self.lock:
             if self.running:
                 return self.view(self.running), False
@@ -158,11 +171,11 @@ class Builds:
             build_id = util.new_id("b")
             log_path = os.path.join(directory, build_id + ".log")
             command = [sys.executable, LAUNCHER, "--config", os.path.abspath(self.config.path), "--data", self.data_dir,
-                       "publish", project] + (["--chapter", chapter] if chapter else [])
+                       "publish", project, "--level", level]
             with open(log_path, "wb") as log:
                 proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                         cwd=ROOT, start_new_session=True)
-            status = {"id": build_id, "project": project, "chapter": chapter, "state": "running", "user": user.name, "user_id": user.id,
+            status = {"id": build_id, "project": project, "level": level, "state": "running", "user": user.name, "user_id": user.id,
                       "started": util.now(), "started_at": time.time(), "log": os.path.basename(log_path),
                       "build_log": os.path.join(entry["build"]["work_dir"], "build.log"), "_proc": proc}
             self.running = status
@@ -179,7 +192,7 @@ class Builds:
         current = bundle.current_bundle(self.data_dir, status["project"])[1]
         done["bundle"] = current["bundle_id"] if current else None
         done["latex_errors"] = latex_errors(status["build_log"])
-        if status.get("chapter"):
+        if status.get("level") == "skip":
             done["full_build"] = full_build_reason(log_path)
         done["marks_dropped"] = full_build_reason(log_path, MARKS_DROPPED)
         if code != 0:

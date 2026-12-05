@@ -119,6 +119,14 @@ class ScanTest(unittest.TestCase):
         # a main file's preamble is no prose
         self.assertEqual(planmarks.scan("\\documentclass{book}\nPre.\n\\begin{document}\nText.\n\\end{document}\n", True)[0][0]["line"], 4)
 
+    def test_a_bracket_in_math_that_never_closes_is_no_optional_argument(self):
+        # `\cap[` and `\in[` open half-open intervals, not optional arguments: the text after the math is prose
+        text = ("% plan: a\nAt $\\nu\\in\\mathcal{V}\\cap[-\\tfrac12,\\tfrac12)^2$ and $t\\in[0,1)$.\n\n"
+                "% plan: b\nA later paragraph.\n\n% plan: c\nRoot $\\sqrt[3]{x}$ here.\n")
+        paragraphs, markers = planmarks.scan(text)
+        self.assertEqual([(p["line"], [m["id"] for m in p["markers"]]) for p in paragraphs],
+                         [(2, ["a"]), (5, ["b"]), (8, ["c"])])
+
     def test_crlf_lines(self):
         paragraphs, markers = planmarks.scan("% plan: a\r\nText\r\n\r\nMore\r\n")
         self.assertEqual([(p["line"], p["end_line"], len(p["markers"])) for p in paragraphs], [(2, 2, 1), (4, 4, 0)])

@@ -3,7 +3,7 @@
 // and going to an item's place (exact source lines selected, their SyncTeX rects
 // highlighted in the PDF). Items come from the bundle's hitl.json (reviewdesk/hitl.py):
 // the JSON format gives `where` places; the text format gives `refs` and `pages`.
-import { h } from './dom.js';
+import { h, sendOnCtrlEnter } from './dom.js';
 
 export const HITL_SHOWN = 10;  // the first unsettled items of the file only; the next ones move up as items are settled
 
@@ -156,7 +156,7 @@ export function hitlPane(app) {
     if (revising.has(item.id)) {
       const cancel = () => { revising.delete(item.id); app.redraw(); };
       const area = h('textarea', { rows: 3, placeholder: 'What should change? (Esc cancels)', 'aria-label': 'Revise feedback',
-        onkeydown: (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); area.value = ''; cancel(); } } });
+        onkeydown: (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); area.value = ''; cancel(); } else sendOnCtrlEnter(ev); } });
       box.append(h('form', { class: 'composer revise-form', onsubmit: async (ev) => {
         ev.preventDefault();
         if (!area.value.trim()) { area.focus(); return; }

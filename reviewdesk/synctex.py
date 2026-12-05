@@ -17,7 +17,6 @@ records (glue, kern, math, current-point, void boxes, rules) are grouped into
 runs with the same file and line; each run becomes one span with the vertical
 extent of its hbox. An hbox with no usable leaf becomes one span of its own.
 """
-import bisect
 import gzip
 import os
 
@@ -209,20 +208,31 @@ def _close_hbox(box, out, sheet_own=None):
 
 
 class Index:
-    """Lookup over an index dict. The browser has the same logic in static/js/sync.js."""
+    """Lookup over an index dict. The page asks the server (server.py: synctex/lines,
+    synctex/inverse); it has no lookup of its own."""
 
     def __init__(self, data):
         self.unit = data.get("unit", UNIT)
         self.files = data["files"]
-        self.file_id = {name: i for i, name in enumerate(self.files)}
         self.pages = data["pages"]
-        by_file = {}
-        for p, flat in enumerate(self.pages):
-            for i in range(0, len(flat), 6):
-                by_file.setdefault(flat[i], []).append((flat[i + 1], p, i))
-        for rows in by_file.values():
-            rows.sort()
-        self.by_file = by_file
+        self._lines = None
+
+    def lines(self):
+        """Every source line with typeset boxes -> its rects (forward):
+        {file: {line: [[page (1-based), x, y, w, h], ...]}}, sorted by page, y, x
+        (spans in index order on ties), in PDF points from the page's top-left."""
+        if self._lines is None:
+            out, u = {}, float(self.unit)
+            for p, flat in enumerate(self.pages):
+                for i in range(0, len(flat), 6):
+                    f, line, x1, x2, y1, y2 = flat[i:i + 6]
+                    out.setdefault(self.files[f], {}).setdefault(line, []).append(
+                        [p + 1, x1 / u, y1 / u, (x2 - x1) / u, (y2 - y1) / u])
+            for by_line in out.values():
+                for rects in by_line.values():
+                    rects.sort(key=lambda r: (r[0], r[2], r[1]))
+            self._lines = out
+        return self._lines
 
     def forward(self, name, line):
         """Source line -> the rects of exactly that line, sorted by page, y, x.
@@ -231,22 +241,8 @@ class Index:
         the page's top-left. [] when the line typeset nothing (a comment, a blank
         line, a lone \\label) or the file is not in the index; no other line stands in.
         """
-        rows = self.by_file.get(self.file_id.get(name))
-        if not rows:
-            return []
-        i = bisect.bisect_left([row[0] for row in rows], line)
-        rects = []
-        u = float(self.unit)
-        while i < len(rows) and rows[i][0] == line:
-            _, p, off = rows[i]
-            flat = self.pages[p]
-            rects.append({"page": p + 1, "line": line,
-                          "x": flat[off + 2] / u, "y": flat[off + 4] / u,
-                          "w": (flat[off + 3] - flat[off + 2]) / u,
-                          "h": (flat[off + 5] - flat[off + 4]) / u})
-            i += 1
-        rects.sort(key=lambda r: (r["page"], r["y"], r["x"]))
-        return rects
+        return [{"page": r[0], "line": line, "x": r[1], "y": r[2], "w": r[3], "h": r[4]}
+                for r in self.lines().get(name, {}).get(line, [])]
 
     def inverse(self, page, x, y):
         """PDF position (1-based page, points from top-left) -> {"file", "line"} of the

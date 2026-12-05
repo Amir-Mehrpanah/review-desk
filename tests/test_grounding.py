@@ -343,5 +343,59 @@ class PublishTest(unittest.TestCase):
                           ("sec/intro.tex", 3, "b2", "unchecked"), ("sec/intro.tex", 3, "lap19", "unchecked")])
 
 
+class UnsavedTest(unittest.TestCase):
+    """grounding.unsaved: the editor's icons for its unsaved text, by the server's rules."""
+
+    def mark(self, was, now, key="knuth84", index=0, claims=()):
+        return {"key": key, "key_index": index, "cite": [was, now], "claims": [list(c) for c in claims]}
+
+    def test_restate_follows_the_key_and_the_claim(self):
+        cite = "\\cite{knuth84}"
+        states = grounding.unsaved("a.tex", "", [
+            self.mark(cite, cite),                                   # unchanged
+            self.mark(cite, "\\cite{ knuth84 }"),                    # whitespace only
+            self.mark(cite, "\\cite{todo-x}"),                       # a placeholder key
+            self.mark(cite, "\\cite{TODO}"),
+            self.mark(cite, "\\cite{xknuth84}"),                     # another key
+            self.mark(cite, "\\cite{knuth84,hoare69}"),              # a key added after it: its own key kept
+            self.mark("\\cite{a,knuth84}", "\\cite{knuth84}", index=1),  # its key index gone
+            self.mark(cite, "\\cite{knu"),                           # no \\cite any more
+            self.mark(cite, cite, claims=[("Some claim words.", "Some  claim\n  words.")]),
+            self.mark(cite, cite, claims=[("Some claim words.", "Some reworded words.")]),
+            self.mark(cite, cite, claims=[("A.", None), ("B b.", "B b.")]),
+            self.mark(cite, cite, claims=[("A.", None)]),
+        ])["marks"]
+        self.assertEqual([(s["state"], s["key"], s["previous"]) for s in states], [
+            (None, "knuth84", False), (None, "knuth84", False), ("placeholder", "todo-x", False),
+            ("placeholder", "TODO", False), ("unchecked", "xknuth84", False), (None, "knuth84", False),
+            ("unchecked", "knuth84", False), ("unchecked", "knuth84", False), (None, "knuth84", False),
+            ("unchecked", "knuth84", True), (None, "knuth84", False), ("unchecked", "knuth84", True)])
+
+    def test_cites_are_the_live_ones_of_a_tex_file(self):
+        text = ("Owls~\\cite{zz} fly, \\citep[p.~2]{todo-x,k}.\n"
+                "% \\cite{gone}\n\\begin{verbatim}\n\\cite{verb}\n\\end{verbatim}\n"
+                "\\nocite{skip} \\textcite{\u00e9t\u00e9} \u00e9\\cite{u}\n")
+        cites = grounding.unsaved("sec/a.tex", text, [])["cites"]
+        self.assertEqual([(c["line"], c["from"], c["ch"], c["key_index"], c["key"], c["state"]) for c in cites], [
+            (1, 5, 14, 0, "zz", "unchecked"), (1, 20, 42, 0, "todo-x", "placeholder"), (1, 20, 42, 1, "k", "unchecked"),
+            (6, 14, 28, 0, "\u00e9t\u00e9", "unchecked"), (6, 30, 38, 0, "u", "unchecked")])
+        self.assertEqual([(c["line"], c["key"]) for c in cites],
+                         [(d["line"], d["key"]) for d in grounding.detect(text)])
+        self.assertEqual(grounding.unsaved("refs.bib", text, [])["cites"], [])
+
+
+class PageRulesTest(unittest.TestCase):
+    """The citation rules live only here: the page's grounding.js has no copy of them
+    (it asks grounding/unsaved, which runs grounding.unsaved)."""
+
+    def test_grounding_js_has_no_citation_rule(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "reviewdesk", "static", "js", "grounding.js")
+        with open(path) as handle:
+            code = "\n".join(line.split("//")[0].rstrip("\n") for line in handle)   # the code, not its comments
+        for rule in ("cite[A-Za-z]", "todo", "verbatim", "/\\s", "squeeze", "matchAll", "RegExp",
+                     "'%'", "isPlaceholder", "liveCites", "codeEnd", "SKILL_CITE", "VERBATIM"):
+            self.assertNotIn(rule, code, rule)
+
+
 if __name__ == "__main__":
     unittest.main()

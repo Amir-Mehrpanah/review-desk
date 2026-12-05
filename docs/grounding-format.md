@@ -83,15 +83,22 @@ The editor: the file as it is on disk now (the text the editor shows); the serve
 line and column after the `\cite` with the file's blob id, and the page draws the icon there
 only while its copy is exactly that blob (no unsaved edits). While it is not (unsaved edits, or
 saved and the new blob's places not yet polled) the icons drawn stay and move with the text,
-each showing the state of its `\cite` in the edited text, compared with all whitespace removed:
+each showing the state of its `\cite` in the edited text. The page decides none of this: about
+100 ms after the last edit it posts the unsaved text to `POST /api/p/<project>/grounding/unsaved`
+(`{"path", "text", "marks": [{"key", "key_index", "cite": [text when drawn, now], "claims":
+[[text when drawn, now or null]]}]}`), and the server answers with the same functions it uses for
+the file on disk (`grounding.unsaved`: `restate` per icon, `detect` for the text):
+`{"marks": [{"state": null | "unchecked" | "placeholder", "key", "previous"}], "cites": [{"line",
+"from", "ch", "key_index", "key", "state"}]}`. Only a `\cite` deleted loses its icon at once (its
+text is gone). The rules, compared with all whitespace removed:
 the `\cite` deleted, no icon; its key (`key_index` in the list) changed to a placeholder key,
 the placeholder icon, to another key, "not checked"; a record whose claim no longer reads as
 checked (none of the server's `claim_spans`, the places of the claim in the paragraph that the
 stale check finds, reads as it did), "not checked"; otherwise unchanged. Edits elsewhere
 change no icon. On the lines an edit writes, every key of a live `\cite` of the skill's
-commands (the same pattern and rules as the server's, exact matches only) that has no icon
-from the server's places (none on that exact `\cite` at that key index) gets a local one at
-once, where the server will place it (after the `\cite`, at its key index): a placeholder key
+commands (the server's `detect`, exact matches only) that has no icon
+from the server's places (none on that exact `\cite` at that key index) gets a local one as
+soon as the answer arrives, where the server will place it (after the `\cite`, at its key index): a placeholder key
 the placeholder icon, another "not checked", with the save-first note in its popover; a local
 icon whose `\cite` or key no longer reads so goes. After a save the page reloads the
 placements at once; the local icons stay until the places for the saved blob arrive, then the

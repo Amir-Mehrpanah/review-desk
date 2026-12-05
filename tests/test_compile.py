@@ -8,7 +8,7 @@ import tempfile
 import time
 import unittest
 
-from reviewdesk import server, source
+from reviewdesk import bundle, server, source
 from tests import helpers
 from tests.helpers import Client, snapshot
 
@@ -108,11 +108,57 @@ class CompileServerTest(unittest.TestCase):
         done = self.wait(client)
         self.assertEqual(done["state"], "failed")
         self.assertNotEqual(done["exit_code"], 0)
-        self.assertIn("no new PDF", done["message"])
+        self.assertIn("produced no PDF", done["message"])
         self.assertIn("! Undefined control sequence.", done["latex_errors"])
         self.assertIn("sec/intro.tex:3: Undefined control sequence.", done["latex_tail"])
         status = client.call("/api/p/demo/status")[1]
         self.assertEqual((status["bundle"], status["repo"]["changed"]), (old, ["sec/intro.tex"]))
+
+    def test_the_compile_level_reaches_the_build(self):
+        # the stand-in engine prints the main file it was given (the build copy's)
+        client = self.start("import shutil; shutil.copyfile({pdf!r}, 'main.pdf'); print('MAIN<' + open('main.tex').read() + '>MAIN')")
+        with open(os.path.join(self.top, "tex", "main.tex")) as handle:
+            source_lines = handle.read().count("\n")
+        self.assertEqual(client.call("/api/p/demo/compile")[1]["skip"], [])   # no parts listed: the page offers no skip level
+        out = client.call("/api/p/demo/compile", {})[1]   # no level: normal
+        self.assertEqual(out["build"]["level"], "normal")
+        done = self.wait(client)
+        self.assertEqual((done["state"], done["level"]), ("ok", "normal"), done)
+        with open(done["build_log"]) as handle:
+            main = re.search(r"MAIN<(.*)>MAIN", handle.read(), re.S).group(1)
+        self.assertEqual(main.count("\n"), source_lines, "a line moved: SyncTeX lines would not be the source's")
+        manifest = client.call("/api/p/demo/manifest")[1]["manifest"]
+        self.assertEqual((manifest["build"]["level"], manifest["build"]["skipped"]), ("normal", None))
+        for level in ("fast", "figures"):   # no such level
+            self.assertEqual(client.call("/api/p/demo/compile", {"level": level})[0], 400)
+        status, out, _ = client.call("/api/p/demo/compile", {"level": "fast"})
+        self.assertEqual(status, 400)
+        status, out, _ = client.call("/api/p/demo/compile", {"level": "skip"})
+        self.assertEqual(status, 400)   # the config lists no parts to skip
+        self.assertIn("no parts to skip", out["error"])
+        self.set_build(skip=["sec/nothere.tex"])
+        info = client.call("/api/p/demo/compile")[1]
+        self.assertEqual(info["skip"], [])
+        self.assertIn("sec/nothere.tex is not a top-level", info["skip_error"])
+        self.assertEqual(client.call("/api/p/demo/compile", {"level": "skip"})[0], 400)
+        self.assertEqual(info["faster"], {})   # no measured gain: the page shows none
+        self.set_build(skip=["sec/intro.tex"], faster={"figures": 9, "skip": 62, "normal": -1})
+        info = client.call("/api/p/demo/compile")[1]
+        self.assertEqual((info["skip"], info["faster"]), (["sec/intro.tex"], {"skip": 62}))
+        out = client.call("/api/p/demo/compile", {"level": "skip"})[1]
+        self.assertEqual(out["build"]["level"], "skip")
+        done = self.wait(client)   # the stand-in writes no .aux: no full build to take references from
+        self.assertEqual((done["state"], done["full_build"]), ("ok", "no full build yet"), done)
+        manifest = client.call("/api/p/demo/manifest")[1]["manifest"]
+        self.assertEqual((manifest["build"]["level"], manifest["build"]["skipped"]), ("normal", None))
+
+    def set_build(self, **changes):
+        with open(self.cfg.path) as handle:
+            raw = json.load(handle)
+        raw["projects"]["demo"]["build"].update(changes)
+        with open(self.cfg.path, "w") as handle:
+            json.dump(raw, handle)
+        self.cfg.raw = raw
 
     def test_compile_needs_a_session_a_config_and_a_build(self):
         client = self.start(GOOD)
