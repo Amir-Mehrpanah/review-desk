@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkPlacement } from './grounding_place.mjs';
 import { checkEditKeepsIcons, checkLocalCites, checkUnsavedKeepsOthers } from './grounding_edit.mjs';
+import { checkDiffUnderline } from './diff_underline.mjs';
 
 const args = {};
 for (let i = 2; i < process.argv.length; i += 2) args[process.argv[i].replace(/^--/, '')] = process.argv[i + 1];
@@ -287,6 +288,8 @@ try {
     }, plan.hitl);
     check('a hitl item\'s base applies only to its own lines; the rest of the file is compared with HEAD',
       !moved.mark && moved.bars === 0, JSON.stringify(moved));
+    // the Show toggles Diff bars and Diff underline (tests/e2e/diff_underline.mjs)
+    if (args.project === 'paper') await checkDiffUnderline({ page, context, args, plan, check, settingClick, errors });
   }
 
   // -- forward search: click a source line -----------------------------------

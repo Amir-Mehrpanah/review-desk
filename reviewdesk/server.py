@@ -23,6 +23,7 @@ from . import grounding as grounding_mod   # live grounding
 from . import citemarks as citemarks_mod   # exact citation positions
 from . import commentmarks   # exact comment positions
 from . import linemarks   # exact line positions: the PDF change bars
+from . import diffmarks   # exact word positions: the diff underline
 from . import synctex as synctex_mod   # the SyncTeX lookups the page asks for
 from . import agent as agent_mod   # the Goal tab's requests name the desk's command
 
@@ -629,6 +630,15 @@ class Handler(BaseHTTPRequestHandler):
         marks = linemarks.load(os.path.join(directory, "linemarks.json"))
         for hunk, bars in zip(out["hunks"], linemarks.bars(out["hunks"], marks, path, line_map)):
             hunk["bars"] = bars
+        # the diff underline: each hunk's added and removed words, in the source and (diffmarks) the PDF
+        if out["hunks"]:
+            saved = diff_mod.lines(text)
+            for hunk in out["hunks"]:
+                hunk["changes"] = diff_mod.changes(hunk, saved)
+            words = self.app.words(directory)
+            for hunk, found in zip(out["hunks"], diffmarks.places([h["changes"] for h in out["hunks"]], words, path,
+                                                                  published, text, line_map)):
+                hunk["word_marks"] = found
         return self.send_json(out)
 
     def commit(self, project, directory, manifest, user):   # commit

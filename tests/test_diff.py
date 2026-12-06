@@ -18,7 +18,7 @@ class HunksTest(unittest.TestCase):
     def test_modified_line(self):
         self.assertEqual(diff.hunks(OLD, "one\nTWO\nthree\nfour\n"),
                          [{"kind": "modified", "start": 2, "count": 1, "old_start": 2, "old": ["two"], "new": ["TWO"],
-                           "old_spans": [[[0, 3]]], "new_spans": [[[0, 3]]]}])
+                           "old_spans": [[[0, 3]]], "new_spans": [[[0, 3]]], "removed": [[2, 0, "two"]]}])
 
     def test_added_lines(self):
         self.assertEqual(diff.hunks(OLD, "one\ntwo\nnew a\nnew b\nthree\nfour\n"),
@@ -228,6 +228,30 @@ class SpansTest(unittest.TestCase):
         self.assertEqual(o, [[[2, 3]], [[0, 1]]])
         self.assertEqual(n, [[[2, 3]], [[0, 4]]])     # the emoji is two UTF-16 units
 
+    def test_removed_text_at_the_place_of_its_change(self):
+        hunk, = diff.hunks("x\nthe old words here,\nand more\n", "x\nthe new words,\nand\n")
+        # each old text that went, at the new text's place where its change begins
+        self.assertEqual(hunk["removed"], [[2, 4, "old"], [2, 13, "here"], [3, 3, "more"]])
+        o, n = diff.spans(["a b c"], ["a c"])        # spans alone: unchanged
+        self.assertEqual((o, n), ([[[2, 4]]], [[]]))
+        hunk, = diff.hunks("a b\n", "a  b\n")         # only whitespace went: nothing removed
+        self.assertEqual(hunk["removed"], [])
+        hunk, = diff.hunks("\U0001F600 x\n", "\U0001F600 y\n")
+        self.assertEqual(hunk["removed"], [[1, 3, "x"]])   # UTF-16 units
+
+    def test_changes_of_every_kind(self):
+        new = "one\n  added line \nthree\n"
+        added, = diff.hunks("one\nthree\n", new)
+        self.assertEqual(diff.changes(added, diff.lines(new)), {"added": [[2, 2, 12]], "removed": []})
+        new = "one\nTWO and\n"
+        modified, = diff.hunks("one\ntwo\n", new)
+        self.assertEqual(diff.changes(modified, diff.lines(new)), {"added": [[2, 0, 7]], "removed": [[2, 0, "two"]]})
+        new = "one\nfour\n"
+        deleted, = diff.hunks(OLD, new)   # at the end of the line above the lines removed
+        self.assertEqual(diff.changes(deleted, diff.lines(new)), {"added": [], "removed": [[1, 3, "two three"]]})
+        first, = diff.hunks(OLD, "three\nfour\n")
+        self.assertEqual(diff.changes(first, ["three", "four"]), {"added": [], "removed": [[1, 0, "one two"]]})
+
     def test_added_and_deleted_hunks_have_no_spans(self):
         for h in diff.hunks(OLD, "one\nfour\nfive\n"):
             self.assertEqual("old_spans" in h, h["kind"] == "modified", h)
@@ -282,7 +306,9 @@ class EndpointTest(unittest.TestCase):
         body = self.get("sec/new.tex", self.first)[1]
         self.assertTrue(body["new_file"])
         self.assertEqual(body["hunks"], [{"kind": "added", "start": 1, "count": 2, "old_start": 1, "old": [],
-                                          "new": ["fresh", "lines"], "bars": []}])
+                                          "new": ["fresh", "lines"], "bars": [],
+                                          "changes": {"added": [[1, 0, 5], [2, 0, 5]], "removed": []},
+                                          "word_marks": []}])
 
     def test_bad_revisions_are_refused(self):
         for bad in ("--output=/tmp/x", "-p", "HEAD;rm", "a..b", "$(id)", "no-such-branch", "HEAD~999"):

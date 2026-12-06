@@ -26,7 +26,11 @@
 // a confirmation naming the lines and the file first; Discard there closes the change view,
 // POST /api/p/P/discard (reviewdesk/source.py) writes the file, and the desk reloads it
 // (app.restored) as after a change on disk.
+// Show (the settings' toggles, each remembered per viewer in localStorage): "Diff bars" shows
+// or hides the gutter marks and the PDF change bars; "Diff underline" the changed words in
+// both panes (js/diffwords.js). Each alone, both or none.
 import { h } from './dom.js';
+import { EditorWords, PdfWords } from './diffwords.js';
 
 export const GUTTER = 'rd-diff';
 const WHAT = { modified: 'Modified', added: 'Added', deleted: 'Deleted' };
@@ -170,6 +174,7 @@ class DiffGutter {
       else this.toggleAt(line);
     });
     cm.on('swapDoc', () => this.close());
+    this.shown = true;
     cm.addKeyMap({ 'Alt-D': () => this.toggleAt(cm.getCursor().line) });
     this.onKey = (ev) => {
       if (ev.key !== 'Escape' || !this.open) return;
@@ -211,6 +216,17 @@ class DiffGutter {
     }
   }
 
+  // the Diff bars toggle: the gutter is there only while the bars are shown (its marks stay)
+  show(on) {
+    this.shown = on;
+    const cm = this.cm, rest = cm.getOption('gutters').filter((g) => g !== GUTTER);
+    if (on) {
+      const at = rest.indexOf('CodeMirror-linenumbers');
+      rest.splice(at < 0 ? rest.length : at, 0, GUTTER);
+    }
+    cm.setOption('gutters', rest);
+  }
+
   toggleAt(line) {
     const hunk = this.hunks.find((x) => markedLines(x, this.cm.lineCount()).includes(line));
     if (hunk) this.toggle(hunk);
@@ -249,6 +265,7 @@ class ChangeBars {
     this.pdf = pdf;
     this.bars = [];
     this.shown = null;
+    this.visible = true;       // the Diff bars toggle
     this.pop = h('div', { class: 'change-pop', id: 'change-pop', popover: 'manual' });
     document.body.append(this.pop);
     pdf.bus.on('pagerendered', () => this.draw());
@@ -259,7 +276,7 @@ class ChangeBars {
       if (!cancelCommitForm(this.pop)) this.close(true);
     };
     this.onDown = (ev) => {
-      if (this.shown && !this.pop.contains(ev.target) && !ev.target.closest('.change-bar')) this.close();
+      if (this.shown && !this.pop.contains(ev.target) && !ev.target.closest('.change-bar, .diff-uline, .diff-strike')) this.close();
     };
   }
 
@@ -277,6 +294,7 @@ class ChangeBars {
 
   draw() {
     for (const old of this.pdf.el.querySelectorAll('.change-bar')) old.remove();
+    if (!this.visible) return;
     const scale = this.pdf.scale;
     const left = new Map();        // page -> the leftmost text block of its bars: one margin line per page
     for (const b of this.bars) left.set(b.page, Math.min(left.has(b.page) ? left.get(b.page) : b.left, b.left));
@@ -324,7 +342,7 @@ class ChangeBars {
   close(refocus) {
     if (!this.shown) return;
     this.shown = null;
-    for (const el of this.pdf.el.querySelectorAll('.change-bar[aria-expanded=true]')) el.setAttribute('aria-expanded', 'false');
+    for (const el of this.pdf.el.querySelectorAll('[aria-expanded=true]:is(.change-bar, .diff-uline, .diff-strike)')) el.setAttribute('aria-expanded', 'false');
     if (this.pop.matches(':popover-open')) this.pop.hidePopover();
     document.removeEventListener('keydown', this.onKey, true);
     document.removeEventListener('pointerdown', this.onDown, true);
@@ -339,6 +357,24 @@ export class DiffDesk {
     this.app = app;
     this.gutter = new DiffGutter(app.cm);
     this.bars = new ChangeBars(app.pdf);
+    // the diff underline; a click on a mark opens the change view of its hunk
+    this.words = new EditorWords(app.cm, (hunk) => this.gutter.toggle(hunk));
+    this.pdfWords = new PdfWords(app.pdf, (item, el, byKey) => this.bars.toggle(item, el, byKey));
+    this.results = [];
+    this.show = { bars: true, underline: false };
+    for (const [what, id, key] of [['bars', 'diff-bars', 'rd-diff-bars'], ['underline', 'diff-underline', 'rd-diff-underline']]) {
+      try { const v = localStorage.getItem(key); if (v) this.show[what] = v === 'on'; } catch (e) { /* storage blocked: the default */ }
+      const button = document.getElementById(id);
+      if (!button) continue;
+      button.setAttribute('aria-pressed', String(this.show[what]));
+      button.addEventListener('click', () => {
+        this.show[what] = !this.show[what];
+        try { localStorage.setItem(key, this.show[what] ? 'on' : 'off'); } catch (e) { /* private mode */ }
+        button.setAttribute('aria-pressed', String(this.show[what]));
+        this.draw();
+      });
+    }
+    this.gutter.show(this.show.bars);
     this.cache = new Map();      // request key -> promise of the server's answer
     this.key = null;
     this.token = 0;
@@ -386,7 +422,19 @@ export class DiffDesk {
     if (token !== this.token) return;
     const open = results.find((r) => r.path === S.current);
     this.gutter.set(open ? open.hunks : [], open ? open.base : 'HEAD', open ? open.actions : null);
-    this.bars.set(results.flatMap((r) => this.barsOf(r)));
+    this.results = results;
+    this.draw();
+  }
+
+  // the bars and the underline as the Show toggles say
+  draw() {
+    const { S } = this.app, open = this.results.find((r) => r.path === S.current);
+    if (this.gutter.shown !== this.show.bars) this.gutter.show(this.show.bars);
+    this.bars.visible = this.show.bars;
+    this.bars.set(this.results.flatMap((r) => this.barsOf(r)));
+    this.words.set(open ? open.hunks : [], this.show.underline);
+    this.pdfWords.set(this.results.flatMap((r) => r.hunks.map((hunk) => (
+      { hunk, base: hunk.base || r.base, path: r.path, actions: 'actions' in hunk ? hunk.actions : r.actions }))), this.show.underline);
   }
 
   // the item's base for its own lines (t.lines), HEAD for the rest of the file

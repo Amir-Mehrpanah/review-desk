@@ -991,6 +991,8 @@ class Words:
         self.marks = data["marks"]
         self.lines = {}       # page -> [[y, low, high, [mark index by x]]]
         self.end_of = {}      # word -> its end mark's index
+        self.start_of = {}    # word -> its start mark's index
+        self.by_file = None   # file -> its words (in_file)
         self.next_start = []  # mark index -> the index of the first start mark after it, or None
         by_line = {}
         for k, (b, page, x, y, up, down) in enumerate(self.marks):
@@ -999,6 +1001,8 @@ class Words:
             line[3].append(k)
             if b % 2:
                 self.end_of[b // 2] = k
+            else:
+                self.start_of[b // 2] = k
         for (page, _), line in by_line.items():
             line[3].sort(key=lambda k: (self.marks[k][2], k))
             self.lines.setdefault(page, []).append(line)
@@ -1008,6 +1012,20 @@ class Words:
             self.next_start[k] = upcoming
             if self.marks[k][0] % 2 == 0:
                 upcoming = k
+
+    def in_file(self, name):
+        """The words marked in file `name`: (base (the blob id of the text the build
+        compiled), [start], [word], {end: [word]}): the starts and their words in source
+        order, the words by where they end; or None."""
+        if self.by_file is None:   # built whole, then shared (the server's threads)
+            by_file = {}
+            for w, (f, s, e) in enumerate(self.words):
+                entry = by_file.setdefault(self.files[f]["file"], (self.files[f]["base"], [], [], {}))
+                entry[1].append(s)
+                entry[2].append(w)
+                entry[3].setdefault(e, []).append(w)
+            self.by_file = by_file
+        return self.by_file.get(name)
 
     def locate(self, page, x, y):
         """The last mark at or before the point (x, y) on `page` in reading order, on the

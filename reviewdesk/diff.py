@@ -16,7 +16,12 @@ old lines; its `old_start` is the old line it goes before.
 
 A modified hunk also has "old_spans" and "new_spans": per old / new line, the
 [start, end) character ranges that changed within it (word level, like VS Code's
-stronger highlight), in UTF-16 code units so the browser can slice its strings.
+stronger highlight), in UTF-16 code units so the browser can slice its strings,
+and "removed": [[line, ch, text]] the old text each change took out (whitespace
+runs made one space; none when only whitespace went), at the place in the new
+text where it stood (line 1-based, ch in UTF-16 units: where the new text of the
+same change begins). `changes` gives any hunk's added ranges and removed texts
+in one form, for the diff underline (like a word processor's track changes).
 
 Units (`Units`). Each text, old and new, is cut into units by its own lines,
 classified by planmarks.line_kind: a unit is a paragraph with its head and its
@@ -82,7 +87,8 @@ def _hunk(old, new, i1, i2, j1, j2):
     hunk = {"kind": kind, "start": j1 + 1, "count": j2 - j1, "old_start": i1 + 1,
             "old": old[i1:i2], "new": new[j1:j2]}
     if kind == "modified":
-        hunk["old_spans"], hunk["new_spans"] = spans(hunk["old"], hunk["new"])
+        hunk["old_spans"], hunk["new_spans"], removed = _word_diff(hunk["old"], hunk["new"])
+        hunk["removed"] = [[j1 + 1 + line, ch, text] for line, ch, text in removed]
     return hunk
 
 
@@ -330,18 +336,63 @@ def _per_line(tokens, changed, count):
     return [[[_utf16(texts[i], a), _utf16(texts[i], b)] for a, b in r] for i, r in enumerate(out)]
 
 
-def spans(old, new):
-    """The changed character ranges within the old and new lines of a modified hunk:
-    a token diff (words, punctuation, whitespace) of the joined lines."""
+def _word_diff(old, new):
+    """A token diff (words, punctuation, whitespace) of a modified hunk's joined lines ->
+    (old spans, new spans, removed): the changed character ranges per old and new line
+    (UTF-16), and [[new line index, ch (UTF-16), text]] of each change's old text that is
+    not only whitespace, at the new text's place where the change begins."""
     a, b = TOKEN.findall("\n".join(old)), TOKEN.findall("\n".join(new))
     if len(a) + len(b) > MAX_TOKENS:
-        return [[] for _ in old], [[] for _ in new]
-    gone, came = set(), set()
+        return [[] for _ in old], [[] for _ in new], []
+    at, line, col = [], 0, 0          # each token's (line, column) in the new lines, and the end's
+    for tok in b:
+        at.append((line, col))
+        line, col = (line + 1, 0) if tok == "\n" else (line, col + len(tok))
+    at.append((line, col))
+    gone, came, removed = set(), set(), []
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
         if tag != "equal":
             gone.update(range(i1, i2))
             came.update(range(j1, j2))
-    return _per_line(a, gone, len(old)), _per_line(b, came, len(new))
+            text = " ".join("".join(a[i1:i2]).split())
+            if text:
+                line, col = at[j1]
+                removed.append([line, _utf16(new[line], col), text])
+    return _per_line(a, gone, len(old)), _per_line(b, came, len(new)), removed
+
+
+def spans(old, new):
+    """The changed character ranges within the old and new lines of a modified hunk:
+    a token diff (words, punctuation, whitespace) of the joined lines."""
+    return _word_diff(old, new)[:2]
+
+
+def changes(hunk, text_lines):
+    """A hunk's words for the diff underline: {"added": [[line, start, end]], "removed":
+    [[line, ch, text]]} (lines 1-based in the new text, UTF-16 units). Added: a modified
+    hunk's new spans, an added hunk's lines (each from its first to its last non-blank
+    character). Removed: a modified hunk's "removed"; a deleted hunk's old lines as one
+    text, at the end of the line above them (the start of the file when they were first).
+    `text_lines`: the new text's lines."""
+    if hunk["kind"] == "modified":
+        added = [[hunk["start"] + i, a, b] for i, ranges in enumerate(hunk.get("new_spans") or []) for a, b in ranges]
+        return {"added": added, "removed": [list(r) for r in hunk.get("removed") or []]}
+    if hunk["kind"] == "added":
+        added = []
+        for i, line in enumerate(hunk["new"]):
+            body = line.strip()
+            if body:
+                a = len(line) - len(line.lstrip())
+                added.append([hunk["start"] + i, _utf16(line, a), _utf16(line, a + len(body))])
+        return {"added": added, "removed": []}
+    text = " ".join(" ".join(hunk["old"]).split())
+    if not text:
+        return {"added": [], "removed": []}
+    above = min(hunk["start"] - 1, len(text_lines))
+    if above < 1:
+        return {"added": [], "removed": [[1, 0, text]]}
+    line = text_lines[above - 1]
+    return {"added": [], "removed": [[above, _utf16(line, len(line)), text]]}
 
 
 class Mismatch(ValueError):

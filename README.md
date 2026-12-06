@@ -68,7 +68,21 @@ human-in-the-loop items and citation checks drawn on both. It runs on
   markers, then by order and shared words; a new paragraph with no
   counterpart is an insertion of its own, an old one a deletion of its own
   ([diff.py](reviewdesk/diff.py)). Each piece commits or discards alone and
-  leaves the others as they were.
+  leaves the others as they were. The settings' **Show** section has two
+  independent toggles for them, remembered per viewer: **Diff bars** (on by
+  default) shows or hides the gutter marks and the PDF change bars; **Diff
+  underline** (off by default) shows the changed words in both panes, like a
+  word processor's track changes: added words get a thin green underline,
+  removed words appear in red, struck through, where they were removed (in
+  the editor as a widget beside the text, which stays as it is; in the PDF
+  above the line at that place). The PDF places come from the build's word
+  marks ([diffmarks.py](reviewdesk/diffmarks.py)): an added word is
+  underlined from its typeset start to its end, a removed text sits at the
+  end of the word just before it or the start of the word just after it.
+  Where no word mark gives the exact place (math, a command's argument, a
+  caption, footnote or table, a word broken across lines, a line edited since
+  the build) nothing is drawn in the PDF. A click on a removed word, or on a
+  PDF mark, opens the change view.
 - **Plan status marks**: each plan node's status (done, trial, draft, redo,
   stale, ...) beside its heading in the editor and the PDF; a right-click
   changes it.
@@ -288,7 +302,7 @@ in the dark theme, and the page with `localStorage` blocked, which starts at the
 no Source line (one placed by its heading, one by its parent, with the
 notice), the PDF keeping its place while its pane is hidden, pins following a
 zoom, a reply being typed surviving another post, comment highlights (light blue, hover popover, click opens the thread; resolved: the grey comment glyph), grounding icons above-right of the hyperref label and following a rewritten grounding.json live, logging in again after the session ended keeping unsaved
-edits, a JSON hitl item selecting exactly its resolved lines with the whole range highlighted in the PDF and its detail panel, Approve and Revise (Esc cancels, feedback sent) landing in the queue, settled items leaving the list and coming back with show settled, a withdrawn verdict, the diff gutter in the editor and the PDF change bars with their old text, Commit from the editor's change view (prefilled message, Esc cancels, the commit lands in a throwaway clone of the example made by `run.sh` and the mark goes), the changed word of a modified line marked with the word class, the PDF change bar exactly at its changed line's typeset text, plan markers (unplanned paragraphs under their section's node, Add node writing the marker and the plan file, Remove node after a confirmation, two nodes on one paragraph shown on both), drafts (a composer left with text becomes an outline draft glyph and a Draft row, reopened with its text from either, posted as a comment and gone; an empty one makes none), the comments list's Resolve, Reopen and Delete on a row without opening the thread, and no console errors: 256 checks. Screenshots of the example go to
+edits, a JSON hitl item selecting exactly its resolved lines with the whole range highlighted in the PDF and its detail panel, Approve and Revise (Esc cancels, feedback sent) landing in the queue, settled items leaving the list and coming back with show settled, a withdrawn verdict, the diff gutter in the editor and the PDF change bars with their old text, Commit from the editor's change view (prefilled message, Esc cancels, the commit lands in a throwaway clone of the example made by `run.sh` and the mark goes), the changed word of a modified line marked with the word class, the PDF change bar exactly at its changed line's typeset text, plan markers (unplanned paragraphs under their section's node, Add node writing the marker and the plan file, Remove node after a confirmation, two nodes on one paragraph shown on both), drafts (a composer left with text becomes an outline draft glyph and a Draft row, reopened with its text from either, posted as a comment and gone; an empty one makes none), the comments list's Resolve, Reopen and Delete on a row without opening the thread, the Show toggles Diff bars and Diff underline (independent, remembered across a reload, bars hidden in the gutter and the PDF, an added word underlined and a removed word struck through in the editor and exactly at the typeset words in the PDF), and no console errors: 266 checks. Screenshots of the example go to
 `docs/screenshots/`; screenshots of your own project go to
 `docs/screenshots/private/`, which git ignores. `run.sh paper` builds the
 example with the TeX on `PATH`. `run.sh <project>` takes the project from
