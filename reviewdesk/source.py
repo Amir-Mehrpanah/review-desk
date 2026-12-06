@@ -16,6 +16,10 @@ Three uses, all from the server:
   on the repository's current branch. Only the index and the history are
   written, never the working tree: the new lines are taken from the
   working-tree file, after checking that it still has them at that place.
+- Discard: the same hunk, or all hunks, of a file thrown away: the working-tree
+  file gets HEAD's lines back at that place (all hunks: the file at HEAD). Only
+  the working tree is written, as a save is, and only when the file on disk is
+  still the one the desk showed (its blob id).
 """
 import os
 import stat
@@ -94,6 +98,12 @@ class Source:
             raise repo.Conflict("{} changed on disk since you opened it; nothing was written".format(path))
         if data == current:
             return {"sha": current_sha, "changed": False}
+        self._write(full, data)
+        return {"sha": repo.blob_sha(data), "changed": True}
+
+    @staticmethod
+    def _write(full, data):
+        """Write `data` over the file `full` atomically, its mode kept."""
         mode = stat.S_IMODE(os.stat(full).st_mode)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(full), prefix="." + os.path.basename(full) + ".",
                                    suffix=".review-desk-tmp")
@@ -108,7 +118,6 @@ class Source:
             if os.path.exists(tmp):
                 os.unlink(tmp)
             raise
-        return {"sha": repo.blob_sha(data), "changed": True}
 
     def resolve(self, base):
         """A revision (HEAD: this repository's HEAD now) -> commit id, or None when
@@ -174,6 +183,40 @@ class Source:
                 (done.stderr or done.stdout).decode(errors="replace").strip()))
         return self.out("rev-parse", "HEAD")
 
+    def discard(self, path, base_sha, hunk=None):
+        """Throw away one hunk (diff.hunks of HEAD against the working-tree file whose
+        blob id is `base_sha`) of `path`, or with no hunk all of them, in the working
+        tree: HEAD's lines come back at their place; all: the file becomes HEAD's.
+        Nothing is staged or committed. -> {"sha"}
+
+        Conflict when the file on disk is not `base_sha` any more, is not at HEAD,
+        has no changes, or HEAD no longer has the hunk's old lines at that place."""
+        data, sha = self.read(path)
+        if data is None:
+            raise repo.Conflict("{} is not in the working tree any more; nothing was discarded".format(path))
+        if sha != base_sha:
+            raise repo.Conflict("{} changed on disk since the desk showed its changes; reload it. "
+                                "Nothing was discarded".format(path))
+        head = self.show("HEAD", path)
+        if head is None:
+            raise repo.Conflict("{} is not at HEAD (a new file); delete it with git. Nothing was discarded".format(path))
+        try:
+            work = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise repo.Conflict("{} is not UTF-8 text; discard its changes with git".format(path))
+        if not diff.hunks(head, work):
+            raise repo.Conflict("no changes against HEAD in {}; nothing was discarded".format(path))
+        if hunk is None:
+            new = head
+        else:
+            try:
+                new = diff.apply_hunks(work, head, [diff.reverse(hunk)])
+            except diff.Mismatch as error:
+                raise repo.Conflict("HEAD of {} changed since the desk showed this change ({}). Reload; "
+                                    "nothing was discarded".format(path, error))
+        out = new.encode("utf-8")
+        self._write(self.path_of(path), out)
+        return {"sha": repo.blob_sha(out)}
 
 def parse_hunk(value):
     """A hunk from a request -> the dict apply_hunks takes, or ValueError."""

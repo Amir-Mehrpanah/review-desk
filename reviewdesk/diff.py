@@ -179,3 +179,9 @@ def apply_hunks(base_text, work_text, hunks):
         if not base[i].endswith("\n"):
             base[i] += "\n"
     return "".join(base)
+
+
+def reverse(hunk):
+    """A hunk of old -> new as the hunk of new -> old: apply_hunks(work, base,
+    [reverse(h)]) puts the base's lines back in the work text (Discard)."""
+    return {"start": hunk["old_start"], "old_start": hunk["start"], "old": hunk["new"], "new": hunk["old"]}

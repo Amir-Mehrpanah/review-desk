@@ -517,6 +517,28 @@ try {
     (await page.textContent('#detail .request-chip.working').catch(() => '')).includes('Claude is working…') &&
     (await page.textContent('#detail .request-chip.working')).includes('reading the plan') &&
     (await page.locator('#detail .request-chip.working .spinner').count()) === 1);
+  // the session's latest step (what the agent records as it streams, store.step) shows under the line,
+  // with its age ticking, and a later step replaces it without reload
+  const step = (text) => execFileSync('python3', ['-c', `import sys; sys.path.insert(0, sys.argv[1])
+from reviewdesk import store
+st = store.Store(sys.argv[2], sys.argv[3])
+st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.argv[4]], sys.argv[5])`,
+    path.resolve(here, '..', '..'), args.data, args.project, mine.id, text]);
+  const stepText = () => page.textContent('#detail .request-chip.working .request-step-text').catch(() => '');
+  step('List the chapter files');
+  await page.waitForFunction(() => (document.querySelector('#detail .request-step-text') || {}).textContent === 'List the chapter files',
+    null, { timeout: 15000 }).catch(() => {});
+  const firstAgo = await page.textContent('#detail .request-step-ago').catch(() => '');
+  await page.waitForFunction((a) => { const el = document.querySelector('#detail .request-step-ago'); return el && el.textContent !== a; },
+    firstAgo, { timeout: 5000 }).catch(() => {});
+  const laterAgo = await page.textContent('#detail .request-step-ago').catch(() => '');
+  check('request chip: the session\'s latest step shows under "Claude is working…" with how long ago it started, ticking',
+    await stepText() === 'List the chapter files' && /^\d+ s ago$/.test(firstAgo) && /^\d+ s ago$/.test(laterAgo) &&
+    parseInt(laterAgo, 10) > parseInt(firstAgo, 10), `${firstAgo} -> ${laterAgo}`);
+  step('Reading chapters/x.tex');
+  await page.waitForFunction(() => (document.querySelector('#detail .request-step-text') || {}).textContent === 'Reading chapters/x.tex',
+    null, { timeout: 15000 }).catch(() => {});
+  check('request chip: a later step replaces the shown one without reload', await stepText() === 'Reading chapters/x.tex');
 
   // -- answer from the CLI as Claude while a reply is being typed; leaving the box, the page shows it --
   const replyBox = `#detail .thread[data-thread="${mine.id}"] textarea`;
@@ -1811,13 +1833,13 @@ try {
     await page.click('#build-status');
     check('the build log opens from the status', await page.isVisible('#build-dialog') && /Started by/.test(await page.textContent('#build-summary')));
     await page.click('#build-close');
-    // a skip-parts compile that runs as a full one (compile.py reads the reason from the publish log):
+    // a part compile that runs as a full one (compile.py reads the reason from the publish log):
     // the last build shown as such a running build; the next poll brings the real state back
     await page.route('**/api/p/*/status', async (route) => {
       const res = await route.fetch(), body = await res.json();
       const b = body.compile.build;
-      body.compile.build = Object.assign({}, b, { state: 'running', level: 'skip', elapsed: 3, started_at: Date.now() / 1000,
-        full_build: '1 citation (e2efull) new since the last full build' });
+      body.compile.build = Object.assign({}, b, { state: 'running', level: 'part', elapsed: 3, started_at: Date.now() / 1000,
+        full_build: 'sections/intro.tex is in no top-level part' });
       await route.fulfill({ response: res, json: body });
     });
     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
@@ -1826,9 +1848,9 @@ try {
       return { text: st.textContent, title: st.title, icon: !!st.querySelector('.full-icon svg') }; });
     await page.unroute('**/api/p/*/status');
     await page.waitForFunction(() => !/Full compile/.test(document.getElementById('build-status').textContent), null, { timeout: 8000 }).catch(() => {});
-    check('a skip-parts compile running as a full one shows an hourglass, "Full compile (bib/cites changed)" and the reason on hover',
-      full.icon && full.text.startsWith('Full compile (bib/cites changed)') && full.text.includes(args.user) &&
-      full.title.includes('1 citation (e2efull) new since the last full build') &&
+    check('a part compile running as a full one shows an hourglass, "Full compile instead" and the reason on hover',
+      full.icon && full.text.startsWith('Full compile instead') && full.text.includes(args.user) &&
+      full.title.includes('Full compile instead of the edited part only: sections/intro.tex is in no top-level part') &&
       /^Compiled/.test(await page.getAttribute('#build-status', 'aria-label')), `${JSON.stringify(full)} | then ${await page.getAttribute('#build-status', 'aria-label')}`);
     await page.click('#build-status');
     await page.click('#build-close');
@@ -1905,44 +1927,84 @@ try {
       atMark.line && atMark.text && atMark.text.inside && atMark.built && atMark.built.off === 0 && atMark.built.ends, JSON.stringify(atMark));
     await shot('9-compiled');
 
-    // compile level (settings): skip listed parts (review-desk.json lists sections/related.tex
-    // for the example), then full again
+    // compile level (settings): Full, or Edited part only (onlypart.py: LuaLaTeX only, so the
+    // example paper, a pdflatex project, compiles in full, with the reason), each labelled with
+    // its last build's seconds here (compile.py durations); then the example as a LuaLaTeX
+    // project, its last part starting on a page of its own, for a real part build; then back
     const normal = await page.evaluate(() => ({ bundle: window.reviewDesk.S.manifest.bundle_id, pages: window.reviewDesk.S.manifest.pdf.pages }));
     const compileAt = async (level) => {
       await inSettings(() => page.selectOption('#compile-level', level));
       const stored = await page.evaluate(() => localStorage.getItem('rd-compile-level'));
       const was = await page.evaluate(() => window.reviewDesk.S.manifest.bundle_id);
       await page.click('#compile');
-      await page.waitForFunction(() => /Compiling/.test(document.getElementById('build-status').getAttribute('aria-label') || ''), null, { timeout: 10000 }).catch(() => {});
+      await page.waitForFunction(() => /Compiling|Full compile/.test(document.getElementById('build-status').getAttribute('aria-label') || ''), null, { timeout: 10000 }).catch(() => {});
       const running = await page.getAttribute('#build-status', 'aria-label');
       await page.waitForFunction((b) => window.reviewDesk.S.manifest.bundle_id !== b, was, { timeout: 180000 });
       await page.waitForFunction(() => /^Compiled/.test(document.getElementById('build-status').getAttribute('aria-label') || ''), null, { timeout: 10000 });
       const shown = await page.evaluate(() => { const st = document.getElementById('build-status'), { S } = window.reviewDesk;
+        const at = (file, line) => (S.sync.forward(file, line)[0] || {}).page || null;
         return { label: st.getAttribute('aria-label'), title: st.title, build: S.manifest.build, pages: S.manifest.pdf.pages,
-                 header: document.getElementById('bundle-info').textContent }; });
+                 header: document.getElementById('bundle-info').textContent, related: at('sections/related.tex', 3), intro: at('sections/intro.tex', 3),
+                 options: [...document.querySelectorAll('#compile-level option')].map((o) => o.textContent) }; });
       const build = (await (await page.request.get(`${args.base}/api/p/${args.project}/compile`)).json()).build;
       await page.click('#build-status');
       const dialog = await page.textContent('#build-title') + ' | ' + await page.textContent('#build-summary');
       await page.click('#build-close');
       const pdfFile = path.join(args.data, 'bundles', args.project, build.bundle, 'document.pdf');
-      return { stored, running, shown, build, dialog, pdfFile, pdf: fs.readFileSync(pdfFile, 'latin1'),
-               text: execFileSync('pdftotext', [pdfFile, '-']).toString() };
+      const pageTexts = [];
+      for (let n = 1; n <= shown.pages; n++) pageTexts.push(execFileSync('pdftotext', ['-f', String(n), '-l', String(n), pdfFile, '-']).toString());
+      const bib = Object.keys(JSON.parse(fs.readFileSync(path.join(path.dirname(pdfFile), 'bib.json'), 'utf8'))).length;
+      return { stored, running, shown, build, dialog, pdfFile, text: pageTexts.join('\f'), pageTexts, bib };
     };
+    // the printed number of the page that holds `words` (the plain page style: the page's last line)
+    const printed = (r, words) => { const t = r.pageTexts.find((x) => x.includes(words)); return t ? t.trim().split('\n').pop().trim() : null; };
     const opts = await page.evaluate(() => [...document.querySelectorAll('#compile-level option')].map((o) => ({ value: o.value, hidden: o.hidden, disabled: o.disabled, title: o.title, text: o.textContent })));
-    check('compile level: a dropdown in the settings (the project lists parts to skip), the skip option naming them on hover; no gain shown without a measurement; no Compile chapter button',
-      !(await page.$eval('#compile-level-label', (el) => el.hidden)) && opts.map((o) => o.value).join() === 'normal,skip' &&
-      opts.every((o) => !o.hidden && !o.disabled) && opts.map((o) => o.text).join('|') === 'Full|Skip listed parts' &&
-      opts[1].title.includes('sections/related.tex') && !(await page.$('#compile-chapter')) && !(await page.$('#fast-compile')), JSON.stringify(opts));
-    const skip = await compileAt('skip');
-    const skipMain = fs.readFileSync(path.join(path.dirname(skip.build.build_log), 'skip-src', 'main.tex'), 'utf8');
-    check('skip listed parts: the level reaches the build, the listed part is commented out in the build copy only and missing from the PDF, the rest typeset',
-      skip.stored === 'skip' && skip.build.level === 'skip' && !skip.build.full_build &&
-      skip.shown.build.level === 'skip' && JSON.stringify(skip.shown.build.skipped) === '["sections/related.tex"]' &&
-      /^%% skipped \(compile level\): \\input\{sections\/related\}$/m.test(skipMain) &&
-      !skip.text.includes('Two older works') && /Introduction/.test(skip.text) && !skip.text.includes('??') &&
-      skip.shown.label.includes('without sections/related.tex') && skip.dialog.includes('without sections/related.tex') &&
-      /parts skipped/.test(skip.shown.header),
-      JSON.stringify({ stored: skip.stored, build: skip.build.level, full: skip.build.full_build, shown: skip.shown, dialog: skip.dialog }));
+    check('compile level: a dropdown in the settings, Full with the seconds of its last build here, Edited part only with none yet; no Compile chapter button',
+      !(await page.$eval('#compile-level-label', (el) => el.hidden)) && opts.map((o) => o.value).join() === 'normal,part' &&
+      opts.every((o) => !o.hidden && !o.disabled) && /^Full \(last [\d.]+ s\)$/.test(opts[0].text) && opts[1].text === 'Edited part only' &&
+      opts[1].title.includes('changed since the last full compile') && !(await page.$('#compile-chapter')) && !(await page.$('#fast-compile')), JSON.stringify(opts));
+    const pdfl = await compileAt('part');
+    check('edited part only on a pdflatex project: the full compile instead, the reason in the status and the build log, the whole document',
+      pdfl.stored === 'part' && pdfl.build.level === 'part' && /needs LuaLaTeX, not pdflatex/.test(pdfl.build.full_build) &&
+      pdfl.shown.build.level === 'normal' && pdfl.shown.title.includes('Full compile instead of the edited part only: the edited-part build needs LuaLaTeX') &&
+      pdfl.dialog.includes('full compile instead of the edited part only') && pdfl.text.includes('Two older works') &&
+      pdfl.shown.pages === normal.pages && pdfl.shown.header === '' && /^Full \(last [\d.]+ s\)$/.test(pdfl.shown.options[0]) &&
+      pdfl.shown.options[1] === 'Edited part only',
+      JSON.stringify({ build: pdfl.build, shown: pdfl.shown, dialog: pdfl.dialog }));
+    // the example as a LuaLaTeX project (the build config, read by each build) whose last part
+    // starts on a page of its own (same line count, so the plan's lines stay)
+    const conf = JSON.parse(fs.readFileSync(args.config, 'utf8'));
+    const setEngine = (engine) => { conf.projects[args.project].build.engine = engine; fs.writeFileSync(args.config, JSON.stringify(conf, null, 1)); };
+    const relatedFile = path.join(args.source, args.prefix, 'sections', 'related.tex'), introFile = path.join(args.source, args.prefix, 'sections', 'intro.tex');
+    const relatedText = fs.readFileSync(relatedFile, 'utf8'), introText = fs.readFileSync(introFile, 'utf8');
+    setEngine('lualatex');
+    fs.writeFileSync(relatedFile, relatedText.replace('\\section{Older works}', '\\clearpage\\section{Older works}'));
+    const first = await compileAt('part');
+    check('edited part only after a pdflatex build: the full compile instead (no part records yet), now with LuaLaTeX',
+      first.build.level === 'part' && /no probe records/.test(first.build.full_build) && first.text.includes('Two older works') &&
+      first.text.includes('Introduction'), JSON.stringify({ build: first.build, shown: first.shown }));
+    fs.writeFileSync(relatedFile, relatedText.replace('\\section{Older works}', '\\clearpage\\section{Older works}')
+      .replace('set the scene', 'set the whole scene'));
+    const part = await compileAt('part');
+    // sections/related is the last part, its last page shared with the bibliography: nothing is
+    // left out, and the .aux lines written after it are the full compile's (onlypart.check)
+    check('edited part only: one pass up to the end of the edited part (sections/related) with the full compile\'s section and page numbers; the parts before it as in the full compile, SyncTeX on the partial PDF; the level and its seconds shown',
+      part.build.level === 'part' && !part.build.full_build && part.shown.build.level === 'part' && part.shown.build.part === 'sections/related' &&
+      part.shown.build.passes === 1 && part.text.includes('set the whole scene') && part.text.includes('Introduction') &&
+      /3\s+Older works/.test(part.text) && printed(part, 'set the whole scene') === printed(first, 'set the scene') &&
+      part.shown.pages === first.shown.pages && part.shown.related === first.shown.related && part.shown.related !== null && part.shown.intro === first.shown.intro && part.bib > 0 && part.bib === first.bib &&
+      part.shown.label.includes('only sections/related') && /edited part only/.test(part.shown.header) && part.dialog.includes('not the final PDF') &&
+      /^Edited part only \(last [\d.]+ s\)$/.test(part.shown.options[1]) && /^Full \(last [\d.]+ s\)$/.test(part.shown.options[0]),
+      JSON.stringify({ build: part.build, shown: part.shown, first: first.shown, dialog: part.dialog, bib: [part.bib, first.bib], page: printed(part, 'set the whole scene'), full: printed(first, 'set the scene') }));
+    fs.writeFileSync(introFile, introText.replace('This is the first', 'This is the very first'));
+    const two = await compileAt('part');
+    check('edited part only, edits in two parts: the full compile instead, the reason shown',
+      two.build.level === 'part' && two.build.full_build === 'the edited files are in 2 top-level parts' &&
+      two.text.includes('very first') && two.text.includes('set the whole scene') && two.shown.header === '' &&
+      two.shown.title.includes('the edited files are in 2 top-level parts'), JSON.stringify({ build: two.build, shown: two.shown }));
+    fs.writeFileSync(relatedFile, relatedText);
+    fs.writeFileSync(introFile, introText);
+    setEngine('pdflatex');
     const back = await compileAt('normal');
     check('compile level back to full: the whole document again, nothing about the level in the header',
       back.stored === 'normal' && back.shown.build.level === 'normal' && back.text.includes('Two older works') &&
@@ -1990,6 +2052,38 @@ try {
       srcGit('log', '-1', '--format=%s') === 'E2E: commit the appended line' &&
       srcGit('show', '--name-only', '--format=', 'HEAD') === `examples/paper/${plan.otherFile}` &&
       !srcGit('status', '--porcelain', '--', `examples/paper/${plan.otherFile}`), `${said} | mark ${after || 'gone'} | ${head.slice(0, 7)}`);
+
+    // discard: a saved line thrown away from the change view, after a confirmation naming it;
+    // the file on disk is HEAD's again and the editor and the marks show it without a reload
+    const onDisk = () => fs.readFileSync(`${args.source}/examples/paper/${plan.otherFile}`, 'utf8');
+    const headText = onDisk();
+    await page.evaluate(() => { document.getElementById('message').textContent = ''; const { cm } = window.reviewDesk; cm.replaceRange('% e2e: a line to discard\n', { line: 0, ch: 0 }); cm.focus(); });
+    await page.keyboard.press('Control+s');
+    await page.waitForFunction(() => /Saved .* to the working tree/.test(document.getElementById('message').textContent));
+    await page.waitForFunction(() => ((window.reviewDesk.cm.lineInfo(0).gutterMarkers || {})['rd-diff'] || {}).className,
+      null, { timeout: 5000 }).catch(() => {});
+    await page.evaluate(() => window.reviewDesk.diff.gutter.toggleAt(0));
+    await page.click('.CodeMirror .rd-diff-view .rd-discard-hunk');
+    const question = await page.evaluate(() => (document.querySelector('.CodeMirror .rd-discard-question') || {}).textContent || '');
+    await page.keyboard.press('Escape');
+    const kept = await page.evaluate(() => !document.querySelector('.CodeMirror .rd-discard-form') && !!document.querySelector('.CodeMirror .rd-diff-view'));
+    check('Discard asks first, naming the line and the file; Esc cancels it and nothing is discarded',
+      question === `Discard the change at line 1 of ${plan.otherFile}? This cannot be undone.` && kept &&
+      onDisk() === '% e2e: a line to discard\n' + headText, `${question} | ${kept}`);
+    await page.click('.CodeMirror .rd-diff-view .rd-discard-hunk');
+    await page.click('.CodeMirror .rd-discard-go');
+    await page.waitForFunction(() => /^Discarded/.test(document.getElementById('message').textContent), null, { timeout: 10000 }).catch(() => {});
+    await page.waitForFunction(() => !window.reviewDesk.cm.getValue().includes('e2e: a line to discard') &&
+      !((window.reviewDesk.cm.lineInfo(0).gutterMarkers || {})['rd-diff']), null, { timeout: 8000 }).catch(() => {});
+    const restored = await page.evaluate((f) => {
+      const { cm, S } = window.reviewDesk;
+      return { said: document.getElementById('message').textContent, text: cm.getValue(), dirty: S.docs.get(f).dirty,
+               mark: !!(cm.lineInfo(0).gutterMarkers || {})['rd-diff'] };
+    }, plan.otherFile);
+    check('a confirmed Discard restores HEAD\'s text on disk and in the editor, and its mark goes, without a reload',
+      restored.said === `Discarded the change at line 1 of ${plan.otherFile}` && onDisk() === headText &&
+      restored.text === headText && !restored.dirty && !restored.mark &&
+      !srcGit('status', '--porcelain', '--', `examples/paper/${plan.otherFile}`), JSON.stringify({ ...restored, text: restored.text.slice(0, 60) }));
   }
 
   // -- a saved edit of another file shows against HEAD in the diff gutter ------------

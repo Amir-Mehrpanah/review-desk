@@ -19,6 +19,11 @@
 // hunks of the file): a message field; Enter closes the change view at once, then POST
 // /api/p/P/commit (reviewdesk/source.py) commits in the source repository; the message
 // line says "Committed <hash>" (or the error), then the marks are refetched.
+// Discard: beside them, [Discard] (this hunk) and [Discard file] (all hunks) throw the
+// same uncommitted changes away in the working tree (HEAD's lines come back). Irreversible:
+// a confirmation naming the lines and the file first; Discard there closes the change view,
+// POST /api/p/P/discard (reviewdesk/source.py) writes the file, and the desk reloads it
+// (app.restored) as after a change on disk.
 import { h } from './dom.js';
 
 export const GUTTER = 'rd-diff';
@@ -38,7 +43,8 @@ function hunkRef(path, hunk) {
   return `${path}:${last > hunk.start ? `${hunk.start}-${last}` : hunk.start}`;
 }
 
-// [Commit] [Commit file] under a hunk. actions: {path, commit(hunk | null, message)}; close():
+// [Commit] [Commit file] [Discard] [Discard file] under a hunk. actions: {path,
+// commit(hunk | null, message), discard(hunk | null)}; close():
 // closes the change view. A button opens a message field (prefilled) with Commit and Cancel;
 // Enter or Commit closes the change view at once and commits (actions.commit reports the
 // outcome on the desk's message line); Esc (cancelCommitForm) or Cancel closes the field.
@@ -48,7 +54,13 @@ function commitBar(hunk, actions, close) {
                   onclick: () => open(hunk) }, 'Commit'),
     ' ',
     h('button', { type: 'button', class: 'rd-commit-file', title: 'Commit every change of this file in the source repository',
-                  onclick: () => open(null) }, 'Commit file'));
+                  onclick: () => open(null) }, 'Commit file'),
+    ' ',
+    h('button', { type: 'button', class: 'rd-discard-hunk', title: 'Throw this uncommitted change away (HEAD\'s lines come back)',
+                  onclick: () => ask(hunk) }, 'Discard'),
+    ' ',
+    h('button', { type: 'button', class: 'rd-discard-file', title: 'Throw every uncommitted change of this file away (the file at HEAD)',
+                  onclick: () => ask(null) }, 'Discard file'));
   const bar = h('div', { class: 'rd-commit-bar' }, buttons);
   function open(which) {
     const input = h('input', { type: 'text', class: 'rd-commit-message', 'aria-label': 'Commit message', maxlength: '2000' });
@@ -69,6 +81,23 @@ function commitBar(hunk, actions, close) {
     input.focus();
     input.setSelectionRange(input.value.length, input.value.length);
   }
+  // Discard asks first, naming what goes; the form is the commit form's (Esc, Cancel: cancel)
+  function ask(which) {
+    const what = which ? `the change at ${hunkLines(which)} of ${actions.path}` : `every uncommitted change of ${actions.path}`;
+    const go = h('button', { type: 'submit', class: 'rd-discard-go' }, which ? 'Discard' : 'Discard file');
+    const form = h('form', { class: 'rd-commit-form rd-discard-form', role: 'alertdialog', 'aria-label': 'Confirm discard' },
+      h('span', { class: 'rd-discard-question' }, `Discard ${what}? This cannot be undone.`), go,
+      h('button', { type: 'button', class: 'rd-commit-cancel', onclick: () => cancel(bar) }, 'Cancel'));
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      form.remove();
+      close();
+      actions.discard(which);
+    });
+    buttons.hidden = true;
+    bar.append(form);
+    go.focus();
+  }
   return bar;
 }
 
@@ -81,7 +110,7 @@ function cancel(bar) {
   return true;
 }
 
-// Esc: closes an open commit message field inside `view` first. -> true when it did
+// Esc: closes an open commit message field (or discard confirmation) inside `view` first. -> true when it did
 export function cancelCommitForm(view) {
   const bar = view && view.querySelector('.rd-commit-bar');
   return !!bar && cancel(bar);
@@ -370,13 +399,16 @@ export class DiffDesk {
     return this.cache.get(key).then((data) => {
       const rev = data.rev || '';
       const base = !rev || rev.startsWith(t.base) ? t.base : `${t.base} (${rev.slice(0, 8)})`;
-      return { path: t.path, base, hunks: data.hunks || [], actions: data.can_commit ? this.actions(t.path) : null };
+      return { path: t.path, base, hunks: data.hunks || [], actions: data.can_commit ? this.actions(t.path, data.sha) : null };
     });
   }
 
   // the commit buttons of a file's hunks: POST /api/p/P/commit in the source repository,
-  // the outcome on the message line; on success HEAD has moved: refetch, the committed marks go
-  actions(path) {
+  // the outcome on the message line; on success HEAD has moved: refetch, the committed marks go.
+  // discard: POST /api/p/P/discard of the text these hunks came from (sha, its blob id);
+  // refused here while the editor has unsaved edits of the file; on success the desk
+  // reloads the file (app.restored) and refetches the marks
+  actions(path, sha) {
     const { S, api, say } = this.app;
     return {
       path,
@@ -384,6 +416,17 @@ export class DiffDesk {
         say('Committing…');
         return api(`/api/p/${S.project}/commit`, hunk ? { path, hunk, message } : { path, all: true, message })
           .then((out) => { say(`Committed ${out.short}`); this.reset(); }, (e) => say(e.message, true));
+      },
+      discard: (hunk) => {
+        const entry = S.docs.get(path);
+        if (entry && entry.dirty) { say(`${path} has unsaved edits: save or undo them first; nothing was discarded`, true); return Promise.resolve(); }
+        say('Discarding…');
+        return api(`/api/p/${S.project}/discard`, hunk ? { path, sha, hunk } : { path, sha, all: true })
+          .then(async (out) => {
+            say(hunk ? `Discarded the change at ${hunkLines(hunk)} of ${path}` : `Discarded every uncommitted change of ${path}`);
+            if (this.app.restored) await this.app.restored(path, out);
+            this.reset();
+          }, (e) => say(e.message, true));
       },
     };
   }

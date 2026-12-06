@@ -7,7 +7,7 @@
 # below, with that project's node names, files, lines and pages) come from
 # tests/e2e/local/<project>.json, which git ignores.
 # Needs Node 18+ and playwright-core:  (cd var/tools && npm install playwright-core)
-# The real data directory is not touched.
+# The real data directory is not touched, nor (for the example) the real build directory.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PROJECT="${1:-paper}"; BROWSER="${2:-chromium}"; EXE="${3:-}"
@@ -21,7 +21,7 @@ else
   CFG="$ROOT/review-desk.local.json"; LOCAL="$ROOT/tests/e2e/local/$PROJECT.json"
   [ -f "$LOCAL" ] || { echo "run.sh: no $LOCAL (the PLAN object for project $PROJECT)" >&2; exit 2; }
 fi
-rm -rf "$DATA"; mkdir -p "$DATA" "$SHOTS"
+rm -rf "$DATA" "$DATA-build"; mkdir -p "$DATA" "$SHOTS"
 CONF="$ROOT/var/e2e/$PROJECT-$BROWSER.json"
 # The project's sources come from a throwaway clone of its repository (for the example, this
 # repository, whose history holds the hitl item's base), with the working tree's LaTeX root
@@ -59,6 +59,8 @@ for name, p in cfg["projects"].items():
         copy = os.path.join(os.path.dirname(data), os.path.basename(data) + "-plans", name)
         shutil.rmtree(copy, ignore_errors=True); shutil.copytree(p["plan_dir"], copy); p["plan_dir"] = copy
     work = os.path.normpath(os.path.join(root, p["build"]["work_dir"]))
+    if name == project == "paper":   # the example builds in a throwaway build directory of its own
+        work = data + "-build"
     p["build"]["work_dir"] = work
     stem = os.path.splitext(p["main"])[0]
     if name == project:       # the throwaway clone (see above); the writing root too when it is in that repository

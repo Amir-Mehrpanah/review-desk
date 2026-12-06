@@ -493,18 +493,37 @@ class Store:
                         path = os.path.join(pending, name)
                         entry = util.read_json(path) or {}
                         entry.update(state="working", claimed=util.now(), claimed_by=by, note=note)
+                        entry.pop("step", None)
+                        entry.pop("step_time", None)
                         util.write_json(path, entry)
                         claimed.append(entry)
         if not claimed:
             raise StoreError("no pending request on thread " + thread_id)
         return claimed
 
+    def step(self, thread_id, messages, text):
+        """Record what the session working on the thread's requests is doing now: `text`,
+        a short line, started now, on those of `messages` (request message ids) that are
+        still pending and being worked on (one answered meanwhile is left alone)."""
+        text = " ".join((text or "").split())[:200]
+        pending = self._queue_dir("pending")
+        with self._locked():
+            for message in messages:
+                path = os.path.join(pending, "{}--{}.json".format(thread_id, message))
+                entry = util.read_json(path) if os.path.isfile(path) else None
+                if entry and entry.get("state") == "working":
+                    entry.update(step=text, step_time=util.now())
+                    util.write_json(path, entry)
+
     def requests(self):
-        """Thread id -> the state of its pending request: {state, time, note}."""
+        """Thread id -> the state of its pending request: {state, time, note}, and for one
+        being worked on the session's latest step when it reported one: {step, step_time}."""
         out = {}
         for entry in self.queue():
             if entry.get("state") == "working":
                 out[entry["thread"]] = {"state": "working", "time": entry.get("claimed"), "note": entry.get("note", "")}
+                if entry.get("step"):
+                    out[entry["thread"]].update(step=entry["step"], step_time=entry.get("step_time"))
             else:
                 out.setdefault(entry["thread"], {"state": "queued", "time": entry["time"], "note": ""})
         return out

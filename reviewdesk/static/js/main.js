@@ -1161,15 +1161,29 @@ function trashButton(t, m, msg) {
 }
 
 // A pending @claude request: queued until Claude claims it (`queue claim`), then working.
+// While Claude works, the session's latest step (store.step: a tool call's description,
+// "Reading FILE", its latest text) shows under the line, with how long ago it started.
 function requestLabel(r) {
-  return r.state === 'working' ? 'Claude is working…' + (r.note ? ' ' + r.note : '') : 'queued — waiting for Claude';
+  return r.state === 'working' ? 'Claude is working…' + (r.note ? ' ' + r.note : '') + (r.step ? ' — ' + r.step : '')
+    : 'queued — waiting for Claude';
 }
 function requestChip(r) {
   return h('div', { class: 'request-chip ' + r.state, role: 'status' },
     r.state === 'working' ? h('span', { class: 'spinner', 'aria-hidden': 'true' }) : null,
     h('span', {}, r.state === 'working' ? 'Claude is working…' : 'queued — waiting for Claude'),
     r.state === 'working' && r.note ? h('span', { class: 'request-note' }, r.note) : null,
-    r.time ? h('span', { class: 'muted small' }, ' since ' + when(r.time)) : null);
+    r.time ? h('span', { class: 'muted small' }, ' since ' + when(r.time)) : null,
+    r.state === 'working' && r.step ? h('div', { class: 'request-step' }, h('span', { class: 'request-step-text' }, r.step),
+      r.step_time ? h('span', { class: 'request-step-ago muted small', dataset: { since: r.step_time } }, ago(r.step_time)) : null)
+      : null);
+}
+// how long ago an ISO time was: "12 s ago", "3 min ago", "1 h 5 min ago"
+function ago(iso) {
+  const s = Math.max(0, Math.round((Date.now() - new Date(iso)) / 1000));
+  if (isNaN(s)) return '';
+  if (s < 60) return `${s} s ago`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  return `${Math.floor(s / 3600)} h ${Math.floor(s / 60) % 60} min ago`;
 }
 
 // The angles of one unit. For a plan node with goal data `gnode`, each proposal is matched
@@ -1443,43 +1457,34 @@ function runningBuild() {
 
 function secondsSince(build) { return Math.round(build.elapsed + (performance.now() - B.at) / 1000); }
 
-// compile level (bundle.LEVELS): per viewer, default normal; the select offers "skip" only
-// when the project lists parts to skip (Builds.skip)
+// compile level (bundle.LEVELS): per viewer, default normal
 function compileLevel() {
   let v = null;
   try { v = localStorage.getItem('rd-compile-level'); } catch (e) { /* private mode */ }
   const opt = v && [...$('compile-level').options].find((o) => o.value === v && !o.hidden && !o.disabled);
   return opt ? v : 'normal';
 }
-// what a build at the skip level leaves out: a build status or manifest.build (its
-// `skipped` parts), or a running build (the parts the project lists now); '' for a full build
+// what a build at the part level holds: a build status or manifest.build (its `part`, once
+// built), or a running build; '' for a full build (a part build that ran as a full one too)
 function levelText(b, short) {
-  if (b.level !== 'skip') return '';
-  const parts = b.skipped || (B.info && B.info.skip) || [];
-  return short ? 'parts skipped' : `without ${parts.join(', ')}`;
+  if (b.level !== 'part' || b.full_build) return '';
+  return short || !b.part ? 'edited part only' : `only ${b.part}`;
 }
 
-// the short status text of a skip-parts compile that runs as a full one (the reason: bundle.full_build_reason)
-function fullShort(reason) {
-  return /citation|\.bib/.test(reason) ? 'Full compile (bib/cites changed)' : 'Full compile (refs changed)';
-}
+// a duration in seconds as the level labels show it
+function secondsText(n) { return n < 10 ? `${Math.round(n * 10) / 10}` : `${Math.round(n)}`; }
 
 function drawBuild() {
   const info = B.info || {}, btn = $('compile'), st = $('build-status');
   btn.hidden = !info.can_build;
   const run = runningBuild(), b = info.build;
-  // compile level: offered when the project lists parts to skip (or lists them wrongly: the error on hover)
-  const skips = (info.skip || []).length > 0;
-  $('compile-level-label').hidden = !info.can_build || !(skips || info.skip_error);
-  const skipOpt = $('compile-level').querySelector('option[value="skip"]');
-  skipOpt.hidden = !(skips || info.skip_error);
-  skipOpt.disabled = !skips;
-  skipOpt.title = skips ? `Without ${info.skip.join(', ')} (the build config's "skip"); ` +
-    'references to them come from the last full compile' : info.skip_error || '';
-  for (const o of $('compile-level').options) {   // the gain the project measured for the level (build config "faster")
-    const n = info.faster && info.faster[o.value];
-    const label = o.dataset.label && (n ? `${o.dataset.label} (${Math.round(n)}% faster)` : o.dataset.label);
-    if (label && o.textContent !== label) o.textContent = label;
+  $('compile-level-label').hidden = !info.can_build;
+  // each level with what this desk measured for the project: its last build's seconds (compile.py durations)
+  const durations = (run && run.project === S.project ? run : b || {}).durations || {};
+  for (const o of $('compile-level').options) {
+    const n = durations[o.value];
+    const label = typeof n === 'number' ? `${o.dataset.label} (last ${secondsText(n)} s)` : o.dataset.label;
+    if (o.textContent !== label) o.textContent = label;
   }
   if ($('compile-level').value !== compileLevel()) $('compile-level').value = compileLevel();
   btn.textContent = run ? 'Compiling…' : 'Compile';
@@ -1489,8 +1494,8 @@ function drawBuild() {
   if (run && run.project !== S.project) {
     text = `Another build is running (${run.project}, started by ${run.user}, ${secondsSince(run)} s)`;
     st.classList.add('running');
-  } else if (run && run.full_build) {   // a skip-parts build that turned into a full one: minutes, not seconds
-    text = `${fullShort(run.full_build)} · ${secondsSince(run)} s · started by ${run.user}`;
+  } else if (run && run.full_build) {   // a part build that runs as a full one (the reason on hover)
+    text = `Full compile instead · ${secondsSince(run)} s · started by ${run.user}`;
     st.classList.add('running');
   } else if (run) {
     text = `Compiling${levelText(run) ? ' · ' + levelText(run) : ''} · ${secondsSince(run)} s · started by ${run.user}`;
@@ -1520,7 +1525,7 @@ function drawBuild() {
   st.replaceChildren(...(icon ? [icon] : []), ...(clean ? [] : [text]));
   if (clean) st.insertAdjacentHTML('beforeend', INFO);
   st.setAttribute('aria-label', text);
-  st.title = full ? `${clean ? text + '\n' : ''}Full compile instead of skipping parts: ${full}. Click for the build log`
+  st.title = full ? `${clean ? text + '\n' : ''}Full compile instead of the edited part only: ${full}. Click for the build log`
     : clean ? `${text}\nClick for the build log` : levelText(run || b || {}) ? `${text}\nShow the build log` : 'Show the build log';
   st.hidden = !text;
   if (!$('build-dialog').open) return;
@@ -1535,6 +1540,7 @@ function drawBuildDialog() {
   $('build-title').textContent = `Build of ${b.project}${levelText(b) ? ', ' + levelText(b) : ''}`;
   $('build-summary').textContent = `Started by ${b.user} at ${when(b.started)}, ${state}` +
     (levelText(b) ? ' · not the final PDF' : '') +
+    (b.full_build ? ` · full compile instead of the edited part only: ${b.full_build}` : '') +
     (b.state === 'failed' && b.message ? ` — ${b.message}` : '') + (b.bundle && b.state === 'ok' ? ` · bundle ${b.bundle}` : '') +
     (b.marks_dropped ? ` · built without marks: the build with marks failed (${b.marks_dropped}); its log is build-marked.log` : '');
   const errs = b.latex_errors || [];
@@ -1692,7 +1698,9 @@ function drawSettings() {
 }
 
 // a popover dialog: opens under the gear, focus moves in; Esc or a click outside closes it
-// (native popover), and focus goes back to the gear
+// (native popover), and focus goes back to the gear. Focus moves in by the Theme select's
+// autofocus (index.html), which the popover's own show step focuses as it opens; the toggle
+// event comes a task later, so focusing there left a moment with the panel open and focus out.
 function wireSettings() {
   const panel = $('settings'), gear = $('settings-btn');
   panel.addEventListener('beforetoggle', (ev) => {
@@ -1703,8 +1711,7 @@ function wireSettings() {
     panel.style.right = `${Math.max(4, document.documentElement.clientWidth - r.right)}px`;
   });
   panel.addEventListener('toggle', (ev) => {
-    if (ev.newState === 'open') $('theme').focus();
-    else if (!document.activeElement || document.activeElement === document.body || panel.contains(document.activeElement)) gear.focus();
+    if (ev.newState !== 'open' && (!document.activeElement || document.activeElement === document.body || panel.contains(document.activeElement))) gear.focus();
   });
   $('default-model').addEventListener('change', async (ev) => {
     const was = S.defaultModel;
@@ -1784,6 +1791,11 @@ function wire() {
     refreshReview().catch(() => {});
   }, 4000);
 
+  // the age of each step shown (requestChip) goes on between the polls
+  setInterval(() => {
+    for (const el of document.querySelectorAll('.request-step-ago[data-since]')) el.textContent = ago(el.dataset.since);
+  }, 1000);
+
   // the divider between a list and the detail panel (the pair moves between panes, see placeDetail)
   const hbar = $('split-detail');
   hbar.addEventListener('pointerdown', (ev) => {
@@ -1846,9 +1858,17 @@ async function boot() {
   // hitlBase(path): the selected hitl item's base revision when `path` is one of its places, else null
   window.reviewDesk = { S, pdf, cm, layout, openFile, save, refreshPlanCheck, hitlBase: hitl.baseFor };          // for the browser tests and for debugging
   // diff gutter: changes against the hitl item's base or HEAD, in the editor and the PDF (diff.js)
+  // restored: a Discard rewrote the file on disk; the desk shows it as after a save (the
+  // repo state, grounding) and a change on disk (the editor's text, comments, plan markers)
   diffDesk = new DiffDesk({ cm, pdf, S, api, say, places: (item) => hitl.places(item),
                             hitlBase: (path) => window.reviewDesk.hitlBase && window.reviewDesk.hitlBase(path),
-                            hitlLines: (path) => hitl.baseLines(path) });
+                            hitlLines: (path) => hitl.baseLines(path),
+                            restored: async (path, out) => {
+                              S.repo = out.repo;
+                              updateStale();
+                              if (groundingMarks) groundingMarks.load(S.project).catch((e) => say(e.message, true));
+                              await syncFromDisk(path, out.sha);
+                            } });
   window.reviewDesk.diff = diffDesk;
   // status marks: the plan pane's status icons beside the text, in the editor gutter and the PDF margin
   statusMarks = new StatusMarks({ cm, pdf, S, curLineOf, placeOf, select: (sel) => select(sel, { keep: true }),

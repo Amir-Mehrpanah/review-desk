@@ -119,7 +119,6 @@ class CompileServerTest(unittest.TestCase):
         client = self.start("import shutil; shutil.copyfile({pdf!r}, 'main.pdf'); print('MAIN<' + open('main.tex').read() + '>MAIN')")
         with open(os.path.join(self.top, "tex", "main.tex")) as handle:
             source_lines = handle.read().count("\n")
-        self.assertEqual(client.call("/api/p/demo/compile")[1]["skip"], [])   # no parts listed: the page offers no skip level
         out = client.call("/api/p/demo/compile", {})[1]   # no level: normal
         self.assertEqual(out["build"]["level"], "normal")
         done = self.wait(client)
@@ -128,29 +127,24 @@ class CompileServerTest(unittest.TestCase):
             main = re.search(r"MAIN<(.*)>MAIN", handle.read(), re.S).group(1)
         self.assertEqual(main.count("\n"), source_lines, "a line moved: SyncTeX lines would not be the source's")
         manifest = client.call("/api/p/demo/manifest")[1]["manifest"]
-        self.assertEqual((manifest["build"]["level"], manifest["build"]["skipped"]), ("normal", None))
-        for level in ("fast", "figures"):   # no such level
+        self.assertEqual((manifest["build"]["level"], manifest["build"]["part"]), ("normal", None))
+        self.assertEqual(done["durations"], {"normal": done["seconds"]})   # the level's last build, for its label
+        for level in ("fast", "figures", "skip"):   # no such level
             self.assertEqual(client.call("/api/p/demo/compile", {"level": level})[0], 400)
-        status, out, _ = client.call("/api/p/demo/compile", {"level": "fast"})
-        self.assertEqual(status, 400)
-        status, out, _ = client.call("/api/p/demo/compile", {"level": "skip"})
-        self.assertEqual(status, 400)   # the config lists no parts to skip
-        self.assertIn("no parts to skip", out["error"])
-        self.set_build(skip=["sec/nothere.tex"])
-        info = client.call("/api/p/demo/compile")[1]
-        self.assertEqual(info["skip"], [])
-        self.assertIn("sec/nothere.tex is not a top-level", info["skip_error"])
-        self.assertEqual(client.call("/api/p/demo/compile", {"level": "skip"})[0], 400)
-        self.assertEqual(info["faster"], {})   # no measured gain: the page shows none
-        self.set_build(skip=["sec/intro.tex"], faster={"figures": 9, "skip": 62, "normal": -1})
-        info = client.call("/api/p/demo/compile")[1]
-        self.assertEqual((info["skip"], info["faster"]), (["sec/intro.tex"], {"skip": 62}))
-        out = client.call("/api/p/demo/compile", {"level": "skip"})[1]
-        self.assertEqual(out["build"]["level"], "skip")
-        done = self.wait(client)   # the stand-in writes no .aux: no full build to take references from
-        self.assertEqual((done["state"], done["full_build"]), ("ok", "no full build yet"), done)
+        out = client.call("/api/p/demo/compile", {"level": "part"})[1]
+        self.assertEqual(out["build"]["level"], "part")
+        self.assertEqual(out["build"]["durations"], done["durations"])   # shown while it runs
+        part = self.wait(client)   # the build config's engine is pdflatex: the full build, with the reason
+        self.assertEqual(part["state"], "ok", part)
+        self.assertIn("needs LuaLaTeX, not pdflatex", part["full_build"])
+        self.assertEqual(part["durations"], {"normal": part["seconds"]})   # it ran as a full build
         manifest = client.call("/api/p/demo/manifest")[1]["manifest"]
-        self.assertEqual((manifest["build"]["level"], manifest["build"]["skipped"]), ("normal", None))
+        self.assertEqual((manifest["build"]["level"], manifest["build"]["part"]), ("normal", None))
+        self.assertIn("needs LuaLaTeX", manifest["build"]["full_build"])
+        self.set_build(engine="lualatex")
+        part = (self.wait(client) if client.call("/api/p/demo/compile", {"level": "part"})[1]["started"] else None)
+        self.assertEqual(part["full_build"], "no edited file")   # nothing changed since the full build
+        self.assertEqual(sorted(part["durations"]), ["normal"])
 
     def set_build(self, **changes):
         with open(self.cfg.path) as handle:
@@ -182,6 +176,33 @@ class CompileServerTest(unittest.TestCase):
             json.dump(raw, handle)
         self.cfg.raw = raw
         self.assertEqual(client.call("/api/p/demo/compile", {})[0], 400)
+
+    def test_the_desk_warms_up_after_a_build_but_a_part_build(self):
+        """After a build the desk has the warm LuaLaTeX servers of the next builds ready
+        (Builds.warm, bundle.warm); not after a part build that ran as one (its copy and
+        both servers are as the next builds need them), nor for another engine."""
+        client = self.start(GOOD)
+        builds = self.server.RequestHandlerClass.app.builds
+        self.assertIsNone(builds.warm("demo"))   # pdflatex: no warm server
+        self.set_build(engine="lualatex")
+        calls = []
+        builds.warm = calls.append
+        client.call("/api/p/demo/compile", {})
+        self.assertEqual(self.wait(client)["state"], "ok")
+        self.assertEqual(calls, ["demo"])
+
+        class Done:
+            def wait(self):
+                return 0
+        log = os.path.join(self.tmp.name, "part.log")
+        for text, warmed in (("publish: edited part only: sec/intro (1 edited: sec/intro.tex)\n", []),
+                             ("publish: edited part only: no edited file; running the full build instead\n", ["demo"])):
+            calls.clear()
+            with open(log, "w") as handle:
+                handle.write(text)
+            builds._wait({"id": "b-x", "project": "demo", "level": "part", "started_at": time.time(), "_proc": Done(),
+                          "build_log": log}, log)
+            self.assertEqual(calls, warmed, text)
 
     def test_last_build_survives_a_restart(self):
         client = self.start(GOOD)

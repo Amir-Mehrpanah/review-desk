@@ -37,6 +37,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import zlib
 
 from .grounding import CITE
@@ -69,18 +70,14 @@ MACROS = r"""% review desk: exact citation positions (reviewdesk/citemarks.py); 
 """
 
 
+# a line's code: characters other than % and backslash, and a backslash with the
+# character after it (an escaped %), up to the first unescaped %
+CODE = re.compile(r"(?:[^\\%]+|\\[\s\S]?)*")
+
+
 def _code_end(line):
     """The index where the line's comment starts (an unescaped %), or len(line)."""
-    i = 0
-    while i < len(line):
-        c = line[i]
-        if c == "\\":
-            i += 2
-            continue
-        if c == "%":
-            return i
-        i += 1
-    return len(line)
+    return CODE.match(line).end()
 
 
 COMMAND = re.compile(r"\\([A-Za-z]*cite[A-Za-z]*)")
@@ -332,7 +329,22 @@ def pdf_words(pdf):
     if not shutil.which("pdftotext"):
         return None
     key = _stat_key(pdf)
-    return _words(*key) if key else None
+    if key in _KNOWN:
+        return _KNOWN[key]
+    with _WORDS_LOCK:   # one pdftotext run for a version of the file, also from threads
+        return _words(*key) if key else None
+
+
+_WORDS_LOCK = threading.Lock()
+_KNOWN = {}   # (path, (mtime, size)) -> pdf_words of that version, read by another process (known_words)
+
+
+def known_words(pdf, pages):
+    """pdf_words(pdf) of this version of the file is `pages` (read by another process, for a
+    worker that checks marks); None: nothing known."""
+    key = _stat_key(pdf)
+    if pages is not None and key:
+        _KNOWN[key] = pages
 
 
 def read(path, ids, pdf):

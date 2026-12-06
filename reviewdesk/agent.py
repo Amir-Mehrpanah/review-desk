@@ -50,11 +50,17 @@ Commit does, source.Source.commit: only those hunks are staged) under the
 lock the desk's Save and Commit hold (.commit.lock), so each commit holds only
 its own request's change.
 
+The session prints its events as they happen (--output-format stream-json):
+each goes to its log at once, and the latest step it starts (`step`: a tool
+call's description, "Reading FILE", or its latest text) is recorded on the
+requests it claimed (store.step), so the desk shows under "Claude is working"
+what the session is doing now and since when. Its last event is its result.
+
 State in <data>/review/<project>/agent/: sessions.json (thread -> session id,
 and the threads being run, so that requests interrupted by a restart run
 again) and one log per session in logs/. A session that ends without answering
 its claimed requests gets an answer that states the cause in plain words, from
-its JSON result, exit code and error output (`failure`): finished without
+its result event, exit code and error output (`failure`): finished without
 `queue answer` (with its last words), an error subtype (out of turns, say), a
 usage limit, tools refused permission, a timeout, a failed exit (with its last
 error output), or no result at all; the log path follows, for reference. A
@@ -66,6 +72,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -226,7 +233,7 @@ class Agent:
     def _session(self, thread):
         asked = self.store.claim(thread, NOTE)
         session = self._state()["sessions"].get(thread)
-        args = list(self.command) + ["-p", self.prompt(thread), "--output-format", "json"]
+        args = list(self.command) + ["-p", self.prompt(thread), "--output-format", "stream-json", "--verbose"]
         args += self.conf.get("args") or DEFAULT_ARGS
         if asked[-1].get("model"):
             args += ["--model", self.models.get(asked[-1]["model"], asked[-1]["model"])]
@@ -236,27 +243,44 @@ class Agent:
         timeout = 60 * float(self.conf.get("timeout_minutes", 60))
         env = dict(os.environ)
         env["PATH"] = os.pathsep.join([os.path.expanduser("~/.local/bin"), env.get("PATH", "")])
-        with open(log_path, "w", encoding="utf-8") as log:
-            try:
-                proc = subprocess.run(args, cwd=self.cwd, env=env, stdout=subprocess.PIPE, stderr=log,
-                                      text=True, timeout=timeout)
-                out, code = proc.stdout, proc.returncode
-            except subprocess.TimeoutExpired as error:
-                out, code = error.stdout or "", "timeout"
-            log.flush()
-            with open(log_path, encoding="utf-8", errors="replace") as written:
-                stderr = written.read()          # so far the log holds the session's error output only
-            out = out if isinstance(out, str) else out.decode("utf-8", "replace")
-            log.write(out)
+        # wait for the session's own background work (a workflow it started) instead of
+        # ending the run before the answer is posted; the timeout above still bounds it
+        env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] = "0"
+        messages = [e["message"] for e in asked]
         result = {}
-        for text in [out] + (out or "").strip().split("\n")[::-1]:   # the JSON result is the output's last line
-            try:
-                result = json.loads(text)
-                break
-            except (TypeError, ValueError):
-                continue
-        if not isinstance(result, dict):
-            result = {}
+        with open(log_path, "w", encoding="utf-8") as log, tempfile.TemporaryFile("w+", encoding="utf-8") as err:
+            stopped = threading.Event()
+            with subprocess.Popen(args, cwd=self.cwd, env=env, stdout=subprocess.PIPE, stderr=err,
+                                  encoding="utf-8", errors="replace") as proc:
+                def stop():
+                    stopped.set()
+                    proc.kill()
+                timer = threading.Timer(timeout, stop)
+                timer.start()
+                try:
+                    for line in proc.stdout:        # one event per line, as it happens (stream-json)
+                        log.write(line)
+                        log.flush()
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(event, dict):
+                            continue
+                        if event.get("type") == "result":
+                            result = event
+                        said = step(event, self.cwd)
+                        if said:
+                            self.store.step(thread, messages, said)
+                except BaseException:
+                    proc.kill()                     # the desk failed while it read: the session goes too
+                    raise
+                finally:
+                    timer.cancel()
+            code = "timeout" if stopped.is_set() else proc.returncode
+            err.seek(0)
+            stderr = err.read()
+            log.write(stderr)
         if result.get("session_id"):
             self._update(lambda state: state["sessions"].__setitem__(thread, result["session_id"]))
         mine = {e["message"] for e in asked}
@@ -312,6 +336,49 @@ def _said(text, limit):
     """`text` on one line, its last `limit` characters (… before when cut)."""
     text = " ".join(str(text or "").split())
     return text if len(text) <= limit else "…" + text[-limit:]
+
+
+TOOL_VERBS = {"Read": "Reading", "Edit": "Editing", "MultiEdit": "Editing", "Write": "Writing",
+              "NotebookEdit": "Editing"}   # tools on a file: the verb before its path
+
+
+def step(event, cwd):
+    """What a stream-json event of a running session says it is doing now, as a short
+    line (None when it starts no step): the last tool call or text of an assistant
+    message, the session's own or one of its subagents'. A tool call reads as its
+    `description` when it has one (Bash, Agent), else as the tool on its object
+    ("Reading FILE" with FILE relative to `cwd`, the pattern, URL or query, the todo in
+    progress); text reads as its first line."""
+    message = event.get("message") if event.get("type") == "assistant" else None
+    blocks = message.get("content") if isinstance(message, dict) else None
+    for block in reversed(blocks if isinstance(blocks, list) else []):
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text" and str(block.get("text") or "").strip():
+            return _first(block["text"].strip().split("\n")[0])
+        if block.get("type") == "tool_use":
+            name, given = str(block.get("name") or "a tool"), block.get("input")
+            given = given if isinstance(given, dict) else {}
+            if isinstance(given.get("description"), str) and given["description"].strip():
+                return _first(given["description"])
+            path = given.get("file_path") or given.get("notebook_path")
+            if isinstance(path, str) and path:
+                inside = os.path.relpath(path, cwd)
+                return "{} {}".format(TOOL_VERBS.get(name, name), path if inside.startswith("..") else inside)
+            todos = [t for t in given.get("todos") or [] if isinstance(t, dict) and t.get("status") == "in_progress"]
+            if todos:
+                return _first(todos[0].get("activeForm") or todos[0].get("content") or name)
+            for key in ("pattern", "url", "query", "skill", "command", "prompt"):
+                if isinstance(given.get(key), str) and given[key].strip():
+                    return _first("{} {}".format(name, given[key]))
+            return name
+    return None
+
+
+def _first(text, limit=120):
+    """`text` on one line, its first `limit` characters (… after when cut)."""
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
 def _minutes(value):

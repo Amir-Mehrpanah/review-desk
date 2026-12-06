@@ -43,17 +43,17 @@
   </section>
   <section>
     <label class="field"><span>Theme</span>
-      <select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+      <select id="theme" autofocus><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
     <label class="field"><span>Claude's default model <span id="default-model-info" class="info-icon" role="img" aria-label="Asked by the &#10024; button and by any request without @claude, @opus or @fable; a mention still wins; default leaves the choice to the claude CLI. Saved for you on the server." title="Asked by the &#10024; button and by any request without @claude, @opus or @fable; a mention still wins; default leaves the choice to the claude CLI. Saved for you on the server."></span></span>
       <select id="default-model"><option value="default">default</option></select></label>
   </section>
   <section aria-labelledby="build-opts-title">
     <h3 id="build-opts-title">Build</h3>
-    <!-- compile level: per viewer (main.js compileLevel); the skip option only when the project lists parts to skip -->
+    <!-- compile level: per viewer (main.js compileLevel); each option labelled with its last build's seconds -->
     <label id="compile-level-label" class="field" hidden><span>Compile</span>
       <select id="compile-level" title="What Compile builds">
-        <option value="normal" title="The whole document as it will be printed">Full</option>
-        <option value="skip" data-label="Skip listed parts" hidden>Skip listed parts</option>
+        <option value="normal" data-label="Full" title="The whole document as it will be printed">Full</option>
+        <option value="part" data-label="Edited part only" title="Only the part of the document (a top-level \input or \include of the main file) that holds the files changed since the last full compile, with the full compile's numbers and pages; a full compile when that cannot be exact">Edited part only</option>
       </select></label>
   </section>
   <section aria-labelledby="marks-title">

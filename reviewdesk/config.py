@@ -29,15 +29,8 @@ example paper.
             "path": ["/path/to/tex/bin"],          optional: prepended to PATH; default:
                                                    the TeX already on PATH
             "env": {"OSFONTDIR": "/path/to/fonts"},
-            "marks": true,                         optional: false builds without the desk's
+            "marks": true                          optional: false builds without the desk's
                                                    position marks (bundle.run_build)
-            "skip": ["appendix/papers.tex"],       optional: top-level \\input or \\include files of
-                                                   the main file's body that the compile level
-                                                   "skip" leaves out (skipparts.py); without it
-                                                   the page offers no such level
-            "faster": {"skip": 60}                 optional: how much faster than a normal build
-                                                   each level measured on this project, in
-                                                   percent; the page shows "(N% faster)"
           },
           "writing": {                               optional: the Goal tab's Write paragraph
             "scripts": "/path/to/wf",              the folder of the built writing-loop scripts

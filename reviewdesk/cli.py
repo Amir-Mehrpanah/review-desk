@@ -1,6 +1,7 @@
 """review-desk: the one command-line entry point.
 
     review-desk publish PROJECT          build with SyncTeX, write a bundle, serve it
+    review-desk warm PROJECT             have its builds' warm LuaLaTeX servers ready (the desk runs it)
     review-desk serve [--port N]         run the web app on 127.0.0.1
     review-desk user add NAME            add a reviewer name (optional)
     review-desk comments list PROJECT    read the comment threads
@@ -82,6 +83,11 @@ def cmd_publish(args):
         print("  build: {} s, peak memory {} MB".format(manifest["build"]["seconds"], manifest["build"]["peak_rss_mb"]))
         if manifest["build"].get("marks_dropped"):
             print("  built without marks: the build with marks failed ({})".format(manifest["build"]["marks_dropped"]))
+
+
+def cmd_warm(args):
+    cfg = _config(args)
+    bundle.warm(cfg.project(args.project), cfg.data_dir)
 
 
 def cmd_activate(args):
@@ -498,9 +504,13 @@ def build_parser():
     p.add_argument("--to", metavar="HOST:DATA_DIR", help="send the bundle to another machine's data directory (rsync, ssh)")
     p.add_argument("--remote-command", help="the review-desk command on that machine (default: review-desk)")
     p.add_argument("--level", choices=bundle.LEVELS, default="normal",
-                   help="skip: without the top-level parts the build config lists in \"skip\" "
-                   "(references to them from the last full build)")
+                   help="part: one pass up to the end of the top-level part holding the files changed since "
+                   "the last full build, the parts after it left out (LuaLaTeX); the full build when that cannot be exact")
     p.set_defaults(func=cmd_publish)
+
+    p = sub.add_parser("warm", help="have the warm LuaLaTeX servers of a project's next builds ready, no build (the desk runs it)")
+    p.add_argument("project")
+    p.set_defaults(func=cmd_warm)
 
     p = sub.add_parser("activate", help="serve a bundle already in the data directory (used by publish --to)")
     p.add_argument("project")

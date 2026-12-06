@@ -15,7 +15,7 @@ from reviewdesk import agent, anchor, config, store
 from tests.helpers import ENV, git, make_project
 
 # a stand-in for `claude -p`: records its arguments, answers the thread unless told not to,
-# and prints the JSON result with a session id
+# and prints its result event (stream-json) with a session id
 FAKE = """#!{python}
 import json, os, subprocess, sys
 args = sys.argv[1:]
@@ -23,7 +23,7 @@ with open(os.environ["FAKE_LOG"], "a") as h:
     h.write(json.dumps(args) + "\\n")
 prompt = args[args.index("-p") + 1]
 if "LIMIT" in prompt:
-    print(json.dumps({{"session_id": "s-1", "is_error": True, "api_error_status": 429,
+    print(json.dumps({{"type": "result", "session_id": "s-1", "is_error": True, "api_error_status": 429,
                       "api_error": "usage_limit_reached",
                       "result": "You've hit your Fable limit · resets Dec 2, 3pm. Switch to another model to continue."}}))
     sys.exit(1)
@@ -31,7 +31,7 @@ if "SILENT" not in prompt:
     line = next(l for l in prompt.split("\\n") if "queue answer" in l).split()
     line = line[:line.index("answer") + 3]      # the command up to PROJECT THREAD (the options are optional)
     subprocess.run(line + ["-"], input="done: " + os.getcwd(), text=True, check=True)
-print(json.dumps({{"session_id": "s-1", "result": "ok"}}))
+print(json.dumps({{"type": "result", "session_id": "s-1", "result": "ok"}}))
 """
 
 
@@ -197,7 +197,7 @@ if "EDIT" in prompt:
     subprocess.run(desk + ["queue", "commit", answer[-2], thread], check=True)
     answer += ["--quote", new]
 subprocess.run(answer + ["-"], input="done", text=True, check=True)
-print(json.dumps({{"session_id": "s-" + thread, "result": "ok"}}))
+print(json.dumps({{"type": "result", "session_id": "s-" + thread, "result": "ok"}}))
 """
 
 
@@ -402,6 +402,135 @@ class FailureTest(unittest.TestCase):
     def test_a_usage_limit_quotes_claude_and_names_other_models(self):
         text = self.says({"is_error": True, "api_error": "usage_limit_reached", "result": "You've hit your limit."}, 1, self.LOG)
         self.assertIn("Claude could not answer: You've hit your limit. Ask another model with @opus or @fable.", text)
+
+
+# a stand-in for `claude -p` that streams its events (stream-json): a Bash call, then
+# (once the test creates go1) a Read, then (go2) a line of text, then it answers, writes
+# a line of error output and prints its result event
+STREAMING = """#!{python}
+import json, os, subprocess, sys, time
+args = sys.argv[1:]
+prompt = args[args.index("-p") + 1]
+def say(event):
+    print(json.dumps(event), flush=True)
+def wait(name):
+    for _ in range(600):
+        if os.path.exists(os.path.join(os.environ["FAKE_DIR"], name)):
+            return
+        time.sleep(0.05)
+def tool(name, given, parent=None):
+    say({{"type": "assistant", "parent_tool_use_id": parent,
+         "message": {{"content": [{{"type": "thinking", "thinking": "hm"}}, {{"type": "tool_use", "name": name, "input": given}}]}}}})
+say({{"type": "system", "subtype": "init", "session_id": "s-9"}})
+tool("Bash", {{"command": "ls -la", "description": "List the chapter files"}})
+print("not json", flush=True)
+wait("go1")
+say({{"type": "user", "message": {{"content": [{{"type": "tool_result", "content": "a b"}}]}}}})
+tool("Read", {{"file_path": os.path.join(os.getcwd(), "chapters", "x.tex")}}, parent="toolu_1")
+wait("go2")
+say({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Now I fix the sentence.\\nThen more."}}]}}}})
+wait("go3")
+line = next(l for l in prompt.split("\\n") if "queue answer" in l).split()
+subprocess.run(line[:line.index("answer") + 3] + ["-"], input="done", text=True, check=True)
+sys.stderr.write("a warning\\n")
+say({{"type": "result", "subtype": "success", "session_id": "s-9", "result": "ok"}})
+"""
+
+
+class StepTest(unittest.TestCase):
+    """A running session's latest step is recorded on its requests as it streams (agent.step)."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        self.repo = os.path.join(self.d, "repo")
+        os.makedirs(self.repo)
+        fake = os.path.join(self.d, "claude")
+        with open(fake, "w") as h:
+            h.write(STREAMING.format(python=sys.executable))
+        os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+        os.environ["FAKE_DIR"] = self.d
+        self.addCleanup(os.environ.pop, "FAKE_DIR", None)
+        path = os.path.join(self.d, "review-desk.json")
+        with open(path, "w") as h:
+            json.dump({"data_dir": "data", "projects": {"p": {
+                "latex_root": "repo", "main": "main.tex", "agent": {"cwd": "repo", "command": [fake]}}}}, h)
+        self.cfg = config.Config(path)
+        self.agent = agent.Agent(self.cfg, "p", dict(self.cfg.project("p"), agent=self.cfg.raw["projects"]["p"]["agent"]))
+        self.st = self.agent.store
+
+    def go(self, name):
+        open(os.path.join(self.d, name), "w").close()
+
+    def step_becomes(self, thread, text):
+        """Wait until the thread's request shows the step `text`. -> its request state"""
+        for _ in range(400):
+            now = self.st.requests().get(thread, {})
+            if now.get("step") == text:
+                return now
+            time.sleep(0.05)
+        self.fail("the step did not become {!r}: {}".format(text, self.st.requests().get(thread)))
+
+    def test_the_latest_step_shows_while_the_session_runs_and_the_result_is_read_at_the_end(self):
+        thread = self.st.add_thread("amir", {"type": "plan", "node": "n1"}, "@claude fix this")["id"]
+        self.addCleanup(lambda: [self.go(n) for n in ("go1", "go2", "go3")])
+        worker = threading.Thread(target=self.agent.run_one, args=(thread,))
+        worker.start()
+        self.addCleanup(worker.join, 30)
+        first = self.step_becomes(thread, "List the chapter files")
+        self.assertEqual(first["state"], "working")
+        self.assertTrue(first["step_time"])
+        self.go("go1")
+        self.step_becomes(thread, "Reading chapters/x.tex")      # a subagent's step, relative to the session's cwd
+        self.go("go2")
+        self.step_becomes(thread, "Now I fix the sentence.")
+        self.go("go3")
+        worker.join(30)
+        self.assertEqual(self.st.requests(), {})                  # answered: no request, no step
+        self.assertEqual(self.agent._state()["sessions"][thread], "s-9")   # from the result event
+        self.assertEqual([m["text"] for m in self.st.thread(thread)["messages"] if m["author"] == store.CLAUDE], ["done"])
+        logs = os.listdir(os.path.join(self.agent.dir, "logs"))
+        with open(os.path.join(self.agent.dir, "logs", logs[0])) as h:
+            log = h.read().split("\n")
+        self.assertEqual(json.loads(log[0])["subtype"], "init")    # every event, in order, then the error output
+        self.assertIn("not json", log)
+        self.assertEqual(json.loads(log[-3])["type"], "result")
+        self.assertEqual(log[-2:], ["a warning", ""])
+
+    def test_a_session_past_its_time_limit_is_stopped_and_says_so(self):
+        thread = self.st.add_thread("amir", {"type": "plan", "node": "n1"}, "@claude fix this")["id"]
+        self.agent.conf["timeout_minutes"] = 0.02          # it waits for go1, which never comes
+        self.agent.run_one(thread)
+        text = self.st.thread(thread)["messages"][-1]["text"]
+        self.assertIn("The Claude session timed out after 0.02 minutes", text)
+        self.assertEqual(self.st.requests(), {})
+
+    def test_a_new_claim_drops_an_old_step(self):
+        thread = self.st.add_thread("amir", {"type": "plan", "node": "n1"}, "@claude fix this")["id"]
+        asked = self.st.claim(thread, "one")
+        self.st.step(thread, [e["message"] for e in asked], "  Reading\n  a.tex ")
+        self.assertEqual(self.st.requests()[thread]["step"], "Reading a.tex")
+        self.st.claim(thread, "again")
+        self.assertNotIn("step", self.st.requests()[thread])
+
+    def test_step_reads_tool_calls_and_text(self):
+        def call(name, given):
+            return {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name, "input": given}]}}
+        self.assertEqual(agent.step(call("Agent", {"description": "Check the citation", "prompt": "long"}), "/r"),
+                         "Check the citation")
+        self.assertEqual(agent.step(call("Edit", {"file_path": "/r/a/b.tex", "old_string": "x"}), "/r"), "Editing a/b.tex")
+        self.assertEqual(agent.step(call("Write", {"file_path": "/elsewhere/n.md"}), "/r"), "Writing /elsewhere/n.md")
+        self.assertEqual(agent.step(call("Grep", {"pattern": "cite"}), "/r"), "Grep cite")
+        self.assertEqual(agent.step(call("TodoWrite", {"todos": [{"status": "completed", "activeForm": "A"},
+                                                                 {"status": "in_progress", "activeForm": "Fixing B"}]}), "/r"),
+                         "Fixing B")
+        self.assertEqual(agent.step(call("Mystery", {}), "/r"), "Mystery")
+        long = {"type": "assistant", "message": {"content": [{"type": "text", "text": "w " * 100}]}}
+        self.assertEqual(agent.step(long, "/r"), ("w " * 60).strip()[:120] + "…")
+        for quiet in ({"type": "user", "message": {"content": [{"type": "tool_result"}]}}, {"type": "result"},
+                      {"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "x"}]}},
+                      {"type": "assistant", "message": "odd"}):
+            self.assertIsNone(agent.step(quiet, "/r"))
 
 
 if __name__ == "__main__":

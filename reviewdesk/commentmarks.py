@@ -70,6 +70,7 @@ import os
 import re
 
 from . import anchor as anchor_mod
+from . import scancache
 from .citemarks import CITE, DOCUMENTCLASS, LABELLED, _code_end, _markable, annotations, pdf_words
 
 MACRO_FILE = "rdpins.tex"
@@ -640,6 +641,17 @@ def _read_text(path):
         return None, None
 
 
+def insert_marks(text, inserts):
+    """`text` with each (offset, ..., mark) of `inserts` put in at its offset; marks at
+    the same offset in the order of their tuples."""
+    out, prev = [], 0
+    for item in sorted(inserts):
+        out += (text[prev:item[0]], item[-1])
+        prev = item[0]
+    out.append(text[prev:])
+    return "".join(out)
+
+
 def _comment_marks(name, text, threads, blob, main, ids, made, skip):
     """The end marks of the comments `threads` of file `name` (its build text `text`):
     [(offset, mark)]; appends to `ids` and `made`, calls skip(thread, reason, line)."""
@@ -669,22 +681,29 @@ def _comment_marks(name, text, threads, blob, main, ids, made, skip):
     return inserts
 
 
-def _word_marks(name, text, main, first):
-    """The word marks of file `name` (its build text `text`), its words numbered from
-    `first`: ([(offset, mark)], [[start, end] in the source of each word marked])."""
-    words = []
+def _word_spans(text, main):
+    """The words of a file's build text `text` that get marks: [(start, end, where its
+    end mark goes or None)], `start` and `end` in the source."""
     starts = [m.start() for m in WORD_START.finditer(text)]
-    verdicts = check(text, starts, main=name == main)
+    verdicts = check(text, starts, main=main)
     spans = [(s, word_end(text, s)) for s in starts if verdicts[s] is None]
     spans = [(s, e) for s, e in spans if e > s]
-    ends = check_ends(text, [e for _, e in spans], main=name == main)
+    ends = check_ends(text, [e for _, e in spans], main=main)
+    return [(s, e, ends[e][0] if ends[e][1] is None else None) for s, e in spans]
+
+
+def _word_marks(name, text, main, first, cache=scancache.NONE):
+    """The word marks of file `name` (its build text `text`), its words numbered from
+    `first`: ([(offset, mark)], [[start, end] in the source of each word marked]).
+    `cache`: a scancache.ScanCache for the scan (_word_spans)."""
+    words = []
     inserts = []
-    for k, (s, e) in enumerate(spans):
+    for k, (s, e, end) in enumerate(cache.get("words", text, lambda: _word_spans(text, name == main), name == main)):
         b = 2 * (first + k)
         words.append([s, e])
         inserts.append((s, "\\rdw{%d}" % b))
-        if ends[e][1] is None:
-            inserts.append((ends[e][0], "\\rdw{%d}" % (b + 1)))
+        if end is not None:
+            inserts.append((end, "\\rdw{%d}" % (b + 1)))
     return inserts, words
 
 
@@ -692,17 +711,19 @@ def _word_marks(name, text, main, first):
 INCLUDE = re.compile(r"\\(input|include|subfile)\s*\{([^{}]+)\}|\\(import|subimport|inputfrom|subinputfrom)\*?\s*\{([^{}]*)\}\s*\{([^{}]+)\}")
 
 
-def _included(includer, m):
+def _included(includer, groups):
     """The files a match of INCLUDE in `includer` may name: LaTeX reads \\input's
     name from the root, and inside an \\import (import package) from the importing
-    file's folder too, so both are taken; with and without `.tex`."""
+    file's folder too, so both are taken; with and without `.tex`. `groups`: the
+    match's groups."""
+    g = (None,) + tuple(groups)   # g[k]: the match's group k
     here = os.path.dirname(includer)
-    if m.group(1):
-        bases = [m.group(2).strip(), os.path.join(here, m.group(2).strip())]
-    elif m.group(3) in ("import", "inputfrom"):
-        bases = [os.path.join(m.group(4).strip(), m.group(5).strip())]
+    if g[1]:
+        bases = [g[2].strip(), os.path.join(here, g[2].strip())]
+    elif g[3] in ("import", "inputfrom"):
+        bases = [os.path.join(g[4].strip(), g[5].strip())]
     else:
-        bases = [os.path.join(here, m.group(4).strip(), m.group(5).strip())]
+        bases = [os.path.join(here, g[4].strip(), g[5].strip())]
     out = set()
     for base in bases:
         base = os.path.normpath(base).replace(os.sep, "/")
@@ -710,30 +731,37 @@ def _included(includer, m):
     return out
 
 
-def excluded_files(src_dir, names, main):
+def _include_sites(text, main):
+    """The files `text` includes by name (INCLUDE, outside a % comment), each with
+    where it is read: [(offset, the match's groups, None or why the text is not prose there)]."""
+    found, start = [], 0
+    for line in text.split("\n"):
+        code = line[:_code_end(line)]
+        found += [(start + m.start(), m) for m in INCLUDE.finditer(code)]
+        start += len(line) + 1
+    if not found:
+        return []
+    reasons = contexts(text, [at for at, _ in found], main=main)
+    return [(at, m.groups(), reasons[at]) for at, m in found]
+
+
+def excluded_files(src_dir, names, main, cache=scancache.NONE):
     """The .tex files of `names` (in the build copy `src_dir`) whose text is not
     prose where they are read: a file that some file of `names` includes by name
     (INCLUDE, outside a % comment) where that file's text is not prose (the
     preamble, a tabular, a float, a macro's definition, ...), and every file such a
     file includes. A file that no file includes by name (only a macro reads it) is
-    read as prose at its top level. -> {name: reason}"""
+    read as prose at its top level. `cache`: a scancache.ScanCache for the scans.
+    -> {name: reason}"""
     names = {n for n in names if n.endswith(".tex")}
     sites = []   # (includer, included, None or the reason its text is not prose there)
     for name in sorted(names):
         text = _read_text(os.path.join(src_dir, name))[1]
         if text is None:
             continue
-        found, start = [], 0
-        for line in text.split("\n"):
-            code = line[:_code_end(line)]
-            found += [(start + m.start(), m) for m in INCLUDE.finditer(code)]
-            start += len(line) + 1
-        if not found:
-            continue
-        reasons = contexts(text, [at for at, _ in found], main=name == main)
-        for at, m in found:
-            for other in _included(name, m) & names:
-                sites.append((name, other, reasons[at]))
+        for _at, groups, reason in cache.get("includes", text, lambda: _include_sites(text, name == main), name == main):
+            for other in _included(name, groups) & names:
+                sites.append((name, other, reason))
     out, changed = {}, True
     while changed:
         changed = False
@@ -746,13 +774,14 @@ def excluded_files(src_dir, names, main):
     return out
 
 
-def instrument(src_dir, source_dir, main, threads, blob, files=()):
+def instrument(src_dir, source_dir, main, threads, blob, files=(), cache=scancache.NONE):
     """Mark the end of each source comment of `threads` (open or resolved) and the
     words of the .tex files `files` in the build copy `src_dir` of the project at
     `source_dir`, and load the macros on the \\documentclass line of `main`. A file
     is marked only when its copy in the build is the file on disk; a comment only
     when its text is in it (anchor.relocate from its base, `blob(sha)` -> text) and
-    its end is a safe place (`check_ends`).
+    its end is a safe place (`check_ends`). `cache`: a scancache.ScanCache for the
+    scans of the files' text.
     -> {"ids": [thread id], "made": {thread id: {"file", "line", "base", "start", "end"}},
         "skipped": [{"id", "file", "line", "reason"}], "originals": {name: bytes},
         "words": {"files": [{"file", "base"}], "words": [[file index, start, end]]},
@@ -767,7 +796,7 @@ def instrument(src_dir, source_dir, main, threads, blob, files=()):
     word_files = sorted(f for f in set(files) if f.endswith(".tex"))
     ids, made, originals, inserted = [], {}, {}, {}
     words = {"files": [], "words": []}
-    excluded = excluded_files(src_dir, set(by_file) | set(word_files) | {main}, main)
+    excluded = excluded_files(src_dir, set(by_file) | set(word_files) | {main}, main, cache)
     for name in sorted(set(by_file) | set(word_files)):
         commented = by_file.get(name, [])
 
@@ -789,7 +818,7 @@ def instrument(src_dir, source_dir, main, threads, blob, files=()):
             continue
         inserts = _comment_marks(name, text, commented, blob, main, ids, made, skip) if commented else []
         if name in word_files:
-            more, spans = _word_marks(name, text, main, len(words["words"]))
+            more, spans = _word_marks(name, text, main, len(words["words"]), cache)
             inserts += more
             if spans:
                 index = len(words["files"])
@@ -797,9 +826,7 @@ def instrument(src_dir, source_dir, main, threads, blob, files=()):
                 words["words"] += [[index, s, e] for s, e in spans]
         if not inserts:
             continue
-        marked = text
-        for at, mark in sorted(inserts, reverse=True):
-            marked = marked[:at] + mark + marked[at:]
+        marked = insert_marks(text, inserts)
         originals[name] = data
         inserted[name] = sorted(inserts)
         with open(os.path.join(src_dir, name), "w", encoding="utf-8") as handle:

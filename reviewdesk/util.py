@@ -87,11 +87,12 @@ def file_lock(path):
 
 
 def lock_is_free(path):
-    """True when nobody holds file_lock(path) right now (a probe; does not keep it)."""
+    """True when nobody holds file_lock(path) right now (a probe; does not keep it). A shared
+    lock: two probes never see each other as a holder."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "a") as handle:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError:
             return False
         fcntl.flock(handle, fcntl.LOCK_UN)

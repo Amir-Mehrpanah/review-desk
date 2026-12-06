@@ -68,10 +68,20 @@ human-in-the-loop items and citation checks drawn on both. It runs on
   each citation, from `cited_papers/grounding.json`
   ([format](docs/grounding-format.md)); hovering shows the claim, the quote
   from the cited paper with its page, and a **Redo check** button.
-- **Compile**, at the level chosen in the settings: everything, figures as
-  boxes, or (when the build config lists parts in `skip`) figures as boxes
-  without those parts, in engine passes until the labels settle. An unchanged
-  tree reuses the last PDF.
+- **Compile**, at the level chosen in the settings, each labelled with its
+  last build's seconds on this project: **Full**, or **Edited part only**
+  (LuaLaTeX): one pass of the main file up to the end of the top-level
+  `\input` or `\include` part that holds the files changed since the last full
+  compile, the parts after it left out, with the full compile's `.aux`
+  (`reviewdesk/onlypart.py`); a full compile, with the reason in the build
+  status, whenever the part's pages could differ from a full compile's. With
+  LuaLaTeX every pass forks from a warm engine that has already loaded the
+  preamble (`reviewdesk/texfork.py`); the desk starts those engines in the
+  background when it starts and after each build (`review-desk warm`), so no
+  compile waits for one. Builds run without the calling shell's `SHLVL`, `_`,
+  `OLDPWD` and `PWD` and the service manager's ids of the desk's start, so one
+  started from the page or from any shell keeps that engine. An unchanged tree
+  reuses the last PDF.
 - **Live reload**: a file or a grounding record changed on disk shows in the
   page within seconds, without a reload.
 
@@ -166,7 +176,7 @@ python3 tests/thesis_check.py --config review-desk.local.json --project thesis \
 project's PDF. In a scratch directory (it writes nowhere else, and waits while
 the live desk builds) it builds the project with marks (a comment at every word
 of the chapter too) and without any (`"marks": false`), each as a full build
-and at the level that skips the build config's `skip` parts, and compares every word box of every page (pdftotext
+and at the edited-part level (the chapter edited), and compares every word box of every page (pdftotext
 `-bbox`, 0.01 pt), the `.toc` and `.out` files and the PDF outline. It prints
 the marks placed, the build seconds and the PDF sizes, and PASS (exit 0) only
 when all four builds succeeded with their marks and everything is identical.
@@ -174,8 +184,6 @@ when all four builds succeeded with their marks and everything is identical.
 The tests that run TeX use the bin directory in `$REVIEW_DESK_TEX` when it is
 set, else the `pdflatex` on `PATH`, and skip when there is neither
 (`REVIEW_DESK_TEX=/path/to/texlive/bin/x86_64-linux python3 -m unittest ...`).
-The real `biber` rerun of a skip-parts build's bibliography is slow and runs only with
-`REVIEW_DESK_SLOW_TESTS=1`; otherwise it is skipped with that reason.
 
 The unit tests cover the SyncTeX parser and both lookup directions (and that
 the browser's `sync.js` answers exactly as the Python does), comment

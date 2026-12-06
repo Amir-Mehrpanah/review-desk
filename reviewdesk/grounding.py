@@ -48,6 +48,7 @@ bundle's sources (with `at` from citemarks), "editor" in the files on disk (serv
 
 A missing file gives {"citations": []}; a broken one raises GroundingError.
 """
+import functools
 import json
 import os
 import re
@@ -263,6 +264,13 @@ def _keys(match):
 
 
 def live_cites(text):
+    """_live_cites(text): scanned once for each text (many records of a file are placed
+    in it), each caller its own copy."""
+    return [dict(c, keys=list(c["keys"])) for c in _live_cites(text)]
+
+
+@functools.lru_cache(maxsize=64)
+def _live_cites(text):
     """Every \\cite command of `text` that is not in a comment or a verbatim-like
     environment (as citemarks.py marks them). -> [{"start", "end", "line" (1-based),
     "from", "ch" (UTF-16 units into the line, where the command starts and ends:

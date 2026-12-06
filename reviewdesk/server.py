@@ -508,6 +508,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.diff(project, directory, manifest, query)
             if post and what == "commit" and not rest:   # commit
                 return self.commit(project, directory, manifest, user)
+            if post and what == "discard" and not rest:   # commit: Discard
+                return self.discard(project, directory, manifest, user)
             if post and what == "verdict" and not rest:
                 return self.verdict(project, directory, user)
             if post and what == "status" and not rest:   # status edit
@@ -587,7 +589,7 @@ class Handler(BaseHTTPRequestHandler):
         source.py), or without one the project's commit of the build (repo.resolve)."""
         path = (query.get("path") or [""])[0]
         base = (query.get("base") or ["HEAD"])[0] or "HEAD"
-        text, _sha, published = self.app.file_text(project, manifest, directory, path)
+        text, sha, published = self.app.file_text(project, manifest, directory, path)
         source, rev = self.app.source(project), None   # commit
         if source:
             try:
@@ -609,7 +611,8 @@ class Handler(BaseHTTPRequestHandler):
             except repo.RepoError as error:
                 raise HttpError(400, str(error))
             old = work.show(rev, path)
-        out = {"path": path, "base": base, "rev": rev, "new_file": old is None, "hunks": diff_mod.hunks(old, text),
+        # sha: the blob id of the text diffed, which a Discard names (source.discard)
+        out = {"path": path, "base": base, "rev": rev, "sha": sha, "new_file": old is None, "hunks": diff_mod.hunks(old, text),
                "can_commit": bool(source) and base == "HEAD"}   # commit
         # the PDF change bars from the build's line marks; saved edits since the build: only
         # the lines the build had (anchor.line_map) have marks
@@ -640,6 +643,27 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as error:
             raise HttpError(400, str(error))
         return self.send_json({"commit": sha, "short": sha[:7], "path": path, "hunks": len(hunks), "by": user.name})
+
+    def discard(self, project, directory, manifest, user):   # commit: Discard
+        """Throw away one hunk ({"hunk": ...}) or all hunks ({"all": true}) of a file
+        against HEAD in the source repository's working tree (source.discard), the
+        file named by the blob id the desk showed ({"sha": ...})."""
+        body = self.read_json()
+        path, sha = body.get("path"), body.get("sha")
+        if not isinstance(path, str) or not isinstance(sha, str):
+            raise HttpError(400, "path and sha are required")
+        self.app.file_text(project, manifest, directory, path)   # 404 unless a source file
+        source = self.app.source(project)
+        if not source:
+            raise HttpError(400, "the project's sources are not in a git repository the server knows (config)")
+        try:
+            hunk = None if body.get("all") is True else source_mod.parse_hunk(body.get("hunk"))
+            with self.app.lock(project):
+                out = source.discard(path, sha, hunk)
+        except ValueError as error:
+            raise HttpError(400, str(error))
+        return self.send_json(dict(out, path=path, all=hunk is None, by=user.name,
+                                   repo=self.app.disk_status(project, manifest)))
 
     def set_status(self, project, user):   # status edit
         """Set a plan node's status through the plans tool (it writes the roll-up of the
@@ -1157,6 +1181,7 @@ def make_server(data_dir, port, quiet=False, secure_cookies=False, config=None):
 
 def serve(data_dir, port, quiet=False, secure_cookies=False, config=None):
     server = make_server(data_dir, port, quiet=quiet, secure_cookies=secure_cookies, config=config)
+    server.RequestHandlerClass.app.builds.warm_all()   # the warm LuaLaTeX servers of the first builds
     print("review desk on http://127.0.0.1:{}/  (data: {})".format(server.server_address[1], data_dir), flush=True)
     try:
         server.serve_forever()

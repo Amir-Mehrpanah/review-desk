@@ -35,7 +35,7 @@ import bisect
 import json
 import os
 
-from . import commentmarks
+from . import commentmarks, scancache
 from .citemarks import DOCUMENTCLASS, annotations, pdf_words
 
 MACRO_FILE = "rdlines.tex"
@@ -101,13 +101,14 @@ def _read(path):
         return None, None
 
 
-def instrument(src_dir, source_dir, main, names, pins):
+def instrument(src_dir, source_dir, main, names, pins, cache=scancache.NONE):
     """Mark the lines of the .tex files `names` in the build copy `src_dir` of the
     project at `source_dir`, together with the comment marks already put in
     (`pins`, commentmarks.instrument's result: the marks of both go into the
     original text), and load the macros on the \\documentclass line of `main`. A
     file is marked only when its text before any mark is the file on disk, and
-    never a file of `pins["excluded"]` (commentmarks.excluded_files).
+    never a file of `pins["excluded"]` (commentmarks.excluded_files). `cache`: a
+    scancache.ScanCache for the scans (places).
     -> {"ids": [(file, line, "start" | "end")], "originals": {name: bytes}}"""
     ids, originals, before = [], {}, {}
     for name in sorted(n for n in names if n.endswith(".tex")):
@@ -120,7 +121,7 @@ def instrument(src_dir, source_dir, main, names, pins):
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             continue
-        found = places(text, main=name == main)
+        found = cache.get("lines", text, lambda: places(text, main=name == main), name == main)
         if not found:
             continue
         inserts = []
@@ -131,9 +132,7 @@ def instrument(src_dir, source_dir, main, names, pins):
                     inserts.append((found[line][kind], 0, "\\%s{%d}" % (macro, len(ids) - 1)))
         # a line's mark before a comment's mark at the same place
         inserts += [(at, 1, mark) for at, mark in pins.get("inserts", {}).get(name, [])]
-        marked = text
-        for at, _rank, mark in sorted(inserts, reverse=True):
-            marked = marked[:at] + mark + marked[at:]
+        marked = commentmarks.insert_marks(text, inserts)
         originals[name], before[name] = data, now
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(marked)

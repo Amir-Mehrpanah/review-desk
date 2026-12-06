@@ -8,14 +8,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
-from reviewdesk import bundle, synctex
+from reviewdesk import bundle, synctex, texfork
 from tests import helpers
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEX_BIN = helpers.tex_bin()
-# the example paper without these parts: only its introduction (level "skip")
-SKIP = ["sections/method.tex", "sections/related.tex"]
+LUALATEX = bool(TEX_BIN) and os.path.isfile(os.path.join(TEX_BIN, "lualatex"))
 
 
 def tex_path():
@@ -35,8 +35,68 @@ class CopyTest(unittest.TestCase):
             listing = lambda: sorted(os.path.relpath(os.path.join(b, f), dst) for b, _, fs in os.walk(dst) for f in fs)
             bundle.copy_tree(src, dst)
             self.assertIn("gone.tex", listing())
+            os.makedirs(os.path.join(dst, ".texfork"))   # the warm server's control directory (texfork.py)
+            open(os.path.join(dst, ".texfork", "pid"), "w").close()
             bundle.copy_tree(src, dst, mirror=True)
-            self.assertEqual(listing(), ["main.aux", "main.pdf", "main.synctex.gz", "main.tex", "sec/a.aux", "sec/a.tex"])
+            self.assertEqual(listing(), [".texfork/pid", "main.aux", "main.pdf", "main.synctex.gz", "main.tex", "sec/a.aux", "sec/a.tex"])
+
+    def test_edited_files_are_the_files_changed_since_the_last_full_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, work = os.path.join(tmp, "p"), os.path.join(tmp, "work")
+            for name in ("main.tex", "a.tex", "b.tex", "fig.png", "main.aux", "main.pdf"):
+                helpers.write(os.path.join(root, name), name)
+            project = {"main": "main.tex", "build": {"work_dir": work}}
+            self.assertEqual(bundle.edited_files(project, root), (None, "no full build yet"))
+            shas = bundle.file_shas(root, "main.tex")
+            self.assertEqual(sorted(shas), ["a.tex", "b.tex", "fig.png", "main.tex"])   # what the build copies
+            os.makedirs(work)
+            with open(os.path.join(work, bundle.FULL_SOURCES), "w") as handle:
+                json.dump(shas, handle)
+            self.assertEqual(bundle.edited_files(project, root), ([], None))
+            helpers.write(os.path.join(root, "a.tex"), "a, edited")
+            helpers.write(os.path.join(root, "fig.png"), "another figure")
+            helpers.write(os.path.join(root, "c.tex"), "new")
+            helpers.write(os.path.join(root, "main.log"), "a build output")
+            os.unlink(os.path.join(root, "b.tex"))
+            self.assertEqual(bundle.edited_files(project, root), (["a.tex", "b.tex", "c.tex", "fig.png"], None))
+
+    def test_edited_files_follow_symbolic_links_as_tex_does(self):
+        """a linked directory's files under the link's path (the copy keeps the link, TeX reads
+        through it), a link to a link's own parent read once, a link to nothing as its target"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root, work, shared = os.path.join(tmp, "p"), os.path.join(tmp, "work"), os.path.join(tmp, "shared")
+            helpers.write(os.path.join(root, "main.tex"), "main")
+            helpers.write(os.path.join(shared, "ch.tex"), "chapter")
+            os.symlink(shared, os.path.join(root, "chapters"))
+            os.symlink(os.path.join(shared, "ch.tex"), os.path.join(root, "one.tex"))
+            os.symlink(".", os.path.join(root, "loop"))
+            os.symlink("missing.tex", os.path.join(root, "gone.tex"))
+            project = {"main": "main.tex", "build": {"work_dir": work}}
+            shas = bundle.file_shas(root, "main.tex")
+            self.assertEqual(sorted(shas), ["chapters/ch.tex", "gone.tex", "main.tex", "one.tex"])
+            self.assertEqual(shas["gone.tex"], "link missing.tex")
+            os.makedirs(work)
+            with open(os.path.join(work, bundle.FULL_SOURCES), "w") as handle:
+                json.dump(shas, handle)
+            helpers.write(os.path.join(shared, "ch.tex"), "chapter, edited")
+            self.assertEqual(bundle.edited_files(project, root), (["chapters/ch.tex", "one.tex"], None))
+
+
+class BuildEnvironTest(unittest.TestCase):
+    def test_the_calling_shells_bookkeeping_stays_out_of_the_build(self):
+        """a build from a nested shell, a script or the server gets the same environment, so the
+        warm LuaLaTeX server (keyed on the whole environment, texfork.py) is not restarted"""
+        base = {"HOME": "/h", "PATH": "/bin", "TEXINPUTS": ".:", "LANG": "C.UTF-8"}
+        shell = dict(base, SHLVL="3", _="/usr/bin/python3", OLDPWD="/tmp", PWD="/h/elsewhere")
+        server = dict(base, SHLVL="1", PWD="/h/desk")
+        service = dict(base, INVOCATION_ID="0123abcd", JOURNAL_STREAM="8:338015617", SYSTEMD_EXEC_PID="42", MANAGERPID="7")
+        self.assertEqual(bundle.build_environ(shell), base)
+        self.assertEqual(bundle.build_environ(server), base)
+        self.assertEqual(bundle.build_environ(service), base)   # a restart of the desk's service: the same build environment
+        build = {"path": ["/tex"], "env": {"OSFONTDIR": "/fonts"}}
+        tag = bundle.build_env(build, shell)[bundle.BUILD_ENV_TAG]
+        self.assertEqual(bundle.build_env(build, dict(service, TEXFORK_OWNER="9"))[bundle.BUILD_ENV_TAG], tag)
+        self.assertNotEqual(bundle.build_env(build, dict(base, LANG="sv_SE.UTF-8"))[bundle.BUILD_ENV_TAG], tag)
 
 
 @unittest.skipUnless(TEX_BIN, helpers.NO_TEX)
@@ -88,7 +148,7 @@ class BuildTest(unittest.TestCase):
             with open(os.path.join(directory, "manifest.json")) as handle:
                 self.assertEqual(json.load(handle)["bundle_id"], manifest["bundle_id"])
 
-    def test_comment_marks_in_full_and_skip_parts_builds(self):
+    def test_comment_marks_in_a_full_build_and_a_part_build_that_runs_as_one(self):
         from reviewdesk import anchor, commentmarks
         with tempfile.TemporaryDirectory() as tmp:
             root = os.path.join(ROOT, "examples", "paper")
@@ -102,11 +162,13 @@ class BuildTest(unittest.TestCase):
                                                                       "base": base, "start": text.index("a^2"), "end": text.index("a^2") + 3}}]
             project = {"id": "paper", "title": "Paper", "main": "main.tex", "latex_root": root,
                        "build": {"work_dir": os.path.join(tmp, "build"), "commands": "auto", "engine": "pdflatex",
-                                 "path": [TEX_BIN], "env": {}, "skip": SKIP}}
-            for level in ("normal", "skip"):
+                                 "path": [TEX_BIN], "env": {}}}
+            for level in ("normal", "part"):
                 directory, manifest = bundle.build_bundle(project, os.path.join(tmp, "out"), comments=(threads, {base: text}.get),
                                                           level=level)
-                self.assertEqual((manifest["build"]["level"], manifest["build"]["skipped"]), (level, SKIP if level == "skip" else None))
+                self.assertEqual((manifest["build"]["level"], manifest["build"]["part"]), ("normal", None))
+                if level == "part":   # pdflatex: the full build, with the reason
+                    self.assertIn("needs LuaLaTeX, not pdflatex", manifest["build"]["full_build"])
                 self.assertIsNone(manifest["build"]["marks_dropped"])
                 data = commentmarks.load(os.path.join(directory, "commentmarks.json"))
                 self.assertEqual(list(data["marks"]), ["c-1"], level)
@@ -119,14 +181,14 @@ class BuildTest(unittest.TestCase):
                 with open(os.path.join(directory, "source", "main.tex")) as handle:
                     self.assertNotIn("rdpins", handle.read())
 
-    def test_label_places_in_full_and_skip_parts_builds(self):
+    def test_label_places(self):
         """labels.json: a lone \\label line gets the label's exact place from the build,
-        between its heading and the text after it, in a full and a skip-parts build."""
+        between its heading and the text after it."""
         with tempfile.TemporaryDirectory() as tmp:
             project = {"id": "paper", "title": "Paper", "main": "main.tex", "latex_root": os.path.join(ROOT, "examples", "paper"),
                        "build": {"work_dir": os.path.join(tmp, "build"), "commands": "auto", "engine": "pdflatex",
-                                 "path": [TEX_BIN], "env": {}, "skip": SKIP}}
-            for level in ("normal", "skip"):
+                                 "path": [TEX_BIN], "env": {}}}
+            for level in ("normal",):
                 directory, _ = bundle.build_bundle(project, os.path.join(tmp, "out"), level=level)
                 with open(os.path.join(directory, "labels.json")) as handle:
                     labels = {e["key"]: e for e in json.load(handle)["labels"]}
@@ -138,11 +200,7 @@ class BuildTest(unittest.TestCase):
                 heading, text = index.forward("sections/intro.tex", 1)[-1], index.forward("sections/intro.tex", 3)[0]
                 self.assertTrue(heading["y"] + heading["h"] <= intro["y"] <= text["y"], (heading, intro, text))
                 self.assertAlmostEqual(intro["x"], text["x"], delta=0.5)
-                if level == "skip":   # not in this PDF: no place
-                    self.assertNotIn("page", labels["sec:method"])
-                    self.assertIn("did not typeset", labels["sec:method"]["why"])
-                else:
-                    self.assertEqual((labels["sec:details"]["line"], labels["sec:details"]["page"]), (10, 2))
+                self.assertEqual((labels["sec:details"]["line"], labels["sec:details"]["page"]), (10, 2))
                 with open(os.path.join(directory, "source", "main.tex")) as handle:
                     self.assertNotIn("rdlabels", handle.read())   # the bundle's sources carry no marks
 
@@ -198,36 +256,137 @@ class BuildTest(unittest.TestCase):
             with open(os.path.join(tmp, "build", "src", "main.tex")) as handle:
                 self.assertEqual(handle.read(), text)   # built from the file as it is
 
-    def test_skip_level_leaves_out_the_listed_part_and_its_labels_still_resolve(self):
-        """level skip: the part the build config lists is not typeset, the rest is as in a
-        normal build (figures drawn), and references into the skipped part resolve from the
-        last full build; the bundle's sources are the project's."""
+    @unittest.skipUnless(LUALATEX, "no lualatex in REVIEW_DESK_TEX")
+    def test_part_level_builds_only_the_edited_part(self):
+        """level part (LuaLaTeX): one pass of the top-level part holding the files edited
+        since the last full build, its numbers, pages and references from that build, the
+        marks and SyncTeX of that PDF; the full build, with the reason, when it cannot be exact.
+        Every pass is forked from a warm server (texfork.py)."""
+        from reviewdesk import anchor, commentmarks
         with tempfile.TemporaryDirectory() as tmp:
             root = os.path.join(tmp, "project")
-            env = dict(os.environ, PATH=tex_path())
-            helpers.write(os.path.join(root, "fig.tex"), "\\documentclass{article}\\begin{document}FIGWORDONE\\end{document}\n")
-            subprocess.run(["pdflatex", "-interaction=nonstopmode", "fig.tex"], cwd=root, env=env, stdout=subprocess.DEVNULL, check=True)
-            for ext in (".tex", ".aux", ".log"):
-                os.unlink(os.path.join(root, "fig" + ext))
-            helpers.write(os.path.join(root, "main.tex"), "\\documentclass{article}\n\\usepackage{graphicx}\n"
-                          "\\begin{document}\n\\input{sec/a}\n\\input{sec/z}\n\\end{document}\n")
-            helpers.write(os.path.join(root, "sec", "z.tex"), "\\newpage\\section{Z}\\label{s:z}\nZEDWORD, back to \\ref{s:a}.\n")
-            helpers.write(os.path.join(root, "sec", "a.tex"), "\\section{A}\\label{s:a}\nSee \\ref{s:b}.\n"
-                          "\\includegraphics[width=3cm]{fig.pdf}\n\\section{B}\\label{s:b}\nEnd, then Section~\\ref{s:z}.\n")
+            main = ("\\documentclass{article}\n\\usepackage{hyperref}\n\\begin{document}\n\\section{Main}\\label{s:m}\n"
+                    "\\input{sec/a}\n\\input{sec/z}\n\\end{document}\n")
+            helpers.write(os.path.join(root, "main.tex"), main)
+            helpers.write(os.path.join(root, "sec", "a.tex"), "\\section{A}\\label{s:a}\nAWORD, see \\ref{s:z}.\n")
+            z = "\\clearpage\n\\section{Z}\\label{s:z}\nZEDWORD, back to section \\ref{s:a} on page \\pageref{s:a}.\n"
+            helpers.write(os.path.join(root, "sec", "z.tex"), z)
+            work = os.path.join(tmp, "build")
+            self.addCleanup(texfork.stop, os.path.join(work, "src"))
+            self.addCleanup(texfork.stop, os.path.join(work, bundle.PART_DIR))
             project = {"id": "p", "title": "P", "main": "main.tex", "latex_root": root,
-                       "build": {"work_dir": os.path.join(tmp, "build"), "commands": "auto", "engine": "pdflatex",
-                                 "path": [TEX_BIN], "env": {}, "skip": ["sec/z.tex"]}}
-            seen = {}
-            for level in bundle.LEVELS:
+                       "build": {"work_dir": work, "commands": "auto", "engine": "lualatex", "path": [TEX_BIN], "env": {}}}
+
+            def build(level, threads=()):
+                with open(os.path.join(root, "sec", "z.tex")) as handle:
+                    text = handle.read()
+                directory, manifest = bundle.build_bundle(project, os.path.join(tmp, "out"), level=level,
+                                                          comments=(list(threads), {anchor.text_id(text): text}.get))
+                words = subprocess.run(["pdftotext", os.path.join(directory, "document.pdf"), "-"], stdout=subprocess.PIPE).stdout
+                with open(os.path.join(work, "build.log"), encoding="utf-8", errors="replace") as handle:
+                    log = handle.read()
+                return directory, manifest, words.decode(), log
+
+            _, manifest, _, log = build("part")
+            self.assertEqual(manifest["build"]["full_build"], "no full build yet")
+            self.assertIn("texfork: forked pass", log)   # the full build's later passes, from the warm server
+            directory, manifest, words, log = build("normal")
+            self.assertEqual((manifest["pdf"]["pages"], manifest["build"]["part"]), (2, None))
+            self.assertIn("AWORD", words)
+            with open(os.path.join(directory, "source", "main.tex")) as handle:
+                self.assertEqual(handle.read(), main)   # the bundle's sources carry no instrumentation
+            _, manifest, _, log = build("part")
+            self.assertEqual(manifest["build"]["full_build"], "no edited file")
+
+            # a word before the heading too: the word marks' numbers in the heading's text, which
+            # reaches the .aux (nameref), are not the full build's (bundle.PART_MARKS)
+            z_edited = z.replace("ZEDWORD", "ZEDWORD EDITED").replace("\\section{Z}", "Before \\section{Z}")
+            helpers.write(os.path.join(root, "sec", "z.tex"), z_edited)
+            start = z_edited.index("EDITED")
+            thread = {"id": "c-1", "status": "open", "anchor": {"type": "source", "file": "sec/z.tex", "line": 3,
+                                                                "base": anchor.text_id(z_edited), "start": start, "end": start + 6}}
+            directory, manifest, words, log = build("part", [thread])
+            b = manifest["build"]
+            self.assertEqual((b["level"], b["part"], b["full_build"], b["passes"]), ("part", "sec/z", None, 1), log)
+            self.assertIn("ZEDWORD EDITED, back to section 2 on page 1.", words)   # the full build's numbers
+            self.assertIn("AWORD", words)   # the parts before it, run as in the full build
+            self.assertEqual(manifest["pdf"]["pages"], 2)   # the full build's pages up to the part's last one
+            with open(os.path.join(directory, "source", "main.tex")) as handle:
+                self.assertEqual(handle.read(), main)
+            with open(os.path.join(directory, "source", "sec", "z.tex")) as handle:
+                self.assertEqual(handle.read(), z_edited)
+            with gzip.open(os.path.join(directory, "synctex.json.gz")) as handle:
+                index = synctex.Index(json.load(handle))
+            self.assertEqual(index.forward("sec/z.tex", 3)[0]["page"], 2)
+            self.assertEqual(index.forward("sec/a.tex", 2)[0]["page"], 1)
+            pins = commentmarks.load(os.path.join(directory, "commentmarks.json"))
+            self.assertEqual(pins["marks"]["c-1"]["page"], 2)
+            # the printed page number: the full build's (2), in the partial PDF's page label
+            with open(os.path.join(work, bundle.PART_DIR, ".onlypart", "main.aux")) as handle:
+                self.assertIn("\\newlabel{s:z}{{3}{2}", handle.read())
+            _, manifest, _, log = build("part")
+            self.assertEqual(manifest["build"]["level"], "part")
+            self.assertIn("texfork: forked pass", log)   # the part build's own warm server
+
+            # an edit made after the part build has looked at the project but before its copy:
+            # counted, as the edited files are those of the copy it builds
+            real_copy = bundle.copy_tree
+            def copy_after_an_edit(src, dst, **kwargs):
+                if dst.endswith(bundle.PART_DIR):
+                    helpers.write(os.path.join(root, "sec", "a.tex"), "\\section{A}\\label{s:a}\nAWORD again, see \\ref{s:z}.\n")
+                return real_copy(src, dst, **kwargs)
+            with mock.patch.object(bundle, "copy_tree", copy_after_an_edit):
+                _, manifest, words, _ = build("part")
+            self.assertEqual(manifest["build"]["full_build"], "the edited files are in 2 top-level parts")
+            self.assertIn("AWORD again", words)
+            helpers.write(os.path.join(root, "main.tex"), main.replace("{Main}", "{Main edited}"))
+            _, manifest, _, _ = build("part")
+            self.assertIn("main.tex is in no top-level part", manifest["build"]["full_build"])
+
+    @unittest.skipUnless(LUALATEX, "no lualatex in REVIEW_DESK_TEX")
+    def test_warm_has_the_next_builds_servers_ready(self):
+        """bundle.warm (the desk, at its start and after each build): the full build's server
+        started again from its latest pass, in latexmk's environment, and the part build's after
+        its copy is made; the next builds fork from those servers."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root, data, work = os.path.join(tmp, "project"), os.path.join(tmp, "data"), os.path.join(tmp, "build")
+            main = "\\documentclass{article}\n\\begin{document}\n\\section{Main}\n\\input{sec/a}\n\\end{document}\n"
+            helpers.write(os.path.join(root, "main.tex"), main)
+            helpers.write(os.path.join(root, "latexmkrc"), "$ENV{'RD_TEST_RC'} = 'set by latexmkrc';\n")
+            helpers.write(os.path.join(root, "sec", "a.tex"), "\\section{A}\nAWORD one.\n")
+            full, part = os.path.join(work, "src"), os.path.join(work, bundle.PART_DIR)
+            self.addCleanup(texfork.stop, full)
+            self.addCleanup(texfork.stop, part)
+            project = {"id": "p", "title": "P", "main": "main.tex", "latex_root": root,
+                       "build": {"work_dir": work, "commands": "auto", "engine": "lualatex", "path": [TEX_BIN], "env": {}}}
+
+            def build(level):
                 directory, manifest = bundle.build_bundle(project, os.path.join(tmp, "out"), level=level)
-                self.assertEqual((manifest["build"]["level"], manifest["build"]["skipped"]),
-                                 (level, ["sec/z.tex"] if level == "skip" else None))
-                text = subprocess.run(["pdftotext", os.path.join(directory, "document.pdf"), "-"], stdout=subprocess.PIPE).stdout
-                seen[level] = (manifest["pdf"]["pages"], b"FIGWORDONE" in text, b"ZEDWORD" in text, b"Section 3" in text, b"??" in text)
-                with open(os.path.join(directory, "source", "main.tex")) as handle:
-                    self.assertNotIn("skipped", handle.read())   # the bundle's sources are the project's
-            self.assertEqual(seen["normal"], (2, True, True, True, False))
-            self.assertEqual(seen["skip"], (1, True, False, True, False))   # without Z; its number from the full build
+                with open(os.path.join(work, "build.log"), encoding="utf-8", errors="replace") as handle:
+                    return manifest, handle.read()
+
+            build("normal")
+            self.assertEqual(texfork.last_passes(full)[0]["env"].get("RD_TEST_RC"), "set by latexmkrc")
+            self.assertIsNone(texfork.status(part, (".onlypart", "main")))
+            texfork.stop(full)   # as when the desk stops
+            bundle.warm(project, data)
+            part_job = (".onlypart", "main")   # the part build's server: its pass names an output directory and job
+            started = {full: texfork.status(full)["pid"], part: texfork.status(part, part_job)["pid"]}
+            helpers.write(os.path.join(root, "sec", "a.tex"), "\\section{A}\nAWORD two.\n")
+            manifest, log = build("part")
+            self.assertEqual((manifest["build"]["level"], manifest["build"]["full_build"]), ("part", None), log)
+            self.assertIn("forked pass from the server (pid %d)" % started[part], log)
+            helpers.write(os.path.join(root, "sec", "a.tex"), "\\section{A}\nAWORD three.\n")
+            manifest, log = build("normal")
+            self.assertIn("forked pass from the server (pid %d)" % started[full], log)
+            self.assertNotIn("starting a new server", log)
+            # a server that is ready is kept; none is started while a build runs
+            bundle.warm(project, data)
+            self.assertEqual(texfork.status(full)["pid"], started[full])
+            texfork.stop(part)
+            with mock.patch.object(bundle.util, "lock_is_free", return_value=False):
+                bundle.warm(project, data)
+            self.assertIsNone(texfork.status(part, part_job))
 
     def test_an_unchanged_tree_reuses_the_last_pdf(self):
         """No forced latexmk run (no -g): a build of an unchanged tree runs no engine pass and its

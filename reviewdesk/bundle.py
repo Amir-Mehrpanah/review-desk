@@ -21,14 +21,20 @@ and <data>/bundles/<project>/current names the bundle being served.
 The build runs in a copy of the project (never in the project itself) with
 SyncTeX enabled, so the PDF and the index always describe the same run.
 """
+import concurrent.futures
 import contextlib
+import fnmatch
 import gzip
 import hashlib
+import itertools
 import json
+import multiprocessing
 import os
+import pickle
 import re
 import resource
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -41,7 +47,9 @@ from . import commentmarks   # exact comment positions
 from . import linemarks   # exact line positions (the PDF change bars)
 from . import store   # the comments, for their marks
 from . import bib   # the bibliography for the citation hover card
-from . import skipparts   # the compile level that skips parts
+from . import onlypart   # the compile level that builds only the edited part
+from . import texfork   # LuaLaTeX passes forked from a warm engine
+from . import scancache   # the source scans of the last build
 
 TEXT_EXT = (".tex", ".bib", ".sty", ".cls", ".bst", ".bbx", ".cbx", ".def", ".cfg",
             ".ltx", ".tikz", ".txt", ".md")
@@ -49,6 +57,9 @@ TEXT_NAMES = ("latexmkrc", ".latexmkrc")
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
 FORMAT = 1
 KEEP_BUNDLES = 3
+# the worker processes of a build's independent steps after TeX (_background): the marks'
+# reading and checks, the SyncTeX index, the plan tree, the grounding
+WORKERS = max(1, min(4, os.cpu_count() or 1))
 # What TeX, biber, makeindex and makeglossaries leave in the build copy; a
 # mirroring copy keeps them, so the next build starts warm.
 BUILD_OUTPUTS = ("*.aux", "*.log", "*.pdf", "*.synctex.gz", "*.synctex", "*.synctex(busy)", "*.toc", "*.lof",
@@ -57,7 +68,9 @@ BUILD_OUTPUTS = ("*.aux", "*.log", "*.pdf", "*.synctex.gz", "*.synctex", "*.sync
                  "*.slo", "*.sls", "*.slg", "*.nav", "*.snm", "*.vrb", "*.xdv",
                  # the desk's marks, written by the same TeX run as the PDF: kept with it, so
                  # a build that latexmk finds up-to-date reads the marks of that PDF
-                 "*.rdcite", "*.rdpin", "*.rdword", "*.rdlin", "*.rdlab")
+                 "*.rdcite", "*.rdpin", "*.rdword", "*.rdlin", "*.rdlab",
+                 # the warm LuaLaTeX server's control directory (texfork.py): it ends when that goes
+                 "/" + texfork.CTL)
 
 
 # outputs of a LaTeX run left in the project folder (a local build): never copied over the
@@ -81,11 +94,60 @@ LATEXMK_HASH_IGNORE = ('$hash_calc_ignore_pattern{q/xml/}=q/^\\s*<internal packa
                        '$hash_calc_ignore_pattern{q/luc/}=q/^/;')
 # latexmk's line when it ran nothing: no input changed since its last run
 LATEXMK_UP_TO_DATE = re.compile(r"^Latexmk: All targets .* are up-to-date", re.M)
-# a skip-parts build runs the engine at most this often (run_build)
-PARTIAL_PASSES = 3
-# the compile levels (run_build): normal; without the parts the build config lists in
-# "skip" (skipparts.py)
-LEVELS = ("normal", "skip")
+# the compile levels (run_build): normal, the full build; part, only the edited part (onlypart.py)
+LEVELS = ("normal", "part")
+# in the build's work_dir: the sources of the last full build, {path: git blob id} (edited_files)
+FULL_SOURCES = "full-sources.json"
+# in the build's work_dir: the copy of the project a part build runs in
+PART_DIR = "part-src"
+# the position marks put in the build copy (commentmarks.py, linemarks.py, citemarks.py), as
+# they reach the .aux (in a label's or a heading's text): they typeset nothing and are numbered
+# per build, so a part build's .aux lines are compared with the full build's without them
+PART_MARKS = re.compile(r"\\(?:rdw|rdpm|rdlm|rdle|rdcm) ?\{\d+\}")
+# in the build's work_dir: the scans of the sources for the marks (scancache.py)
+SCAN_CACHE = "scans.pickle"
+# in the build's work_dir: the git blob ids of the files file_shas read, by directory, with their stat
+SHA_CACHE = "file-shas.pickle"
+# file_shas: how much older than the scan a file's times must be for its stat to stand for its
+# content next time (far beyond the kernel's timestamp granularity, a clock tick)
+RACY_NS = 2 * 10 ** 9
+
+
+# the calling shell's and the service manager's own bookkeeping, which differs with how the
+# desk was started (SHLVL: how deep the shell is nested; _: its last command; OLDPWD, PWD: its
+# directories; systemd's ids of this start of the service: INVOCATION_ID, JOURNAL_STREAM,
+# SYSTEMD_EXEC_PID, MANAGERPID, and its socket and watchdog hand-over) and describes nothing
+# of the build: left out of the build's environment, so builds from the server, from any
+# shell and after a restart get the same one (texfork.py keys its warm server on the whole
+# environment; warm() replays a server's latest pass when the environment is the same)
+CALLER_ENV = ("SHLVL", "_", "OLDPWD", "PWD", "INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID", "MANAGERPID",
+              "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC")
+# in the build's environment: a digest of the rest of it, which texfork records with each pass
+# (pass.json) and leaves out of its key (a TEXFORK_ variable): warm() replays a pass that
+# latexmk ran, in latexmk's environment, only when the build's environment is still this one
+BUILD_ENV_TAG = "TEXFORK_CALLER"
+
+
+def build_environ(environ):
+    """The environment of a build's commands: `environ` without CALLER_ENV (the commands run
+    in the build copy, not in the caller's directory)."""
+    return {k: v for k, v in environ.items() if k not in CALLER_ENV}
+
+
+def build_env(build, environ):
+    """The environment of the commands of `build` (a project's "build" entry) run from a
+    process with environment `environ`: build_environ, the build's path and env, BUILD_ENV_TAG."""
+    env = build_environ(environ)
+    if build.get("path"):
+        env["PATH"] = os.pathsep.join(build["path"] + [env.get("PATH", "")])
+    env.update(build.get("env", {}))
+    env.pop(BUILD_ENV_TAG, None)
+    digest = hashlib.sha1()
+    for name in sorted(env):
+        if not texfork.OWN_ENV.match(name):
+            digest.update(("%s=%s\0" % (name, env[name])).encode())
+    env[BUILD_ENV_TAG] = digest.hexdigest()[:16]
+    return env
 
 
 class PublishError(Exception):
@@ -176,11 +238,16 @@ def _no_marks():
              "inserts": {}, "excluded": {}}, {"ids": [], "originals": {}}, {"ids": [], "originals": {}})
 
 
-def run_build(project, source_dir, comments=None, with_marks=None, level="normal"):
+def run_build(project, source_dir, comments=None, with_marks=None, level="normal", submit=None, after_tex=None):
     """Copy the project into the build directory and run the build commands there.
-    `level` (LEVELS): "normal"; "skip": without the top-level parts the build config
-    lists in "skip" (skipparts.py), in its own directory seeded with the full build's
-    outputs, engine passes until its labels settle.
+    `level` (LEVELS): "normal", the full build; "part": one engine pass, in its own copy of
+    the project (PART_DIR), of the main file up to the end of the top-level part that holds
+    the files of that copy changed since the last full build (edited_files, onlypart.py), its
+    outputs in onlypart.OUTPUT_DIR there, seeded with the full build's; whenever that cannot
+    be exact (onlypart.decide, onlypart.check) the full build runs instead, the reason said
+    as FULL_INSTEAD's line.
+    With engine lualatex every pass runs through a warm server (texfork.py) and a full
+    build instruments the main file for the part level (onlypart.instrument).
     `comments`: (threads, blob) for the exact comment positions (commentmarks.py),
     or None. `with_marks`: put the position marks in the build copy (citemarks.py,
     commentmarks.py, linemarks.py); None: the build's "marks" setting (default
@@ -188,87 +255,112 @@ def run_build(project, source_dir, comments=None, with_marks=None, level="normal
     it is run again at once without any mark, its log kept as build-marked.log, and
     that PDF is the result, with `marks_dropped` saying why.
 
-    -> {"dir", "pdf", "synctex", "seconds", "peak_rss_mb", "commands", "passes", "level",
-    "skipped", "marks_dropped"}; `commands`: each command run, one per engine pass in a
-    skip-parts build; `passes`: their number there, None in a full build (latexmk counts
-    its own); `skipped`: the units left out, None in a full build
+    -> {"dir", "out", "pdf", "synctex", "seconds", "peak_rss_mb", "commands", "passes", "level",
+    "part", "full_build", "marks_dropped"}; `dir`: the build copy; `out`: where its outputs
+    are (`dir`, or onlypart.OUTPUT_DIR in it); `commands`: each command run; `passes`: 1 in a
+    part build, None in a full build (latexmk counts its own); `part`: the part built
+    (its \\input or \\include name), None in a full build; `full_build`: why a part build
+    ran as a full one, else None
+    While the build copy's files change (copied, marked, seeded) the locks of its warm servers
+    are held (texfork.locked): no server starts there meanwhile (warm()). After TeX, each kind
+    of mark is read in a worker process of `submit` (_background; None: a pool of its own).
+    `after_tex(build)`: called once the build's PDF is final (no other build follows), before
+    its marks are read, with {"dir", "synctex", "originals"} of the return value below.
     """
     if level not in LEVELS:
         raise PublishError("unknown compile level {!r}; one of {}".format(level, ", ".join(LEVELS)))
+    with contextlib.ExitStack() as own:
+        if submit is None:
+            submit = own.enter_context(_background(WORKERS))
+        with contextlib.ExitStack() as hold:
+            return _run_build(project, source_dir, comments, with_marks, level, hold, submit, after_tex)
+
+
+def _run_build(project, source_dir, comments, with_marks, level, hold, submit, after_tex):
+    """run_build; `hold`: an ExitStack that holds the build copy's server locks until it is closed."""
     build = project["build"]
+    main = project["main"]
     if with_marks is None:
         with_marks = build.get("marks", True) is not False
+    engine = build.get("engine", "pdflatex")
     full = os.path.join(build["work_dir"], "src")
-    skip = None
-    if level == "skip":
-        skip = skip_units(project, source_dir)
-        # decided before any copying, so the page shows a full build at once (compile.py)
-        reason = full_build_reason(project, source_dir, skip)
+    env = build_env(build, os.environ)
+    decision = None
+    if level == "part":
+        # decided before any copying where it can be, so the page shows a full build at once (compile.py)
+        reason = None
+        if engine != "lualatex":   # onlypart.decide's first check, before any copying
+            reason = onlypart.decide(None, main, [], full, engine).reason
+        elif not isinstance(util.read_json(os.path.join(build["work_dir"], FULL_SOURCES)), dict):
+            reason = "no full build yet"
         if reason:
-            say("skipping parts: {}; running the full build instead".format(reason))
-            return run_build(project, source_dir, comments, with_marks, "normal")
-    src = os.path.join(build["work_dir"], "skip-src") if skip else full
-    env = dict(os.environ)
-    if build.get("path"):
-        env["PATH"] = os.pathsep.join(build["path"] + [env.get("PATH", "")])
-    env.update(build.get("env", {}))
-    changed = []
-    if skip:
-        # references into the skipped parts, citations and the contents come from the last full build
-        changed = skipparts.bib_changed(full, source_dir)
-        copy_tree(full, src, mirror=True)
-        copy_tree(source_dir, src, skip=stale_outputs(project["main"]))
+            hold.close()
+            return _full_instead(project, source_dir, comments, with_marks, reason, submit, after_tex)
+        src = os.path.join(build["work_dir"], PART_DIR)
+        # its output directory (onlypart.seed refills it) neither copied nor deleted by the copy
+        own = ("/" + onlypart.OUTPUT_DIR,)
+        hold.enter_context(texfork.locked(src, part_args(main)))
+        copy_tree(source_dir, src, mirror=True, skip=stale_outputs(main) + own)
+        # the edited files: those of the copy just made, the bytes this build reads
+        edited, reason = edited_files(project, src, skip=own)
+        if reason:
+            hold.close()
+            return _full_instead(project, source_dir, comments, with_marks, reason, submit, after_tex)
+        decision = onlypart.decide(src, main, edited, full, engine)
+        if decision.reason:
+            hold.close()
+            return _full_instead(project, source_dir, comments, with_marks, decision.reason, submit, after_tex)
+        say("edited part only: {} ({} edited: {})".format(decision.part.name, len(edited), ", ".join(edited[:5])))
+        found = decision.found
     else:
+        src = full
+        snapshot = file_shas(source_dir, main, cache=os.path.join(build["work_dir"], SHA_CACHE))   # before the copy: an edit made during it is an edit for the next part build
         say("copying {} to {}".format(source_dir, src))
-        copy_tree(source_dir, src, mirror=True, skip=stale_outputs(project["main"]))
-    if changed:
-        tool = skipparts.bib_tool(full, project["main"])
-        try:
-            seconds = rerun_bibliography(src, project["main"], tool, env)
-        except PublishError as error:
-            say("skipping parts: {} changed since the last full build and {}; running the full build instead".format(
-                ", ".join(changed[:3]), error))
-            return run_build(project, source_dir, comments, with_marks, "normal")
-        say("skipping parts: {} changed since the last full build; {}".format(
-            ", ".join(changed[:3]), "reran {} on the full build's citations ({:.1f} s)".format(tool, seconds)
-            if tool else "no bibliography tool in the full build, nothing to rerun"))
-    main_original = skipparts.restrict(src, project["main"], skip) if skip else None
-    if skip:
-        say("skipping parts: {}".format(", ".join(skip)))
-    names = source_files(source_dir, tracked_only=bool(git_info(source_dir)))
-    if with_marks:
-        # exact comment and word positions: mark each source comment's end and the words in the build copy (commentmarks.py)
-        pins = commentmarks.instrument(src, source_dir, project["main"], *(comments or ([], None)), files=names)
-        # exact line positions: mark each line's text, in the same original text as the comment and word marks (linemarks.py)
-        lines = linemarks.instrument(src, source_dir, project["main"], names, pins)
-        # exact citation positions: mark each \cite in the build copy (citemarks.py)
-        marked = citemarks.instrument(src, project["main"], names)
-    else:
-        pins, lines, marked = _no_marks()
-    marked["originals"].update(lines["originals"])
-    marked["originals"].update(pins["originals"])   # the text before any kind of mark
-    if main_original is not None:
-        marked["originals"][project["main"]] = main_original
-    labels_on = with_marks and label_marks_instrument(src, project["main"], marked["originals"])   # labels
+        if engine == "lualatex":
+            hold.enter_context(texfork.locked(src))
+        copy_tree(source_dir, src, mirror=True, skip=stale_outputs(main))
+        found = None
+        if engine == "lualatex":
+            try:
+                found = onlypart.parts(src, main)
+            except onlypart.Unsupported as error:
+                say("edited part builds: none for this main file ({})".format(error))
+    with open(os.path.join(src, main), "rb") as handle:
+        main_original = handle.read()   # the main file before any mark and any part instrumentation
+    names, pins, lines, marked, labels_on = _mark(build, src, source_dir, main, comments, with_marks)
+    # the parts, as read before any mark, put on the marked main file (same lines)
+    if decision:
+        onlypart.write(src, main, decision, dest=main)
+    elif found:
+        why = onlypart.instrument(src, main, found)
+        if why:
+            say("edited part builds: none for this main file ({})".format(why))
+    if decision or found:
+        marked["originals"][main] = main_original
     commands = build.get("commands") or "auto"
-    if skip:   # the engine alone, rerun below; the aux and bbl of the full build resolve the rest
-        commands = [[{"pdflatex": "pdflatex", "xelatex": "xelatex"}.get(build.get("engine"), build.get("engine") or "pdflatex"),
-                     "-synctex=1", "-interaction=nonstopmode", project["main"]]]
+    out_dir = src
+    if decision:
+        out_dir = os.path.join(src, onlypart.OUTPUT_DIR)
+        onlypart.seed(full, out_dir, main)
+        # the warm server of this part build's own copy (texfork.py), as for the full build
+        commands = [texfork.client() + part_args(main)]
     elif commands == "auto":
-        engine = build.get("engine", "pdflatex")
         if shutil.which("latexmk", path=env.get("PATH")):
-            commands = [["latexmk", "-e", LATEXMK_HASH_IGNORE, "-" + ("pdf" if engine == "pdflatex" else engine),
-                         "-synctex=1", "-interaction=nonstopmode", project["main"]]]
+            commands = [["latexmk", "-e", LATEXMK_HASH_IGNORE, "-" + ("pdf" if engine == "pdflatex" else engine)] +
+                        (texfork.latexmk_args() if engine == "lualatex" else []) +
+                        ["-synctex=1", "-interaction=nonstopmode", main]]
         else:
             commands = [[sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "texbuild.py"),
-                         "--engine", engine, project["main"]]]
-    stem = os.path.splitext(project["main"])[0]
-    pdf = os.path.join(src, stem + ".pdf")
-    syncs = (os.path.join(src, stem + ".synctex.gz"), os.path.join(src, stem + ".synctex"))
+                         "--engine", engine, main]]
+    stem = os.path.splitext(os.path.basename(main))[0]
+    job = os.path.join(out_dir, stem)
+    pdf = job + ".pdf"
+    syncs = (job + ".synctex.gz", job + ".synctex")
     before = {p: _stamp(p) for p in (pdf,) + syncs}
     codes = []
     started = time.time()
     log_path = os.path.join(build["work_dir"], "build.log")
+    hold.close()   # the copy is ready: its passes take the server locks themselves
     with open(log_path, "wb") as log:
         def run(command):
             say("running " + " ".join(command))
@@ -280,59 +372,26 @@ def run_build(project, source_dir, comments=None, with_marks=None, level="normal
             with open(log_path, "rb") as handle:
                 handle.seek(start)
                 return proc.returncode, handle.read().decode("utf-8", errors="replace")
-        if skip:
-            # the engine again while a pass wrote a cross-reference entry (\newlabel, \bibcite)
-            # whose value differs from the one it read. A pass writes only the kept parts'
-            # entries to the main .aux, so each later pass reads the full build's main .aux
-            # without the entries (and \@input lines) the last pass wrote, then the last pass's.
-            main_aux = os.path.join(src, os.path.splitext(project["main"])[0] + ".aux")
-            full_aux = aux_bytes(src).get(main_aux, b"")
-            command, commands = commands[0], []
-            while True:
-                if commands and os.path.isfile(main_aux):
-                    with open(main_aux, "rb") as handle:
-                        last = handle.read()
-                    mine = {aux_key(line) for line in last.split(b"\n")} - {None}
-                    kept = [line for line in full_aux.split(b"\n") if aux_key(line) not in mine]
-                    with open(main_aux, "wb") as handle:
-                        handle.write(b"\n".join(kept) + b"\n" + last)
-                read = aux_entries(src)
-                codes.append(run(command)[0])
-                commands.append(command)
-                wrote = aux_entries(src)
-                if all(read.get(key) == value for key, value in wrote.items()):
-                    break
-                if len(commands) == PARTIAL_PASSES:
-                    say("warning: cross-references still changed after {} passes; they may be stale".format(
-                        PARTIAL_PASSES))
-                    break
-        else:
-            for command in commands:
-                if command[0] == "latexmk" and "-g" not in command:
-                    lost = missing_outputs(src, project["main"])
-                    if lost:
-                        # latexmk tracks its inputs, not whether the outputs of its last run are all still there
-                        say("latexmk: {} of its last run's outputs missing ({}); forcing a run (-g)".format(
-                            len(lost), ", ".join(lost[:5])))
-                        command = command[:1] + ["-g"] + command[1:]
-                code, said = run(command)
-                if code != 0 and command[0] == "latexmk" and LATEXMK_UP_TO_DATE.search(said):
-                    # nothing changed since a run that failed: latexmk only repeats that it failed;
-                    # forced once (-g), so this build's log has the errors and its PDF is this build's
-                    say("latexmk: no input changed since its last run, which failed; running it again (-g)")
-                    code, said = run(command[:1] + ["-g"] + command[1:])
-                codes.append(code)
+        for command in commands:
+            if command[0] == "latexmk" and "-g" not in command:
+                lost = missing_outputs(src, main)
+                if lost:
+                    # latexmk tracks its inputs, not whether the outputs of its last run are all still there
+                    say("latexmk: {} of its last run's outputs missing ({}); forcing a run (-g)".format(
+                        len(lost), ", ".join(lost[:5])))
+                    command = command[:1] + ["-g"] + command[1:]
+            code, said = run(command)
+            if code != 0 and command[0] == "latexmk" and LATEXMK_UP_TO_DATE.search(said):
+                # nothing changed since a run that failed: latexmk only repeats that it failed;
+                # forced once (-g), so this build's log has the errors and its PDF is this build's
+                say("latexmk: no input changed since its last run, which failed; running it again (-g)")
+                code, said = run(command[:1] + ["-g"] + command[1:])
+            codes.append(code)
     seconds = time.time() - started
-    job = os.path.join(src, os.path.splitext(os.path.basename(project["main"]))[0])
-    if skip:
-        # what the passes left undefined and the full build did not: the full build's outputs
-        # do not resolve it for these parts (skipparts.missing could not tell), so build it all
-        gaps = sorted(skipparts.undefined(job + ".log") -
-                      skipparts.undefined(os.path.join(full, os.path.basename(job) + ".log")))
-        if gaps:
-            say("skipping parts: {} undefined without the skipped parts ({}); running the full build instead".format(
-                len(gaps), ", ".join(gaps[:5])))
-            return run_build(project, source_dir, comments, with_marks, "normal")
+    if decision:
+        why = onlypart.check(full, out_dir, main, decision.part, ignore=PART_MARKS)
+        if why:
+            return _full_instead(project, source_dir, comments, with_marks, why, submit, after_tex)
     # this build's output: written by its commands, or left as it is by commands that all
     # succeeded (latexmk exits 0 with "All targets are up-to-date" when no input changed)
     clean = all(code == 0 for code in codes)
@@ -345,22 +404,37 @@ def run_build(project, source_dir, comments=None, with_marks=None, level="normal
             # the marks must never cost the PDF: build again at once without any
             shutil.copyfile(log_path, os.path.join(build["work_dir"], "build-marked.log"))
             say("marks dropped: the build with marks failed ({}); building again without marks".format(failed))
-            out = run_build(project, source_dir, comments, with_marks=False, level=level)
+            out = run_build(project, source_dir, comments, with_marks=False, level=level, submit=submit, after_tex=after_tex)
             out["marks_dropped"] = failed
             return out
     if not fresh:
         raise PublishError("the build produced no PDF; see {}".format(log_path))
+    if not decision:
+        # what the part level compares the sources with (edited_files)
+        util.write_json(os.path.join(build["work_dir"], FULL_SOURCES), snapshot)
     sync = next((p for p in syncs if current(p)), None)
     if not sync:
         say("warning: the build wrote no SyncTeX file; is -synctex=1 in the command?")
     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024.0
-    marks = citemarks.read(os.path.join(src, os.path.splitext(os.path.basename(project["main"]))[0] + ".rdcite"),
-                           marked["ids"], pdf)
+    # the marks' inputs, for the workers of `submit` to inherit when they fork (_share): no copy
+    # of them goes through a pipe
+    shared = _share({"pins": pins, "lines": lines, "names": names, "originals": marked["originals"]})
+    if after_tex:
+        after_tex({"dir": src, "synctex": sync, "originals": marked["originals"]})
+    # the labels, comment and line marks read and checked in workers, the citation marks here,
+    # all with the PDF's words, read here once (pdftotext) and handed to the workers
+    labels_job = submit(_label_marks, shared, job + ".rdlab", pdf, src, labels_on)   # labels
+    pages = citemarks.pdf_words(pdf) if with_marks else None
+    jobs = [submit(_comment_marks, shared, job + ".rdpin", job + ".rdword", pdf, pages),
+            submit(_line_marks, shared, job + ".rdlin", pdf, pages)]
+    marks, check = _cite_marks(job + ".rdcite", marked["ids"], pdf, pages)
+    (pinned, words, pin_check), (placed, line_check) = [f.result() for f in jobs]
+    labels = labels_job.result()   # labels
+    _FORKED.pop(shared)
     if marks["unplaced"]:
         say("warning: {} typeset citations left no position annotation in the PDF".format(marks["unplaced"]))
     say("citation marks: {} of {} citations placed".format(len({(m["file"], m["line"], m["nth"]) for m in marks["marks"]}),
                                                             len(marked["ids"])))
-    check = citemarks.verify(pdf, marks)
     # kept in citemarks.json: the e2e test and a reader can see that every mark was checked
     marks["check"] = ({"checked": check["checked"], "off": len(check["off"]), "unusual": len(check["unusual"])}
                       if check else None)
@@ -373,35 +447,201 @@ def run_build(project, source_dir, comments=None, with_marks=None, level="normal
         for m in check["unusual"][:10]:
             say("warning: citation mark {}:{} (#{}) on p. {} ends the word {!r}, not a label".format(
                 m["file"], m["line"], m["nth"], m["page"], m["word"]))
-    pinned = commentmarks.read(job + ".rdpin", pins, pdf)
-    words = commentmarks.read_words(job + ".rdword", pins)
     say("word marks: {} of {} words placed".format(sum(1 for m in words["marks"] if m[0] % 2 == 0), len(words["words"])))
     say("comment marks: {} of {} source comments placed exactly".format(
         len(pinned["marks"]), len(pinned["marks"]) + len(pinned["skipped"])))
     for s in pinned["skipped"]:
         say("comment {} ({}:{}): no exact place: {}".format(s["id"], s["file"], s["line"], s["reason"]))
-    pin_check = commentmarks.verify(pdf, pinned)
     pinned["check"] = {"checked": pin_check["checked"], "off": len(pin_check["off"])} if pin_check else None
     if pin_check:
         for m in pin_check["off"][:10]:
             say("warning: comment mark {} ({}:{}) on p. {} is not at a word's end (nearest {!r})".format(
                 m["id"], m["file"], m["line"], m["page"], m["near"]))
-    placed = linemarks.read(job + ".rdlin", lines, pdf)
     say("line marks: {} of {} placed exactly".format(placed["placed"], placed["made"]))
-    line_check = linemarks.verify(pdf, placed)
     placed["check"] = {"checked": line_check["checked"], "off": len(line_check["off"])} if line_check else None
     if line_check:
         for m in line_check["off"][:10]:
             say("warning: line mark {}:{} ({}) on p. {} is not at a word's {}".format(
                 m["file"], m["line"], m["kind"], m["page"], "start" if m["kind"] == "start" else "end"))
-    labels = label_marks_read(job + ".rdlab", pdf, src, names, marked["originals"], labels_on)   # labels
     say("label marks: {} of {} labels placed exactly".format(sum(1 for e in labels["labels"] if "page" in e),
                                                              len(labels["labels"])))   # labels
-    return {"dir": src, "pdf": pdf, "synctex": sync, "seconds": round(seconds, 1),
-            "peak_rss_mb": round(peak), "commands": commands, "passes": len(commands) if skip else None,
+    return {"dir": src, "out": out_dir, "pdf": pdf, "synctex": sync, "seconds": round(seconds, 1),
+            "peak_rss_mb": round(peak), "commands": commands, "passes": 1 if decision else None,
             "originals": marked["originals"], "marks": marks,
-            "pins": pinned, "words": words, "lines": placed, "level": level, "skipped": skip,
+            "pins": pinned, "words": words, "lines": placed, "level": level,
+            "part": decision.part.name if decision else None, "full_build": None,
             "marks_dropped": None, "labels": labels}   # labels
+
+
+def _cite_marks(path, ids, pdf, pages):
+    """citemarks.read and citemarks.verify (`pages`: citemarks.pdf_words(pdf), or None): (marks, check)."""
+    citemarks.known_words(pdf, pages)
+    marks = citemarks.read(path, ids, pdf)
+    return marks, citemarks.verify(pdf, marks)
+
+
+def _comment_marks(shared, pins_path, words_path, pdf, pages):
+    """commentmarks.read, read_words and verify of the shared "pins" (`pages`: as _cite_marks):
+    (pinned, words, check)."""
+    pins = _shared(shared)["pins"]
+    citemarks.known_words(pdf, pages)
+    pinned = commentmarks.read(pins_path, pins, pdf)
+    return pinned, commentmarks.read_words(words_path, pins), commentmarks.verify(pdf, pinned)
+
+
+def _line_marks(shared, path, pdf, pages):
+    """linemarks.read and linemarks.verify of the shared "lines" (`pages`: as _cite_marks): (placed, check)."""
+    citemarks.known_words(pdf, pages)
+    placed = linemarks.read(path, _shared(shared)["lines"], pdf)
+    return placed, linemarks.verify(pdf, placed)
+
+
+def _label_marks(shared, path, pdf, src, on):
+    """label_marks_read with the shared "names" and "originals"."""
+    inputs = _shared(shared)
+    return label_marks_read(path, pdf, src, inputs["names"], inputs["originals"], on)
+
+
+# What the worker processes of _background inherit when they fork: objects put here before a
+# pool's first submit (it forks its workers then) are read by its jobs without being copied
+# through a pipe. token -> object
+_FORKED = {}
+_TOKENS = itertools.count()
+
+
+def _share(obj):
+    """Put `obj` in _FORKED for the workers a pool forks from now on. -> its token."""
+    token = next(_TOKENS)
+    _FORKED[token] = obj
+    return token
+
+
+def _shared(token):
+    """The object of `token` (_share), in a worker forked after it was shared."""
+    if token not in _FORKED:
+        raise PublishError("internal: a worker forked before its inputs were shared")
+    return _FORKED[token]
+
+
+def _mark(build, src, source_dir, main, comments, with_marks):
+    """Put the position marks in the build copy `src` of `source_dir` (citemarks.py,
+    commentmarks.py, linemarks.py, labels; none without `with_marks`).
+    -> (names, pins, lines, marked, labels_on); marked["originals"]: every marked file's text before any mark."""
+    names = source_files(source_dir, tracked_only=bool(git_info(source_dir)))
+    if with_marks:
+        # the scans of the files' text from the last build: only a changed file is scanned again (scancache.py)
+        cache = scancache.ScanCache(os.path.join(build["work_dir"], SCAN_CACHE))
+        # exact comment and word positions: mark each source comment's end and the words in the build copy (commentmarks.py)
+        pins = commentmarks.instrument(src, source_dir, main, *(comments or ([], None)), files=names,
+                                       cache=cache)
+        # exact line positions: mark each line's text, in the same original text as the comment and word marks (linemarks.py)
+        lines = linemarks.instrument(src, source_dir, main, names, pins, cache=cache)
+        cache.save()
+        # exact citation positions: mark each \cite in the build copy (citemarks.py)
+        marked = citemarks.instrument(src, main, names)
+    else:
+        pins, lines, marked = _no_marks()
+    marked["originals"].update(lines["originals"])
+    marked["originals"].update(pins["originals"])   # the text before any kind of mark
+    labels_on = with_marks and label_marks_instrument(src, main, marked["originals"])   # labels
+    return names, pins, lines, marked, labels_on
+
+
+def part_args(main):
+    """The lualatex options and file of a part build's pass (onlypart.command), run in PART_DIR."""
+    return onlypart.command(main, onlypart.OUTPUT_DIR, main)[1:]
+
+
+def _full_instead(project, source_dir, comments, with_marks, reason, submit, after_tex):
+    """The full build, run for a part build that cannot be exact, `reason` said (FULL_INSTEAD)."""
+    say("edited part only: {}; running the full build instead".format(reason))
+    out = run_build(project, source_dir, comments, with_marks, "normal", submit, after_tex)
+    out["full_build"] = reason
+    return out
+
+
+def file_shas(directory, main, skip=(), cache=None):
+    """{path: git blob id} of every file the build copies from `directory` (copy_tree: all
+    but .git and stale_outputs(main)), also leaving out `skip` (more such patterns), read
+    as TeX reads them in the copy: through symbolic links (rsync -a copies a link as a
+    link, which TeX follows), so a linked directory's files are under the link's path and a
+    linked file's id is its target's; a link to nothing has "link <target>".
+    `cache`: a file (SHA_CACHE) that keeps each file's id with its stat (device, inode, size,
+    modification and change times in ns) for the next call on `directory`: a file whose stat
+    is the same is not read again. The kernel sets the change time on every write (no program
+    can set it back), so the same stat is the same content, except for a file written within
+    the clock's granularity of its stat being taken: an entry is kept only for a file whose
+    times are RACY_NS older than the start of the call (git's rule for its index)."""
+    started = time.time_ns()
+    root = os.path.abspath(directory)
+    caches = _read_pickle(cache) if cache else {}
+    known, kept = caches.get(root, {}), {}
+    patterns = stale_outputs(main) + tuple(skip)
+    anchored = {p[1:].replace("\\", "") for p in patterns if p.startswith("/")}
+    leaves = [p for p in patterns if not p.startswith("/")]
+    out = {}
+    for base, dirs, files in os.walk(directory, followlinks=True):
+        rel = os.path.relpath(base, directory).replace(os.sep, "/")
+        rel = "" if rel == "." else rel + "/"
+        here = os.path.realpath(base)
+        def cycle(d):   # a link to a directory that holds this one: TeX's paths through it never end
+            there = os.path.realpath(os.path.join(base, d))
+            return here == there or here.startswith(there.rstrip(os.sep) + os.sep)
+        dirs[:] = [d for d in dirs if d != ".git" and rel + d not in anchored and not cycle(d)]
+        for leaf in files:
+            name = rel + leaf
+            path = os.path.join(base, leaf)
+            if leaf == ".git" or name in anchored or any(fnmatch.fnmatchcase(leaf, p) for p in leaves):
+                continue
+            if not os.path.exists(path):   # a link to nothing, copied as it is
+                out[name] = "link " + os.readlink(path)
+                continue
+            st = os.stat(path)
+            if not stat.S_ISREG(st.st_mode):   # a fifo or device: nothing TeX reads as a source
+                continue
+            stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            hit = known.get(path)
+            if hit and hit[0] == stamp:
+                out[name] = hit[1]
+            else:
+                with open(path, "rb") as handle:
+                    out[name] = repo.blob_sha(handle.read())
+            if max(st.st_mtime_ns, st.st_ctime_ns) < started - RACY_NS:
+                kept[path] = (stamp, out[name])
+    if cache:
+        caches[root] = kept
+        _write_pickle(cache, caches)
+    return out
+
+
+def _read_pickle(path):
+    """The object pickled in `path`; {} when it is missing or unreadable."""
+    try:
+        with open(path, "rb") as handle:
+            return pickle.load(handle)
+    except Exception:
+        return {}
+
+
+def _write_pickle(path, data):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".tmp-")
+    with os.fdopen(fd, "wb") as handle:
+        pickle.dump(data, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp, path)
+
+
+def edited_files(project, directory, skip=()):
+    """The files in `directory` (file_shas, `skip`) that differ from the sources of the last
+    full build (FULL_SOURCES, by git blob id: the desk's change tracking), added or removed
+    since: ([path], None), or (None, why there is nothing to compare with). A part build
+    passes its own copy of the project, after copying: the edited files are then those of
+    the very bytes it builds, whenever an edit was made."""
+    then = util.read_json(os.path.join(project["build"]["work_dir"], FULL_SOURCES))
+    if not isinstance(then, dict):
+        return None, "no full build yet"
+    now = file_shas(directory, project["main"], skip, cache=os.path.join(project["build"]["work_dir"], SHA_CACHE))
+    return sorted(n for n in set(now) | set(then) if now.get(n) != then.get(n)), None
 
 
 # ---- labels: the exact PDF place of every \label (labels.json) ----------------------
@@ -409,7 +649,7 @@ def run_build(project, source_dir, comments=None, with_marks=None, level="normal
 # TeX runs, LABEL_MACROS go on main's \documentclass line in the build copy (never the
 # project, never the bundle's sources) and add to LaTeX's `label` hook (the kernel runs it
 # inside every \label, between its \@bsphack and \@esphack, for pdflatex and lualatex
-# alike, in a full and a skip-parts build): a zero-size PDF annotation `rdlb-K` at the point
+# alike, in a full and a part build): a zero-size PDF annotation `rdlb-K` at the point
 # where the \label stands (the engine writes its /Rect in page coordinates) and a line
 # `K page line key` in `<job>.rdlab`, written at shipout (`line`: \inputlineno where the
 # \label ran). `label_marks_read` joins each line with its annotation and with the one
@@ -563,87 +803,6 @@ def label_marks_read(path, pdf, src_dir, names, originals, on):
 # ---- end labels ----------------------------------------------------------------------
 
 
-# a cross-reference entry of an .aux file, by its key, and the line that reads an
-# \include's .aux; each line of an .aux holds at most one
-AUX_ENTRY = re.compile(rb"\\(?:newlabel|bibcite)\{[^{}]*\}")
-AUX_INPUT = re.compile(rb"\\@input\{[^{}]*\}")
-
-
-def aux_key(line):
-    """The entry key or \\@input that starts an .aux line, or None."""
-    m = AUX_ENTRY.match(line) or AUX_INPUT.match(line)
-    return m.group(0) if m else None
-
-
-def aux_entries(directory):
-    """{entry key: the rest of its line} of the cross-reference entries in the .aux files
-    under `directory` (aux_bytes)."""
-    out = {}
-    for data in aux_bytes(directory).values():
-        for line in data.split(b"\n"):
-            m = AUX_ENTRY.match(line)
-            if m:
-                out[m.group(0)] = line[m.end():]
-    return out
-
-
-def aux_bytes(directory):
-    """{path: bytes} of every .aux file under `directory`."""
-    out = {}
-    for base, _, files in os.walk(directory):
-        for name in files:
-            if name.endswith(".aux"):
-                with open(os.path.join(base, name), "rb") as handle:
-                    out[os.path.join(base, name)] = handle.read()
-    return out
-
-
-def skip_units(project, source_dir):
-    """The units the build config's "skip" list leaves out (skipparts.configured)."""
-    try:
-        skip = skipparts.configured(source_dir, project["main"], project["build"].get("skip"))
-    except (OSError, ValueError) as error:
-        raise PublishError(str(error))
-    if not skip:
-        raise PublishError("the build config lists no parts to skip (build.skip)")
-    return skip
-
-
-def full_build_reason(project, source_dir, skip):
-    """Why a build without the units `skip` must be a full build instead, or None:
-    there is no full build yet, or the kept units cite keys or reference labels the
-    last full build did not resolve (skipparts.missing). A changed .bib alone is no
-    reason (rerun_bibliography)."""
-    full = os.path.join(project["build"]["work_dir"], "src")
-    if not os.path.isfile(os.path.join(full, os.path.splitext(project["main"])[0] + ".aux")):
-        return "no full build yet"
-    gaps = skipparts.missing(source_dir, project["main"], skipparts.kept(source_dir, project["main"], skip), outputs=full)
-    if not (gaps["cites"] or gaps["labels"]):
-        return None
-    what = ["{} citation{} ({})".format(len(gaps["cites"]), "" if len(gaps["cites"]) == 1 else "s", ", ".join(gaps["cites"][:5]))] if gaps["cites"] else []
-    what += ["{} reference{} ({})".format(len(gaps["labels"]), "" if len(gaps["labels"]) == 1 else "s", ", ".join(gaps["labels"][:5]))] if gaps["labels"] else []
-    return "{} new since the last full build".format(" and ".join(what))
-
-
-def rerun_bibliography(directory, main, tool, env):
-    """Run `tool` (skipparts.bib_tool) in `directory`, a copy of the full build's
-    outputs with the current .bib files, before the engine pass rewrites its .bcf
-    or .aux: a fresh .bbl for the full build's citations. -> seconds"""
-    if not tool:
-        return 0.0
-    stem = os.path.splitext(main)[0]
-    started = time.time()
-    try:
-        proc = subprocess.run([tool, stem], cwd=directory, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    except OSError as error:
-        raise PublishError("{} did not run ({})".format(tool, error))
-    with open(os.path.join(directory, stem + ".bibrun.log"), "wb") as log:
-        log.write(proc.stdout)
-    if proc.returncode != 0:
-        raise PublishError("{} exited {}".format(tool, proc.returncode))
-    return time.time() - started
-
-
 def _sha256(path):
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -710,10 +869,24 @@ def _stage(base):
 
 
 def _write_meta(project, staging, files):
-    """Read the plan tree (with its nodes' goal data) and the hitl file into the
-    staged bundle, placed in its sources. -> the manifest fields that count them."""
+    """Read the plan tree (with its nodes' goal data), the hitl file and the citation
+    grounding into the staged bundle, placed in its sources (_write_plan, _write_grounding).
+    -> the manifest fields that count them."""
+    out = {}
+    for write in (_write_plan, _write_grounding):
+        fields, said = write(project, staging, files)
+        for line in said:
+            say(line)
+        out.update(fields)
+    return out
+
+
+def _write_plan(project, staging, files):
+    """Read the plan tree (with its nodes' goal data) and the hitl file into the staged
+    bundle, placed in its sources. -> (the manifest fields that count them, the lines to say)."""
+    said = []
     read_source = util.Sources(os.path.join(staging, "source"), files).text
-    plan = read_plan(project, files, read_source)
+    plan = read_plan(project, files, read_source, said.append)
     items = {"sections": [], "items": []}
     if project.get("hitl") and os.path.isfile(project["hitl"]):
         try:
@@ -721,14 +894,78 @@ def _write_meta(project, staging, files):
         except hitl.HitlError as error:
             raise PublishError("hitl file {}: {}".format(project["hitl"], error))
         for warning in hitl.resolve(items, read_source):
-            say("warning: hitl " + warning)
+            said.append("warning: hitl " + warning)
     for name, data in (("plan.json", plan), ("hitl.json", items)):
         util.write_json(os.path.join(staging, name), data)
-    # grounding: citation verdicts from <project root>/cited_papers/grounding.json (grounding.py)
-    cites = grounding.read(project, files, read_source, say, marks=citemarks.load(os.path.join(staging, "citemarks.json")))
+    return {"plan": {"nodes": len(plan["nodes"])}, "hitl": {"items": len(items["items"])}}, said
+
+
+def _write_grounding(project, staging, files):
+    """Citation verdicts from <project root>/cited_papers/grounding.json (grounding.py), placed
+    in the staged bundle's sources and its citemarks.json. -> (the manifest field, the lines to say)."""
+    said = []
+    read_source = util.Sources(os.path.join(staging, "source"), files).text
+    cites = grounding.read(project, files, read_source, said.append,
+                           marks=citemarks.load(os.path.join(staging, "citemarks.json")))
     util.write_json(os.path.join(staging, "grounding.json"), cites)
-    return {"plan": {"nodes": len(plan["nodes"])}, "hitl": {"items": len(items["items"])},
-            "grounding": grounding.count(cites)}
+    return {"grounding": grounding.count(cites)}, said
+
+
+def _synctex_index(sync, root, out):
+    """Parse the SyncTeX file `sync` (synctex.parse, `root`) and write its index to `out`
+    (gzip-compressed JSON). -> the manifest's counts of it."""
+    index = synctex.parse(sync, root=root)
+    raw = json.dumps(index, separators=(",", ":")).encode()
+    with gzip.open(out, "wb", compresslevel=9) as handle:
+        handle.write(raw)
+    return {"available": True, "spans": sum(len(p) for p in index["pages"]) // 6, "pages": len(index["pages"]),
+            "files": len(index["files"]), "json_bytes": len(raw)}
+
+
+@contextlib.contextmanager
+def _background(workers=1):
+    """-> submit(fn, *args) -> a future: fn runs in one of `workers` forked processes, beside
+    the caller's work (pure Python work in a thread would wait for the caller's), with what
+    the caller has read by then (a worker forks when it is first needed); inline, its future
+    done at once, where processes cannot be forked."""
+    if "fork" not in multiprocessing.get_all_start_methods():
+        def inline(fn, *args):
+            future = concurrent.futures.Future()
+            try:
+                future.set_result(fn(*args))
+            except Exception as error:
+                future.set_exception(error)
+            return future
+        yield inline
+        return
+    with concurrent.futures.ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("fork")) as pool:
+        yield pool.submit
+
+
+def _write_sources(staging, latex_root, tracked, read_root, originals):
+    """The text sources of `latex_root` (source_files, `tracked`: from git) into the staged
+    bundle, as the build read them: from `read_root`, or `originals` (name -> bytes: the
+    text of a file the build copy carries marks in). -> [{"path", "sha", "bytes"}]"""
+    files = []
+    for name in source_files(latex_root, tracked_only=tracked):
+        full = os.path.join(read_root, name)
+        if not os.path.isfile(full) or os.path.islink(full) or os.path.getsize(full) > MAX_SOURCE_BYTES:
+            continue
+        if name in originals:   # the build copy carries marks
+            data = originals[name]
+        else:
+            with open(full, "rb") as handle:
+                data = handle.read()
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        target = os.path.join(staging, "source", name)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "wb") as handle:
+            handle.write(data)
+        files.append({"path": name, "sha": repo.blob_sha(data), "bytes": len(data)})
+    return files
 
 
 def build_bundle(project, out_base, do_build=True, comments=None, level="normal"):
@@ -738,58 +975,38 @@ def build_bundle(project, out_base, do_build=True, comments=None, level="normal"
     if not os.path.isdir(latex_root):
         raise PublishError("no LaTeX root at {}".format(latex_root))
     info = git_info(latex_root)
-    with _stage(out_base) as (bundle_id, staging):
+    with _stage(out_base) as (bundle_id, staging), _background(WORKERS) as submit:
+        early = {}
+
+        def final(read_root, sync, originals, build_dir):
+            """The PDF is final: its SyncTeX index and the plan tree (with the hitl items) start in
+            workers, beside the marks' reading, once the sources are written."""
+            early["sync"] = submit(_synctex_index, sync, build_dir, os.path.join(staging, "synctex.json.gz")) if sync else None
+            early["files"] = _write_sources(staging, latex_root, bool(info), read_root, originals)
+            early["plan"] = submit(_write_plan, project, staging, [f["path"] for f in early["files"]])
+
         build_info = None
         if do_build and project.get("build"):
-            build_info = run_build(project, latex_root, comments, level=level)
-            read_root, pdf, sync = build_info["dir"], build_info["pdf"], build_info["synctex"]
+            build_info = run_build(project, latex_root, comments, level=level, submit=submit,
+                                   after_tex=lambda built: final(built["dir"], built["synctex"], built["originals"], built["dir"]))
+            pdf = build_info["pdf"]
         else:
-            read_root, pdf, sync = latex_root, project.get("pdf"), project.get("synctex")
+            pdf, sync = project.get("pdf"), project.get("synctex")
             if not pdf or not os.path.isfile(pdf):
                 raise PublishError("no build configured and no PDF at {}".format(pdf))
             if sync and not os.path.isfile(sync):
                 say("warning: no SyncTeX file at {}; links fall back to page numbers".format(sync))
                 sync = None
-
-        # sources
-        files = []
-        for name in source_files(latex_root, tracked_only=bool(info)):
-            full = os.path.join(read_root, name)
-            if not os.path.isfile(full) or os.path.islink(full) or os.path.getsize(full) > MAX_SOURCE_BYTES:
-                continue
-            if build_info and name in build_info["originals"]:   # the build copy carries citation marks
-                data = build_info["originals"][name]
-            else:
-                with open(full, "rb") as handle:
-                    data = handle.read()
-            try:
-                data.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            target = os.path.join(staging, "source", name)
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target, "wb") as handle:
-                handle.write(data)
-            files.append({"path": name, "sha": repo.blob_sha(data), "bytes": len(data)})
+            final(latex_root, sync, {}, None)
+        files, sync_job = early["files"], early["sync"]
         say("{} source files".format(len(files)))
+        # the grounding, in a worker, placed in the sources and the citation marks
+        util.write_json(os.path.join(staging, "citemarks.json"), build_info["marks"] if build_info else citemarks.empty())
+        meta_jobs = [early["plan"], submit(_write_grounding, project, staging, [f["path"] for f in files])]
 
         # pdf
         shutil.copyfile(pdf, os.path.join(staging, "document.pdf"))
         pages = pdf_pages(pdf)
-
-        # synctex
-        sync_meta = {"available": False}
-        if sync:
-            index = synctex.parse(sync, root=build_info["dir"] if build_info else None)
-            spans = sum(len(p) for p in index["pages"]) // 6
-            raw = json.dumps(index, separators=(",", ":")).encode()
-            with gzip.open(os.path.join(staging, "synctex.json.gz"), "wb", compresslevel=9) as handle:
-                handle.write(raw)
-            sync_meta = {"available": True, "spans": spans, "pages": len(index["pages"]),
-                         "files": len(index["files"]), "json_bytes": len(raw)}
-            if pages is None:
-                pages = len(index["pages"])
-            say("SyncTeX index: {} spans on {} pages".format(spans, len(index["pages"])))
 
         manifest = {
             "format": FORMAT,
@@ -799,23 +1016,33 @@ def build_bundle(project, out_base, do_build=True, comments=None, level="normal"
             "created": util.now(),
             "main": project["main"],
             "pdf": {"file": "document.pdf", "pages": pages, "bytes": os.path.getsize(pdf), "sha256": _sha256(pdf)},
-            "synctex": sync_meta,
+            "synctex": {"available": False},
             "source": {"commit": info.get("commit"), "branch": info.get("branch"),
                        "prefix": info.get("prefix", ""), "dirty": info.get("dirty", False), "files": files},
         }
-        util.write_json(os.path.join(staging, "citemarks.json"), build_info["marks"] if build_info else citemarks.empty())
         util.write_json(os.path.join(staging, "commentmarks.json"), build_info["pins"] if build_info else commentmarks.empty())
         util.write_json(os.path.join(staging, "linemarks.json"), build_info["lines"] if build_info else linemarks.empty())
         util.write_json(os.path.join(staging, "labels.json"), build_info["labels"] if build_info else labels_empty())   # labels
         raw = json.dumps(build_info["words"] if build_info else commentmarks.empty_words(), separators=(",", ":")).encode()
         with gzip.open(os.path.join(staging, "wordmarks.json.gz"), "wb", compresslevel=6) as handle:
             handle.write(raw)
-        built = os.path.join(build_info["dir"], os.path.splitext(project["main"])[0]) if build_info else None
+        # the build's outputs: in its output directory (a part build's: onlypart.OUTPUT_DIR)
+        built = os.path.join(build_info["out"], os.path.splitext(os.path.basename(project["main"]))[0]) if build_info else None
         util.write_json(os.path.join(staging, "bib.json"), bib.read(built + ".bbl", os.path.join(build_info["dir"], project["main"])) if built else {})
-        manifest.update(_write_meta(project, staging, [f["path"] for f in files]))
+        for job in meta_jobs:
+            fields, said = job.result()
+            for line in said:
+                say(line)
+            manifest.update(fields)
+        if sync_job:
+            manifest["synctex"] = sync_job.result()
+            if manifest["pdf"]["pages"] is None:
+                manifest["pdf"]["pages"] = manifest["synctex"]["pages"]
+            say("SyncTeX index: {} spans on {} pages".format(manifest["synctex"]["spans"], manifest["synctex"]["pages"]))
         manifest["build"] = ({"seconds": build_info["seconds"], "peak_rss_mb": build_info["peak_rss_mb"],
                               "commands": build_info["commands"], "passes": build_info["passes"],
-                              "level": build_info["level"], "skipped": build_info["skipped"],
+                              "level": build_info["level"], "part": build_info["part"],
+                              "full_build": build_info["full_build"],
                               "marks_dropped": build_info["marks_dropped"]}
                              if build_info else None)
         util.write_json(os.path.join(staging, "manifest.json"), manifest)
@@ -924,6 +1151,62 @@ def publish(project, data_dir, do_build=True, plan_only=False, to=None, remote_c
             activate(data_dir, project["id"], manifest["bundle_id"])
             return directory, manifest
         return _publish(project, data_dir, do_build, to, remote_command, level)
+
+
+def warm(project, data_dir):
+    """Have the warm LuaLaTeX servers (texfork.py) of the project's next builds ready, without
+    building: the full build's, by running its latest pass again with `texfork.py --warm` (latexmk
+    ran it, in an environment of its own: only while the build's environment is still the one it
+    ran in, BUILD_ENV_TAG), and the part build's, after making its copy of the project as a part
+    build makes it (PART_DIR: copied, marked, its parts instrumented, its output directory seeded
+    from the last full build). A server that is ready is kept. For the desk to run in the
+    background when it starts and after each build (compile.py): not while a build runs, and a
+    build that starts meanwhile waits for the server lock only while a server starts, then forks
+    from that server."""
+    build = project.get("build") or {}
+    if build.get("engine") != "lualatex":
+        return
+    lock = build_lock_path(data_dir)
+    if not util.lock_is_free(lock):
+        say("warm: a build is running; it starts its own servers")
+        return
+    main = project["main"]
+    env = build_env(build, os.environ)
+    own = {k: v for k, v in env.items() if texfork.OWN_ENV.match(k)}
+    full = os.path.join(build["work_dir"], "src")
+    for last in texfork.last_passes(full):
+        if last["env"].get(BUILD_ENV_TAG) != env[BUILD_ENV_TAG]:
+            say("warm: the full build's latest pass ran in another environment; its next pass starts its server")
+            continue
+        _warm_server(full, last["args"], dict({k: v for k, v in last["env"].items() if not texfork.OWN_ENV.match(k)}, **own))
+    if not isinstance(util.read_json(os.path.join(build["work_dir"], FULL_SOURCES)), dict):
+        return   # no full build yet: no part build
+    src = os.path.join(build["work_dir"], PART_DIR)
+    with texfork.locked(src, part_args(main)):
+        if not util.lock_is_free(lock):
+            say("warm: a build started; it makes its own copy")
+            return
+        copy_tree(project["latex_root"], src, mirror=True, skip=stale_outputs(main) + ("/" + onlypart.OUTPUT_DIR,))
+        try:
+            found = onlypart.parts(src, main)
+        except onlypart.Unsupported as error:
+            say("warm: no part builds ({})".format(error))
+            return
+        _mark(build, src, project["latex_root"], main, _comments(data_dir, project["id"]),
+              build.get("marks", True) is not False)
+        if onlypart.instrument(src, main, found):
+            return
+        onlypart.seed(full, os.path.join(src, onlypart.OUTPUT_DIR), main)
+    _warm_server(src, part_args(main), env)
+
+
+def _warm_server(directory, args, env):
+    """texfork.py --warm: the server of a pass with `args` in `directory`, environment `env`, ready."""
+    say("warm: {} in {}".format(" ".join(args), directory))
+    proc = subprocess.run(texfork.client() + ["--warm"] + args, cwd=directory, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for line in proc.stdout.decode(errors="replace").splitlines():
+        say("warm: " + line)
 
 
 def _comments(data_dir, project_id):
