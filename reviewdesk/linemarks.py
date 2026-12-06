@@ -3,7 +3,8 @@
 Before TeX runs, `instrument` rewrites the build directory's copy of the .tex
 sources (never the project, never the bundle's sources): on every line that has
 text it puts `\\rdlm{N}` at the first safe word start and `\\rdle{N}` at the last
-safe word end. The safe places are commentmarks.py's, the same as the comment
+safe word end (N: citemarks.mark_key of the file and the mark's place among the file's
+line marks). The safe places are commentmarks.py's, the same as the comment
 and word marks': a word start where a comment mark may go (`check`), and a word
 end where a comment's end mark may go (`check_ends`, with its one word-end rule
 `end_follows`): right after typeset text, never a command's argument, never in
@@ -36,7 +37,7 @@ import json
 import os
 
 from . import commentmarks, scancache
-from .citemarks import DOCUMENTCLASS, annotations, pdf_words
+from .citemarks import DOCUMENTCLASS, annotations, file_numbers, mark_key, pdf_words
 
 MACRO_FILE = "rdlines.tex"
 MACROS = r"""% review desk: exact line positions (reviewdesk/linemarks.py); build copy only
@@ -109,8 +110,10 @@ def instrument(src_dir, source_dir, main, names, pins, cache=scancache.NONE):
     file is marked only when its text before any mark is the file on disk, and
     never a file of `pins["excluded"]` (commentmarks.excluded_files). `cache`: a
     scancache.ScanCache for the scans (places).
-    -> {"ids": [(file, line, "start" | "end")], "originals": {name: bytes}}"""
-    ids, originals, before = [], {}, {}
+    -> {"ids": {N: (file, line, "start" | "end")}, "originals": {name: bytes}} (N: each mark's
+    number, citemarks.mark_key with citemarks.file_numbers of `names`)"""
+    ids, originals, before = {}, {}, {}
+    numbers = file_numbers(names)
     for name in sorted(n for n in names if n.endswith(".tex")):
         path = os.path.join(src_dir, name)
         now = _read(path)[0]
@@ -128,8 +131,9 @@ def instrument(src_dir, source_dir, main, names, pins, cache=scancache.NONE):
         for line in sorted(found):
             for kind, macro in (("start", "rdlm"), ("end", "rdle")):
                 if kind in found[line]:
-                    ids.append((name, line, kind))
-                    inserts.append((found[line][kind], 0, "\\%s{%d}" % (macro, len(ids) - 1)))
+                    key = mark_key(numbers[name], len(inserts))
+                    ids[key] = (name, line, kind)
+                    inserts.append((found[line][kind], 0, "\\%s{%d}" % (macro, key)))
         # a line's mark before a comment's mark at the same place
         inserts += [(at, 1, mark) for at, mark in pins.get("inserts", {}).get(name, [])]
         marked = commentmarks.insert_marks(text, inserts)
@@ -150,7 +154,7 @@ def instrument(src_dir, source_dir, main, names, pins, cache=scancache.NONE):
         for name, data in before.items():
             with open(os.path.join(src_dir, name), "wb") as handle:
                 handle.write(data)
-        ids, originals = [], {}
+        ids, originals = {}, {}
     return {"ids": ids, "originals": originals}
 
 
@@ -172,13 +176,13 @@ def read(path, instrumented, pdf):
                         pages[str(int(parts[1]))] = [_pt(p) for p in parts[2:]]
                     elif len(parts) == 3:
                         n, k, page = (int(p) for p in parts)
-                        if 0 <= n < len(ids):
+                        if n in ids:
                             seen.setdefault(n, []).append((k, page))
                 except ValueError:
                     continue
     rects = annotations(pdf, "rdlm", box=True, want=[row[0] for rows in seen.values() for row in rows])
     files, placed = {}, 0
-    for n, (name, line, kind) in enumerate(ids):
+    for n, (name, line, kind) in ids.items():
         rows = seen.get(n, [])
         if len(rows) != 1 or rows[0][0] not in rects:
             continue

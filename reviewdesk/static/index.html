@@ -31,7 +31,7 @@
     <button type="button" class="pane-toggle" data-pane="pdf" aria-pressed="true" aria-controls="right" title="Show or hide the PDF">PDF</button>
     <button type="button" class="pane-toggle" data-pane="side" aria-pressed="true" aria-controls="side" title="Show or hide the human-in-the-loop items (to decide, review or approve) and the comments">HITL</button>
   </div>
-  <button id="settings-btn" type="button" class="gear" popovertarget="settings" aria-label="Settings" title="Settings: build facts, theme, Claude's default model, marks, account">&#9881;&#xFE0E;</button>
+  <button id="settings-btn" type="button" class="gear" popovertarget="settings" aria-label="Settings" title="Settings: build facts, theme, Claude's default model, LaTeX engine, marks, account">&#9881;&#xFE0E;</button>
 </header>
 
 <!-- settings: the gear's panel (main.js wireSettings) -->
@@ -49,11 +49,15 @@
   </section>
   <section aria-labelledby="build-opts-title">
     <h3 id="build-opts-title">Build</h3>
-    <!-- compile level: per viewer (main.js compileLevel); each option labelled with its last build's seconds -->
+    <!-- LaTeX engine: the project's, for every viewer (config.py set_engine; main.js wireSettings) -->
+    <label id="engine-label" class="field" hidden><span>LaTeX engine <span id="engine-info" class="info-icon" role="img" aria-label="The project's engine, for everyone's next compile; not while a build runs. LuaLaTeX keeps each pass warm (its preamble already loaded) and offers the Edited part compile levels." title="The project's engine, for everyone's next compile; not while a build runs. LuaLaTeX keeps each pass warm (its preamble already loaded) and offers the Edited part compile levels."></span></span>
+      <select id="engine"></select></label>
+    <!-- compile level: per viewer (main.js compileLevel); the Edited part levels with LuaLaTeX only -->
     <label id="compile-level-label" class="field" hidden><span>Compile</span>
       <select id="compile-level" title="What Compile builds">
-        <option value="normal" data-label="Full" title="The whole document as it will be printed">Full</option>
-        <option value="part" data-label="Edited part only" title="Only the part of the document (a top-level \input or \include of the main file) that holds the files changed since the last full compile, with the full compile's numbers and pages; a full compile when that cannot be exact">Edited part only</option>
+        <option value="normal" title="The whole document as it will be printed">Full</option>
+        <option value="part" title="Only the part of the document (a top-level \input or \include of the main file) that holds the files changed since the last full compile, with the full compile's numbers and pages; a full compile when that cannot be exact">Edited part only</option>
+        <option value="alone" title="A preview: only the part of the document that holds the files changed since the last full compile, without the parts before and after it, its numbers, pages and references from the full compile; what the parts left out set for it (an acronym's first use, a macro) may differ. Edited part only, or a full compile, when the part cannot be built alone">Edited part alone (preview)</option>
       </select></label>
   </section>
   <section aria-labelledby="marks-title">

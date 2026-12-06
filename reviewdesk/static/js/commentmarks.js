@@ -1,7 +1,8 @@
 // Comment marks in the editor: the text an open source comment is anchored to gets a
 // light blue background (CodeMirror markText); a resolved one gets no highlight but a
 // small grey comment glyph (the selection-comment icon, selcomment.js) at the end of its
-// text (a bookmark). Holding the pointer on either for DELAY ms shows the thread's messages
+// text (a bookmark); one's own draft (a comment not yet posted) the same glyph as an
+// outline only, at the same place. Holding the pointer on either for DELAY ms shows the thread's messages
 // in a small popover; a click opens the thread in the sidebar. A comment pin in the PDF
 // shows its label in the same popover after the same hold, at once on keyboard focus.
 // The pointer can move into the popover without it closing.
@@ -10,7 +11,7 @@
 // searched for; a comment all of whose text was deleted is removed with it (the
 // server no longer lists it).
 import { h } from './dom.js';
-import { ICON } from './selcomment.js';
+import { ICON, ICON_OUTLINE } from './selcomment.js';
 
 const BRIEF = 200;     // characters of a message in the popover
 const SHOWN = 3;       // messages in the popover
@@ -73,9 +74,11 @@ export class CommentMarks {
     for (const t of S.threads || []) {
       const r = this.range(t);
       if (!r) continue;
-      if (t.status === 'resolved') {
-        const icon = h('span', { class: 'rd-cmt-icon', role: 'img', 'aria-label': 'Resolved comment', dataset: { thread: t.id } });
-        icon.innerHTML = ICON;
+      if (t.status === 'resolved' || t.status === 'draft') {
+        const draft = t.status === 'draft', label = draft ? 'Draft comment' : 'Resolved comment';
+        const icon = h('span', { class: 'rd-cmt-icon' + (draft ? ' draft' : ''), role: 'img', 'aria-label': label,
+          title: draft ? label : null, dataset: { thread: t.id } });
+        icon.innerHTML = draft ? ICON_OUTLINE : ICON;
         this.marks.push(cm.setBookmark(r.to, { widget: icon, insertLeft: true }));
       } else {
         this.marks.push(cm.markText(r.from, r.to, { className: 'rd-cmt', attributes: { 'data-thread': t.id } }));
@@ -112,7 +115,8 @@ export class CommentMarks {
       this.pop.replaceChildren(...[
         ...msgs.map((m) => h('p', {}, h('b', {}, m.author + ': '), m.text.length > BRIEF ? m.text.slice(0, BRIEF) + '…' : m.text)),
         t.messages.length > SHOWN ? h('p', { class: 'muted small' }, `+${t.messages.length - SHOWN} more`) : null,
-        h('p', { class: 'muted small' }, (t.status === 'resolved' ? 'Resolved · ' : '') + 'click to open the thread')].filter(Boolean));
+        h('p', { class: 'muted small' }, t.status === 'draft' ? 'Draft comment · click to finish it'
+          : (t.status === 'resolved' ? 'Resolved · ' : '') + 'click to open the thread')].filter(Boolean));
       this.pop.hidden = false;
     }
     this.place(el);

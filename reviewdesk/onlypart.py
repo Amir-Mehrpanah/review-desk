@@ -53,9 +53,13 @@ ARGUMENT = re.compile(r"[ \t]*\{([^{}\\#%\s]+)\}")
 RECORD = re.compile(r"\\onlypartpage\{(\d+)\}" + r"\{(-?\d+)\}" * 6)
 SIGNATURE = re.compile(r"\\onlypartsig\{([0-9a-f]+)\}")
 WRITE_MARK = re.compile(r"\\onlypartw\{(\d+)\}")
-BEGIN_MARK = re.compile(r"\\onlypartB\{(\d+)\}")
+# where a part starts: whether TeX holds material a page break would ship (onlypart.lua, M.pending);
+# every LaTeX counter follows, one per line, then "}"
+BEGIN_MARK = re.compile(r"\\onlypartB\{(\d+)\}\{\\onlypartpending\{([01])\}")
 END_MARK = re.compile(r"\\onlypartE\{(\d+)\}\{([0-9a-f]{32})\}\{")   # no digest (a Lua error): no record
 AUX_INPUT = re.compile(r"\\@input\{([^{}]+)\}")
+# the instrumentation's format, in every signature: a full build instrumented otherwise has no records
+FORMAT = 2
 KEEP_OUT = (".pdf", ".log", ".synctex.gz", ".synctex", ".fdb_latexmk", ".fls", ".tex")
 
 Part = collections.namedtuple("Part", "index line kind name file files")
@@ -194,23 +198,28 @@ def parts(root, main):
 
 
 def _signature(found):
-    return hashlib.sha1("\n".join("{}:{}".format(p.kind, p.name) for p in found if p.index).encode()).hexdigest()[:16]
+    return hashlib.sha1("\n".join(["format:%d" % FORMAT] + ["{}:{}".format(p.kind, p.name) for p in found if p.index])
+                        .encode()).hexdigest()[:16]
 
 
-def _setup(signature):
-    """The definitions put on the \\begin{document} line (one line: SyncTeX lines stay the source's)."""
+def _setup(signature, alone=0):
+    """The definitions put on the \\begin{document} line (one line: SyncTeX lines stay the source's).
+    `alone`: the index of the part an alone build keeps (write_alone): no page before its first is
+    shipped out (onlypart.lua)."""
     return ("\\makeatletter\\newattribute\\onlypartattr\\newattribute\\onlypartwattr"
             "\\directlua{onlypart=dofile(kpse.find_file(\"" + PROBE + "\"))}"
-            "\\directlua{onlypart.setup(\\number\\@mainaux,\\number\\@partaux)}"
+            "\\directlua{onlypart.setup(\\number\\@mainaux,\\number\\@partaux," + str(alone) + ")}"
             "\\def\\onlypartckpt#1{\\global\\onlypartattr=\\numexpr2*#1\\relax\\global\\onlypartwattr=#1"
-            "\\immediate\\write\\@mainaux{\\string\\onlypartB{#1}}\\relax}"
+            "\\begingroup\\let\\@partaux\\@mainaux\\immediate\\write\\@mainaux{\\string\\onlypartB{#1}\\@charlb"
+            "\\string\\onlypartpending{\\directlua{tex.sprint(onlypart.pending())}}}"
+            "\\let\\@elt\\@wckptelt\\cl@@ckpt\\immediate\\write\\@mainaux{\\@charrb}\\endgroup\\relax}"
             "\\def\\onlypartdone#1{\\begingroup\\let\\@partaux\\@mainaux"
             "\\immediate\\write\\@mainaux{\\string\\onlypartE{#1}{\\directlua{tex.sprint(onlypart.tail())}}\\@charlb}"
             "\\let\\@elt\\@wckptelt\\cl@@ckpt\\immediate\\write\\@mainaux{\\@charrb}\\endgroup"
             "\\global\\onlypartattr=\\numexpr2*#1+1\\relax\\global\\onlypartwattr=0\\relax}"
             "\\def\\onlypartrecord#1#2#3#4#5#6#7{\\immediate\\write\\@mainaux{\\string\\onlypartpage{#1}{#2}{#3}{#4}{#5}{#6}{#7}}}"
             "\\AddToHook{begindocument/end}{\\immediate\\write\\@mainaux{\\string\\providecommand\\string\\onlypartpage[7]{}"
-            "\\string\\providecommand\\string\\onlypartB[1]{}\\string\\providecommand\\string\\onlypartE[3]{}"
+            "\\string\\providecommand\\string\\onlypartB[2]{}\\string\\providecommand\\string\\onlypartE[3]{}"
             "\\string\\providecommand\\string\\onlypartw[1]{}"
             "\\string\\providecommand\\string\\onlypartsig[1]{}\\string\\onlypartsig{" + signature + "}}"
             "\\global\\onlypartattr=1\\global\\onlypartwattr=0\\relax\\output=\\expandafter{\\expandafter\\unsetattribute"
@@ -219,10 +228,12 @@ def _setup(signature):
             "\\AddToHook{enddocument/afterlastpage}{\\directlua{onlypart.finish()}}\\makeatother ")
 
 
-def _rewrite(src_dir, main, found, kept=None):
+def _rewrite(src_dir, main, found, kept=None, alone=None):
     """The lines of `main` with every part marked (\\onlypartckpt before its inclusion,
     \\onlypartdone after it, before any comment), and with `kept`: the parts after part
-    `kept` left out (commented out)."""
+    `kept` left out (commented out). `alone`: the \\setcounter lines that start part `kept`
+    alone (write_alone): every other part is left out, the counters are set before the part,
+    \\end{document} follows it and every later line is left out."""
     path = os.path.join(src_dir, main)
     with open(path, encoding="utf-8") as handle:
         lines = handle.read().split("\n")
@@ -230,14 +241,19 @@ def _rewrite(src_dir, main, found, kept=None):
         if not p.index:
             continue
         line = lines[p.line]
-        if kept is not None and p.index > kept:
-            lines[p.line] = LEFT_OUT + line
+        if kept is not None and (p.index > kept or (alone is not None and p.index != kept)):
+            lines[p.line] = line if line.startswith(LEFT_OUT) else LEFT_OUT + line
             continue
         end = len(_code(line))
-        lines[p.line] = "\\onlypartckpt{%d}" % p.index + line[:end] + "\\onlypartdone{%d}" % p.index + line[end:]
+        before, after = "", ""
+        if alone is not None:
+            before, after = "".join(alone), "\\end{document}"
+            lines[p.line + 1:] = [LEFT_OUT + rest for rest in lines[p.line + 1:]]
+        lines[p.line] = (before + "\\onlypartckpt{%d}" % p.index + line[:end] + "\\onlypartdone{%d}" % p.index + after +
+                         line[end:])
     for i, line in enumerate(lines):
         if re.search(r"\\begin\s*\{document\}", _code(line)):
-            lines[i] = _setup(_signature(found)) + line
+            lines[i] = _setup(_signature(found), kept if alone is not None else 0) + line
             break
     shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "onlypart.lua"), os.path.join(src_dir, PROBE))
     return lines
@@ -309,10 +325,13 @@ def contributions(directory, main, index, ignore=None):
     def clean(line):
         return ignore.sub("", line) if ignore else line
     written, immediate, tail, counters, after = [], [], None, None, []
-    tag, window, ending = None, False, None
+    tag, window, ending, starting = None, False, None, False
     for line in _aux_lines(directory, os.path.basename(_aux(directory, main)), set()):
         if counters is not None and not RECORD.search(line):   # the probe's own records: not the document's
             after.append(clean(line))
+        if starting:                   # inside an \onlypartB record: the counters where a part starts
+            starting = line != "}"
+            continue
         if ending is not None:         # inside an \onlypartE record: its counters
             if line == "}":
                 if ending[0] == index:
@@ -334,6 +353,7 @@ def contributions(directory, main, index, ignore=None):
         m = BEGIN_MARK.fullmatch(line)
         if m:
             window = window or int(m.group(1)) == index
+            starting = True
             continue
         m = END_MARK.fullmatch(line)
         if m:
@@ -345,6 +365,25 @@ def contributions(directory, main, index, ignore=None):
     if counters is None:
         return None
     return Contribution(tuple(written), tuple(immediate), counters, tail, tuple(after))
+
+
+def starts(directory, main):
+    """{part index: (pending, (the \\setcounter lines of every LaTeX counter where the part
+    starts))} of the instrumented build in `directory` (its \\onlypartB records); pending: TeX
+    held material there that a page break would ship out."""
+    out, pending, current = {}, {}, None
+    for line in _aux_lines(directory, os.path.basename(_aux(directory, main)), set()):
+        if current is not None:
+            if line == "}":
+                current = None
+            else:
+                out[current].append(line)
+            continue
+        m = BEGIN_MARK.fullmatch(line)
+        if m:
+            current = int(m.group(1))
+            out[current], pending[current] = [], m.group(2) == "1"
+    return {k: (pending[k], tuple(v)) for k, v in out.items()}
 
 
 def decide(src_dir, main, edited, full_dir, engine, found=None):
@@ -395,6 +434,50 @@ def write(src_dir, main, decision, dest=None):
     with open(os.path.join(src_dir, dest), "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines))
     return dest
+
+
+def alone(decision, full_dir, main):
+    """Whether the kept part of `decision` (decide; no reason) can be built alone, against the
+    full build in `full_dir`: -> (the \\setcounter lines where it starts there, None), or (None,
+    why not). It must start at the top of a page there (no earlier material on its first page,
+    which a build without that material would lay out otherwise), and that build must have
+    recorded its counters where it starts. The lines start with \\clearpage (the material
+    before it, all of it main-file material then, is shipped out: onlypart.lua discards those
+    pages) and, when TeX held material there in the full build that the part's own page
+    break shipped out, end with an empty box, so that break ships a page there too."""
+    part = decision.part
+    first = starts(full_dir, main).get(part.index)
+    if first is None:
+        return None, "the full build recorded no counters where {} starts".format(part.name)
+    if not records(full_dir, main)[1][part.index][2]:
+        return None, "{}: its first page also holds earlier material in the full build".format(part.name)
+    pending, counters = first
+    return ("\\clearpage",) + counters + (("\\hbox{}",) if pending else ()), None
+
+
+def write_alone(src_dir, main, decision, counters, dest):
+    """Write the alone build copy of `main` (dest, as for `write`): the main file as the full
+    build runs it, every part but the kept one left out, the kept part's counters set to
+    `counters` (alone) before it, the document ended after it. The main-file material before
+    it runs (the state it sets: page styles, numbering, front and main matter), but no page
+    before the part's first is shipped out. -> dest"""
+    lines = _rewrite(src_dir, main, decision.found, decision.part.index, alone=counters)
+    with open(os.path.join(src_dir, dest), "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+    return dest
+
+
+def check_alone(full_dir, out_dir, main, part):
+    """After an alone pass: None when the part started where it starts in the full build (at
+    the top of a page with the same number), else why not."""
+    full, mine = records(full_dir, main)[1].get(part.index), records(out_dir, main)[1].get(part.index)
+    if mine is None:
+        return "{}: the build alone shipped none of its material".format(part.name)
+    if mine[0] != full[0]:
+        return "{}: first page {} built alone, {} in the full build".format(part.name, mine[0], full[0])
+    if not mine[2]:
+        return "{}: its first page holds other material when built alone".format(part.name)
+    return None
 
 
 def plan(src_dir, main, edited, full_dir, engine, dest=None):

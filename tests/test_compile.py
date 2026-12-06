@@ -128,23 +128,19 @@ class CompileServerTest(unittest.TestCase):
         self.assertEqual(main.count("\n"), source_lines, "a line moved: SyncTeX lines would not be the source's")
         manifest = client.call("/api/p/demo/manifest")[1]["manifest"]
         self.assertEqual((manifest["build"]["level"], manifest["build"]["part"]), ("normal", None))
-        self.assertEqual(done["durations"], {"normal": done["seconds"]})   # the level's last build, for its label
         for level in ("fast", "figures", "skip"):   # no such level
             self.assertEqual(client.call("/api/p/demo/compile", {"level": level})[0], 400)
         out = client.call("/api/p/demo/compile", {"level": "part"})[1]
         self.assertEqual(out["build"]["level"], "part")
-        self.assertEqual(out["build"]["durations"], done["durations"])   # shown while it runs
         part = self.wait(client)   # the build config's engine is pdflatex: the full build, with the reason
         self.assertEqual(part["state"], "ok", part)
         self.assertIn("needs LuaLaTeX, not pdflatex", part["full_build"])
-        self.assertEqual(part["durations"], {"normal": part["seconds"]})   # it ran as a full build
         manifest = client.call("/api/p/demo/manifest")[1]["manifest"]
         self.assertEqual((manifest["build"]["level"], manifest["build"]["part"]), ("normal", None))
         self.assertIn("needs LuaLaTeX", manifest["build"]["full_build"])
         self.set_build(engine="lualatex")
         part = (self.wait(client) if client.call("/api/p/demo/compile", {"level": "part"})[1]["started"] else None)
         self.assertEqual(part["full_build"], "no edited file")   # nothing changed since the full build
-        self.assertEqual(sorted(part["durations"]), ["normal"])
 
     def set_build(self, **changes):
         with open(self.cfg.path) as handle:
@@ -203,6 +199,35 @@ class CompileServerTest(unittest.TestCase):
             builds._wait({"id": "b-x", "project": "demo", "level": "part", "started_at": time.time(), "_proc": Done(),
                           "build_log": log}, log)
             self.assertEqual(calls, warmed, text)
+
+    def test_what_ran_at_the_alone_level(self):
+        """A build's status says what ran: an alone build that ran as one (no warm-up), as a part
+        build (part_build, no warm-up) or as a full build (full_build, warmed up)."""
+        client = self.start(GOOD)
+        builds = self.server.RequestHandlerClass.app.builds
+        self.set_build(engine="lualatex")
+        calls = []
+        builds.warm = calls.append
+
+        class Done:
+            def wait(self):
+                return 0
+        log = os.path.join(self.tmp.name, "level.log")
+        cases = [("alone", "publish: edited part alone: sec/intro (1 edited: sec/intro.tex)\n", None, None, []),
+                 ("alone", "publish: edited part alone: sec/intro: its first page also holds earlier material in the full "
+                  "build; running the edited part only instead\npublish: edited part only: sec/intro (1 edited: sec/intro.tex)\n",
+                  "sec/intro: its first page also holds earlier material in the full build", None, []),
+                 ("alone", "publish: edited part alone: no edited file; running the full build instead\n", None,
+                  "no edited file", ["demo"])]
+        for level, text, part_build, full_build, warmed in cases:
+            calls.clear()
+            with open(log, "w") as handle:
+                handle.write(text)
+            builds._wait({"id": "b-x", "project": "demo", "level": level, "started_at": time.time(), "_proc": Done(),
+                          "build_log": log}, log)
+            done = builds.last["demo"]
+            self.assertEqual((done["part_build"], done["full_build"], calls), (part_build, full_build, warmed), text)
+            self.assertNotIn("durations", done)
 
     def test_last_build_survives_a_restart(self):
         client = self.start(GOOD)

@@ -8,7 +8,9 @@ entry:
                                         settings and skills apply); default: latex_root
       "command": ["claude"],            optional
       "args": [...],                    optional: replaces DEFAULT_ARGS (permissions)
-      "timeout_minutes": 60             optional: per session
+      "idle_minutes": 20                optional: a session that shows no progress this
+                                        long is stopped (IDLE_MINUTES)
+      "timeout_minutes": 480            optional: a session's hard cap, however active (TIMEOUT_MINUTES)
       "max_sessions": 4                 optional: sessions running at once (MAX_SESSIONS)
       "models": {"opus": "opus", ...}   optional: mention -> --model value
                                         (store.MODELS is built in)
@@ -19,8 +21,8 @@ and at once when a session ends. Every request that can start now gets its own
 session in its own thread (`dispatch`), running `claude -p PROMPT` at the same
 time as the others: the prompt is the request as `review-desk queue show`
 prints it, with the rules for answering. The session claims the thread's
-requests ("Claude session running": the desk shows "Claude is working" on that
-thread only) and answers with `review-desk queue answer`, which moves the
+requests, without a note (the desk shows "Claude is working" on that thread
+only, with the session's latest step) and answers with `review-desk queue answer`, which moves the
 requests it claimed to done; a request queued on the thread meanwhile stays
 queued and gets the next session. When the session changed the commented
 text, it names the new text (--quote, --place) and the comment is put on it.
@@ -45,16 +47,41 @@ Which requests start (`next_requests`), oldest first:
 Writes that sessions running at once share are serialised by file locks
 (util.file_lock): the comment store (store.py, its .lock), sessions.json
 (agent/.lock), and commits: a session asked to commit runs `review-desk queue
-commit`, which commits only the hunks on its comment's lines (as the desk's
-Commit does, source.Source.commit: only those hunks are staged) under the
+commit`, which commits only the changes on its comment's paragraphs (diff.scoped:
+the file's hunks, one per paragraph, on those paragraphs are staged,
+source.Source.commit) under the
 lock the desk's Save and Commit hold (.commit.lock), so each commit holds only
 its own request's change.
 
 The session prints its events as they happen (--output-format stream-json):
 each goes to its log at once, and the latest step it starts (`step`: a tool
-call's description, "Reading FILE", or its latest text) is recorded on the
-requests it claimed (store.step), so the desk shows under "Claude is working"
-what the session is doing now and since when. Its last event is its result.
+call's description, "Reading FILE", or its latest text; a workflow or
+background agent it started, and their progress) is recorded on the requests
+it claimed (store.step), so the desk shows under "Claude is working" what the
+session is doing now and since when, and keeps the last steps as the request's
+activity (its Details). Its last event is its result. The stream carries its
+background tasks too: while the session waits on a workflow (the Workflow
+tool) or a background agent it emits no tool calls of its own, but Claude Code
+streams a system event per task step (task_started, task_progress on each of
+the task's agents' tool calls, task_notification at its end), so no file of
+Claude Code's (a workflow's journal.jsonl, a subagent's transcript) needs to be
+read: the stream already has their progress, as it happens.
+
+Time limits: a session is stopped when it has printed no event for
+idle_minutes (no progress: neither its own steps nor its workflows' or
+background agents', which stream as above), or when it has run for
+timeout_minutes in all however active it is (a hard cap). Its answer says
+which limit stopped it.
+
+A reviewer's Stop (POST .../comments/THREAD/stop, server.py) takes the thread's
+requests out of the queue first (store.stop: queued or working, with "Stopped by
+NAME." in the thread), then `stop` ends the thread's session: the claude process
+runs in a process group of its own, and the whole group is killed (its tools and
+subagents too), as on a timeout. Its requests are no longer pending, so the run
+ends without an answer of its own, without a retry and without a restart running
+it again. A Stop between the claim and the process start is caught by the
+session itself: once its process is known, it looks whether its requests are
+still pending, and ends at once when they are not.
 
 State in <data>/review/<project>/agent/: sessions.json (thread -> session id,
 and the threads being run, so that requests interrupted by a restart run
@@ -62,7 +89,7 @@ again) and one log per session in logs/. A session that ends without answering
 its claimed requests gets an answer that states the cause in plain words, from
 its result event, exit code and error output (`failure`): finished without
 `queue answer` (with its last words), an error subtype (out of turns, say), a
-usage limit, tools refused permission, a timeout, a failed exit (with its last
+usage limit, tools refused permission, which time limit stopped it, a failed exit (with its last
 error output), or no result at all; the log path follows, for reference. A
 session that cannot start gets an answer that says why, so no request stays
 "working".
@@ -70,6 +97,7 @@ session that cannot start gets an answer that says why, so no request stays
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -80,11 +108,13 @@ from . import anchor as anchor_mod
 from . import repo, source, store, util
 
 POLL = 5
+AGENTS = {}               # project -> its Agent (start), for a reviewer's Stop (stop)
 MAX_SESSIONS = 4          # sessions at once, unless the config says max_sessions
+IDLE_MINUTES = 20         # no event for this long: the session is stopped, unless the config says idle_minutes
+TIMEOUT_MINUTES = 480     # a session's hard cap, unless the config says timeout_minutes
 DEFAULT_ARGS = ["--permission-mode", "acceptEdits",
                 "--allowedTools", "Bash", "Read", "Edit", "Write", "Glob", "Grep", "Skill", "Agent",
                 "WebFetch", "WebSearch", "TodoWrite", "Workflow"]   # Workflow: the Goal tab's Write paragraph
-NOTE = "Claude session running"
 DESK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "review-desk")
 
 RULES = """You are Claude, answering a request a reviewer left in the review desk
@@ -101,7 +131,11 @@ How to work:
   checkout, reset or restore. Commit only when the request asks for a commit, and
   then only with
     {desk} --config {config} queue commit {project} {thread} [-m MESSAGE]
-  which commits the changes on the comment's lines and nothing else.
+  which commits the changes on the paragraphs the comment is on (each with its
+  heading, plan marker and the blank lines after it) and nothing else, and
+  prints the lines it committed. When it refuses (no change there, or a change
+  reaching beyond those paragraphs), nothing is committed: tell the reviewer
+  its error.
 - Never make HTTP requests to the review desk (localhost); use its command line.
 - A question for the reviewer goes into your answer, not into a guess.
 
@@ -142,7 +176,8 @@ class Agent:
         self.command = [found or command[0]] + command[1:]
         self.max_sessions = max(1, int(self.conf.get("max_sessions") or MAX_SESSIONS))
         self.running = {}                   # thread id -> its worker thread (threading.Thread)
-        self.lock = threading.Lock()        # guards self.running
+        self.procs = {}                     # thread id -> its session's claude process, while it runs
+        self.lock = threading.Lock()        # guards self.running and self.procs
         self.wake = threading.Event()       # a session ended: look at the queue again now
 
     def _state(self):
@@ -230,8 +265,25 @@ class Agent:
         finally:
             self._update(lambda state: state.update(running=[t for t in state["running"] if t != thread]))
 
+    def stop(self, thread):
+        """End the thread's running session, if one runs here: its process group is
+        killed. Its requests must be out of the queue first (store.stop), so the run
+        ends as stopped (no answer of its own, no retry). -> whether one ran"""
+        with self.lock:                     # held: the process is not reaped meanwhile (its id not reused)
+            proc = self.procs.get(thread)
+            if proc is not None:
+                kill(proc)
+        return proc is not None
+
+    def _pending(self, thread, messages):
+        """Whether any of the thread's requests `messages` is still pending."""
+        return any(e["thread"] == thread and e["message"] in messages for e in self.store.queue())
+
     def _session(self, thread):
-        asked = self.store.claim(thread, NOTE)
+        try:
+            asked = self.store.claim(thread)
+        except store.NothingPending:
+            return              # stopped (store.stop) before it was claimed: nothing to run
         session = self._state()["sessions"].get(thread)
         args = list(self.command) + ["-p", self.prompt(thread), "--output-format", "stream-json", "--verbose"]
         args += self.conf.get("args") or DEFAULT_ARGS
@@ -240,52 +292,57 @@ class Agent:
         if session:
             args += ["--resume", session]
         log_path = os.path.join(self.dir, "logs", "{}-{}.log".format(thread, time.strftime("%Y%m%dT%H%M%S")))
-        timeout = 60 * float(self.conf.get("timeout_minutes", 60))
+        limits = {"idle": 60 * float(self.conf.get("idle_minutes", IDLE_MINUTES)),
+                  "timeout": 60 * float(self.conf.get("timeout_minutes", TIMEOUT_MINUTES))}
         env = dict(os.environ)
         env["PATH"] = os.pathsep.join([os.path.expanduser("~/.local/bin"), env.get("PATH", "")])
         # wait for the session's own background work (a workflow it started) instead of
-        # ending the run before the answer is posted; the timeout above still bounds it
+        # ending the run before the answer is posted; the time limits still bound it
         env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] = "0"
         messages = [e["message"] for e in asked]
-        result = {}
+        mine = set(messages)
+        result, tasks, said_last = {}, {}, None
         with open(log_path, "w", encoding="utf-8") as log, tempfile.TemporaryFile("w+", encoding="utf-8") as err:
-            stopped = threading.Event()
+            # a process group of its own: a Stop or a time limit kills the session's tools and subagents too
             with subprocess.Popen(args, cwd=self.cwd, env=env, stdout=subprocess.PIPE, stderr=err,
-                                  encoding="utf-8", errors="replace") as proc:
-                def stop():
-                    stopped.set()
-                    proc.kill()
-                timer = threading.Timer(timeout, stop)
-                timer.start()
+                                  encoding="utf-8", errors="replace", start_new_session=True) as proc:
+                watch = Watchdog(proc, limits["idle"], limits["timeout"])
+                with self.lock:
+                    self.procs[thread] = proc
                 try:
+                    if not self._pending(thread, mine):
+                        kill(proc)                  # stopped between the claim and now (store.stop)
                     for line in proc.stdout:        # one event per line, as it happens (stream-json)
-                        log.write(line)
-                        log.flush()
+                        watch.progress()
                         try:
                             event = json.loads(line)
                         except ValueError:
-                            continue
+                            event = None
+                        log.write(log_line(line, event))
+                        log.flush()
                         if not isinstance(event, dict):
                             continue
                         if event.get("type") == "result":
                             result = event
-                        said = step(event, self.cwd)
-                        if said:
+                        said = step(event, self.cwd, tasks)
+                        if said and said != said_last:      # the same step again (a task's next tool call) goes on
                             self.store.step(thread, messages, said)
+                            said_last = said
                 except BaseException:
-                    proc.kill()                     # the desk failed while it read: the session goes too
+                    kill(proc)                      # the desk failed while it read: the session goes too
                     raise
                 finally:
-                    timer.cancel()
-            code = "timeout" if stopped.is_set() else proc.returncode
+                    watch.cancel()
+                    with self.lock:
+                        self.procs.pop(thread, None)
+            code = watch.fired or proc.returncode
             err.seek(0)
             stderr = err.read()
             log.write(stderr)
         if result.get("session_id"):
             self._update(lambda state: state["sessions"].__setitem__(thread, result["session_id"]))
-        mine = {e["message"] for e in asked}
-        if any(e["thread"] == thread and e["message"] in mine for e in self.store.queue()):
-            self.store.reply(thread, store.CLAUDE, failure(result, code, log_path, stderr, timeout / 60))
+        if self._pending(thread, mine):     # not answered, not stopped
+            self.store.reply(thread, store.CLAUDE, failure(result, code, log_path, stderr, limits.get(code, 0) / 60))
 
     def _work(self, thread):
         """A worker thread: one session; an error that stops it before Claude
@@ -327,6 +384,54 @@ class Agent:
             self.wake.wait(POLL)
 
 
+class Watchdog:
+    """Stops a session (kill) at the first of its two limits: `idle` seconds since its
+    last progress (progress(): it printed an event), or `timeout` seconds since it
+    started. `fired` is then "idle" or "timeout"; None while it runs and after cancel()."""
+
+    def __init__(self, proc, idle, timeout):
+        self.proc, self.idle, self.fired = proc, idle, None
+        self.last = self.started = time.monotonic()
+        self.deadline = self.started + timeout
+        self.done = threading.Event()
+        threading.Thread(target=self._watch, daemon=True, name="agent-watchdog").start()
+
+    def progress(self):
+        self.last = time.monotonic()
+
+    def cancel(self):
+        self.done.set()
+
+    def _watch(self):
+        while True:
+            now, quiet_until = time.monotonic(), self.last + self.idle
+            if now >= self.deadline or now >= quiet_until:
+                break
+            if self.done.wait(min(self.deadline, quiet_until) - now):
+                return
+        self.fired = "timeout" if now >= self.deadline else "idle"
+        kill(self.proc)
+
+
+def kill(proc):
+    """Kill a session's process and everything in its process group (Popen with
+    start_new_session: the group is the process's id); one already reaped is left
+    (its id may be another process's by now)."""
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def stop(project, thread):
+    """End the running session of `thread` in `project`, if this process runs one
+    (AGENTS). -> whether one ran"""
+    agent = AGENTS.get(project)
+    return agent.stop(thread) if agent else False
+
+
 def overlap(a, b):
     """Whether two places (file, first line, last line) share or touch a line of one file."""
     return a[0] == b[0] and a[1] <= b[2] + 1 and b[1] <= a[2] + 1
@@ -342,20 +447,35 @@ TOOL_VERBS = {"Read": "Reading", "Edit": "Editing", "MultiEdit": "Editing", "Wri
               "NotebookEdit": "Editing"}   # tools on a file: the verb before its path
 
 
-def step(event, cwd):
+TASKS = {"local_workflow": "Workflow", "local_agent": "Background agent"}   # task_type -> its name in a step
+
+
+def log_line(line, event):
+    """The log's copy of one output line: as printed, except a task's progress event, whose
+    `workflow_progress` repeats the whole workflow's state on every tool call of every agent in it
+    (up to ~125 KB a line); its description, which says what happened, is kept."""
+    if isinstance(event, dict) and "workflow_progress" in event:
+        return json.dumps({k: v for k, v in event.items() if k != "workflow_progress"}) + "\n"
+    return line
+
+
+def step(event, cwd, tasks=None):
     """What a stream-json event of a running session says it is doing now, as a short
     line (None when it starts no step): the last tool call or text of an assistant
     message, the session's own or one of its subagents'. A tool call reads as its
     `description` when it has one (Bash, Agent), else as the tool on its object
     ("Reading FILE" with FILE relative to `cwd`, the pattern, URL or query, the todo in
-    progress); text reads as its first line."""
+    progress); text reads as its first line. A workflow or background agent the session
+    started (`task`) reads as its start, each step of its progress and its end."""
+    if event.get("type") == "system":
+        return task(event, {} if tasks is None else tasks)
     message = event.get("message") if event.get("type") == "assistant" else None
     blocks = message.get("content") if isinstance(message, dict) else None
     for block in reversed(blocks if isinstance(blocks, list) else []):
         if not isinstance(block, dict):
             continue
         if block.get("type") == "text" and str(block.get("text") or "").strip():
-            return _first(block["text"].strip().split("\n")[0])
+            return _first(block["text"])
         if block.get("type") == "tool_use":
             name, given = str(block.get("name") or "a tool"), block.get("input")
             given = given if isinstance(given, dict) else {}
@@ -375,10 +495,32 @@ def step(event, cwd):
     return None
 
 
-def _first(text, limit=120):
-    """`text` on one line, its first `limit` characters (… after when cut)."""
-    text = " ".join(str(text or "").split())
-    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+def task(event, tasks):
+    """The step of a system event about a background task of the session: a workflow
+    (the Workflow tool) or a background agent; None for any other. task_started: "Workflow
+    NAME started"; task_progress: its description (a workflow's "PHASE: AGENT LABEL", a
+    background agent's latest tool call, after the agent's description); task_notification:
+    "Workflow NAME completed" (or its other status). `tasks` (task id -> "Workflow NAME"
+    or "Background agent DESCRIPTION", from task_started) is kept across a session's events;
+    a task started before this run (a resumed session) is known by its progress only."""
+    kind, task_id = event.get("subtype"), event.get("task_id")
+    if kind == "task_started" and event.get("task_type") in TASKS:
+        name = event.get("workflow_name") or event.get("description") or ""
+        tasks[task_id] = _first("{} {}".format(TASKS[event["task_type"]], name).strip())
+        return tasks[task_id] + " started"
+    if kind == "task_progress" and str(event.get("description") or "").strip():
+        owner = tasks.get(task_id, "")
+        if owner.startswith(TASKS["local_agent"]):
+            return _first("{}: {}".format(owner[len(TASKS["local_agent"]) + 1:], event["description"]))
+        return _first(event["description"])
+    if kind == "task_notification" and task_id in tasks:
+        return "{} {}".format(tasks[task_id], event.get("status") or "ended")
+    return None
+
+
+def _first(text):
+    """`text` whole, on one line: the page cuts the summary line, and Details shows it in full."""
+    return " ".join(str(text or "").split())
 
 
 def _minutes(value):
@@ -393,17 +535,22 @@ SUBTYPES = {   # Claude's JSON result subtype -> what happened, in words
 }
 
 
-def failure(result, code, log_path, stderr="", timeout_minutes=None):
+def failure(result, code, log_path, stderr="", minutes=None):
     """The answer for a session that ended without answering its claimed
     request: the cause in plain words, from Claude's JSON result (`result`,
-    {} when it printed none), its exit code (`code`, "timeout" when it was
-    stopped), its error output (`stderr`) and its time limit; only the fields
-    that are there are used. The log path ends it, for reference."""
+    {} when it printed none), its exit code (`code`; "idle" or "timeout" when
+    a time limit stopped it, Watchdog), its error output (`stderr`) and the
+    minutes of the limit that stopped it; only the fields that are there are
+    used. The log path ends it, for reference."""
     turns = result.get("num_turns")
     after = " after {} turn{}".format(turns, "" if turns == 1 else "s") if isinstance(turns, int) else ""
-    if code == "timeout":
-        text = "The Claude session timed out{} and was stopped before it answered.".format(
-            " after " + _minutes(timeout_minutes) if timeout_minutes else "")
+    if code == "idle":
+        text = ("The Claude session showed no progress{} (no event of its own, of its workflows or of its "
+                "background agents; idle_minutes) and was stopped before it answered.").format(
+            " for " + _minutes(minutes) if minutes else "")
+    elif code == "timeout":
+        text = ("The Claude session reached its time limit{} (timeout_minutes) while still working, and was "
+                "stopped before it answered.").format(" of " + _minutes(minutes) if minutes else "")
     elif result.get("api_error") or result.get("api_error_status") == 429:
         text = "Claude could not answer: {}".format(_said(result.get("result") or result.get("api_error") or "an API error", 300))
         if result.get("api_error") == "usage_limit_reached" or result.get("api_error_status") == 429:
@@ -449,6 +596,7 @@ def start(cfg):
         if raw.get("agent") is None:
             continue
         agent = Agent(cfg, name, dict(cfg.project(name), agent=raw["agent"]))
+        AGENTS[name] = agent
         threading.Thread(target=agent.run, daemon=True, name="agent-" + name).start()
         print("agent: Claude answers @claude requests of {} (in {})".format(name, agent.cwd), flush=True)
         agents.append(agent)

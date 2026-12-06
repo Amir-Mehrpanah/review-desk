@@ -71,6 +71,7 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(self.st.queue(), [])
         answer = self.st.thread(thread)["messages"][-1]
         self.assertEqual((answer["author"], answer["text"]), (store.CLAUDE, "done: " + os.path.realpath(self.repo)))
+        self.assertEqual(self.st.queue("done")[0]["note"], "")   # claimed without a note: the chip says "Claude is working…"
         args = self.calls_made()[0]
         self.assertIn("acceptEdits", args)
         self.assertNotIn("--resume", args)
@@ -386,9 +387,12 @@ class FailureTest(unittest.TestCase):
                          0, self.LOG)
         self.assertIn("It was refused permission for: Bash (sed -i s/a/b/ f.md); Write (/p/x.md).", text)
 
-    def test_a_timeout_says_how_long(self):
-        text = self.says({}, "timeout", self.LOG, "", 60)
-        self.assertIn("The Claude session timed out after 60 minutes and was stopped before it answered.", text)
+    def test_a_time_limit_says_which_and_how_long(self):
+        text = self.says({}, "timeout", self.LOG, "", 480)
+        self.assertIn("reached its time limit of 480 minutes (timeout_minutes) while still working", text)
+        text = self.says({}, "idle", self.LOG, "", 20)
+        self.assertIn("showed no progress for 20 minutes (no event of its own, of its workflows or of its "
+                      "background agents; idle_minutes) and was stopped before it answered.", text)
 
     def test_a_failed_exit_without_json_quotes_its_error_output(self):
         text = self.says({}, 2, self.LOG, "starting\n\nError: invalid model name\n")
@@ -437,6 +441,23 @@ say({{"type": "result", "subtype": "success", "session_id": "s-9", "result": "ok
 """
 
 
+class LogLineTest(unittest.TestCase):
+    """The session log keeps every line, but not a task progress event's repeated workflow state."""
+
+    def test_progress_event_loses_workflow_state_only(self):
+        event = {"type": "system", "subtype": "task_progress", "description": "write: writer p1 r2",
+                 "workflow_progress": [{"label": "x" * 1000}] * 100}
+        line = json.dumps(event) + "\n"
+        kept = json.loads(agent.log_line(line, event))
+        self.assertNotIn("workflow_progress", kept)
+        self.assertEqual(kept["description"], "write: writer p1 r2")
+        self.assertLess(len(agent.log_line(line, event)), 200)
+
+    def test_other_lines_unchanged(self):
+        for line, event in (('{"type": "assistant"}\n', {"type": "assistant"}), ("not json\n", None)):
+            self.assertEqual(agent.log_line(line, event), line)
+
+
 class StepTest(unittest.TestCase):
     """A running session's latest step is recorded on its requests as it streams (agent.step)."""
 
@@ -483,7 +504,7 @@ class StepTest(unittest.TestCase):
         self.go("go1")
         self.step_becomes(thread, "Reading chapters/x.tex")      # a subagent's step, relative to the session's cwd
         self.go("go2")
-        self.step_becomes(thread, "Now I fix the sentence.")
+        self.step_becomes(thread, "Now I fix the sentence. Then more.")   # whole: Details shows it in full
         self.go("go3")
         worker.join(30)
         self.assertEqual(self.st.requests(), {})                  # answered: no request, no step
@@ -497,12 +518,12 @@ class StepTest(unittest.TestCase):
         self.assertEqual(json.loads(log[-3])["type"], "result")
         self.assertEqual(log[-2:], ["a warning", ""])
 
-    def test_a_session_past_its_time_limit_is_stopped_and_says_so(self):
+    def test_a_session_without_progress_is_stopped_and_says_so(self):
         thread = self.st.add_thread("amir", {"type": "plan", "node": "n1"}, "@claude fix this")["id"]
-        self.agent.conf["timeout_minutes"] = 0.02          # it waits for go1, which never comes
+        self.agent.conf["idle_minutes"] = 0.02          # it waits for go1, which never comes
         self.agent.run_one(thread)
         text = self.st.thread(thread)["messages"][-1]["text"]
-        self.assertIn("The Claude session timed out after 0.02 minutes", text)
+        self.assertIn("The Claude session showed no progress for 0.02 minutes", text)
         self.assertEqual(self.st.requests(), {})
 
     def test_a_new_claim_drops_an_old_step(self):
@@ -510,8 +531,45 @@ class StepTest(unittest.TestCase):
         asked = self.st.claim(thread, "one")
         self.st.step(thread, [e["message"] for e in asked], "  Reading\n  a.tex ")
         self.assertEqual(self.st.requests()[thread]["step"], "Reading a.tex")
+        self.assertEqual([s["text"] for s in self.st.activity(thread)], ["Reading a.tex"])
         self.st.claim(thread, "again")
         self.assertNotIn("step", self.st.requests()[thread])
+        self.assertEqual(self.st.activity(thread), [])
+
+    def test_the_activity_keeps_the_last_steps_with_their_times_and_only_while_working(self):
+        thread = self.st.add_thread("amir", {"type": "plan", "node": "n1"}, "@claude fix this")["id"]
+        self.assertEqual(self.st.activity(thread), [])              # queued: no session, no steps
+        asked = [e["message"] for e in self.st.claim(thread)]
+        for n in range(store.ACTIVITY + 7):
+            self.st.step(thread, asked, "step {}".format(n))
+        steps = self.st.activity(thread)
+        self.assertEqual([s["text"] for s in steps], ["step {}".format(n) for n in range(7, store.ACTIVITY + 7)])
+        self.assertTrue(all(s["time"] for s in steps))
+        self.assertEqual(self.st.requests()[thread]["step"], "step {}".format(store.ACTIVITY + 6))
+        self.assertNotIn("activity", self.st.requests()[thread])   # the poll's requests stay small
+        self.st.reply(thread, store.CLAUDE, "done")
+        self.assertEqual(self.st.activity(thread), [])
+
+    def test_step_reads_a_workflow_and_a_background_agent(self):
+        tasks = {}
+        def system(kind, **fields):
+            return agent.step(dict(type="system", subtype=kind, **fields), "/r", tasks)
+        self.assertEqual(system("task_started", task_id="w1", task_type="local_workflow", workflow_name="revise-paragraph",
+                                description="Revise existing paragraphs with the writer"), "Workflow revise-paragraph started")
+        self.assertEqual(system("task_progress", task_id="w1", description="Check: critic claims p1 r1",
+                                last_tool_name="critic claims p1 r1"), "Check: critic claims p1 r1")
+        self.assertEqual(system("task_started", task_id="a1", task_type="local_agent", description="Plan the paragraphs"),
+                         "Background agent Plan the paragraphs started")
+        self.assertEqual(system("task_progress", task_id="a1", description="Running Verify the taxonomy"),
+                         "Plan the paragraphs: Running Verify the taxonomy")
+        self.assertEqual(system("task_notification", task_id="w1", status="completed"), "Workflow revise-paragraph completed")
+        # a task started before this run (resumed): its progress only; a shell task and other events: no step
+        self.assertEqual(system("task_progress", task_id="old", description="Write: writer p3 r6"), "Write: writer p3 r6")
+        self.assertIsNone(system("task_started", task_id="b1", task_type="local_bash", description="Search"))
+        self.assertIsNone(system("task_notification", task_id="b1", status="completed"))
+        self.assertIsNone(system("task_updated", task_id="w1", patch={"status": "completed"}))
+        self.assertIsNone(system("init", session_id="s"))
+        self.assertEqual(agent.step({"type": "system", "subtype": "task_progress", "description": "x"}, "/r"), "x")
 
     def test_step_reads_tool_calls_and_text(self):
         def call(name, given):
@@ -526,11 +584,174 @@ class StepTest(unittest.TestCase):
                          "Fixing B")
         self.assertEqual(agent.step(call("Mystery", {}), "/r"), "Mystery")
         long = {"type": "assistant", "message": {"content": [{"type": "text", "text": "w " * 100}]}}
-        self.assertEqual(agent.step(long, "/r"), ("w " * 60).strip()[:120] + "…")
+        self.assertEqual(agent.step(long, "/r"), ("w " * 100).strip())   # whole: the page wraps it
         for quiet in ({"type": "user", "message": {"content": [{"type": "tool_result"}]}}, {"type": "result"},
                       {"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "x"}]}},
                       {"type": "assistant", "message": "odd"}):
             self.assertIsNone(agent.step(quiet, "/r"))
+
+
+# a stand-in for `claude -p` that runs a workflow: its own tool call, then only the workflow's
+# progress (system task events, as Claude Code streams them while the session waits on it),
+# one every 0.1 s until the test creates "end"; it never answers
+WORKING = """#!{python}
+import json, os, sys, time
+def say(event):
+    print(json.dumps(event), flush=True)
+say({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "name": "Workflow", "input": {{"script": "x"}}}}]}}}})
+say({{"type": "system", "subtype": "task_started", "task_id": "w1", "task_type": "local_workflow", "workflow_name": "loop"}})
+n = 0
+while not os.path.exists(os.path.join(os.environ["FAKE_DIR"], "end")):
+    n += 1
+    say({{"type": "system", "subtype": "task_progress", "task_id": "w1", "description": "Write: writer r{{}}".format(n // 3)}})
+    time.sleep(0.1)
+say({{"type": "result", "subtype": "success", "session_id": "s-3", "result": "ok"}})
+"""
+
+
+class LimitTest(unittest.TestCase):
+    """The two time limits (Watchdog): no progress for idle_minutes, or timeout_minutes in all."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        os.makedirs(os.path.join(self.d, "repo"))
+        fake = os.path.join(self.d, "claude")
+        with open(fake, "w") as h:
+            h.write(WORKING.format(python=sys.executable))
+        os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+        os.environ["FAKE_DIR"] = self.d
+        self.addCleanup(os.environ.pop, "FAKE_DIR", None)
+        path = os.path.join(self.d, "review-desk.json")
+        with open(path, "w") as h:
+            json.dump({"data_dir": "data", "projects": {"p": {
+                "latex_root": "repo", "main": "main.tex", "agent": {"cwd": "repo", "command": [fake]}}}}, h)
+        self.cfg = config.Config(path)
+        self.agent = agent.Agent(self.cfg, "p", dict(self.cfg.project("p"), agent=self.cfg.raw["projects"]["p"]["agent"]))
+        self.st = self.agent.store
+
+    def test_a_session_whose_workflow_makes_progress_runs_past_the_idle_limit_until_the_hard_cap(self):
+        thread = self.st.add_thread("amir", {"type": "plan", "node": "n1"}, "@claude fix this")["id"]
+        self.agent.conf.update(idle_minutes=0.01, timeout_minutes=0.04)   # 0.6 s quiet; 2.4 s in all
+        seen = []
+        step = self.st.step
+        self.st.step = lambda thread_id, messages, text: (seen.append(text), step(thread_id, messages, text))
+        started = time.time()
+        self.agent.run_one(thread)
+        self.assertGreater(time.time() - started, 2.4)
+        text = self.st.thread(thread)["messages"][-1]["text"]
+        self.assertIn("reached its time limit of 0.04 minutes (timeout_minutes) while still working", text)
+        # the step line follows the workflow, each step once (the same step again is no new step)
+        self.assertEqual(seen[:3], ["Workflow", "Workflow loop started", "Write: writer r0"])
+        self.assertIn("Write: writer r5", seen)
+        self.assertEqual(len(seen), len(set(seen)))
+
+    def test_the_idle_limit_alone_does_not_stop_a_session_in_progress(self):
+        thread = self.st.add_thread("amir", {"type": "plan", "node": "n1"}, "@claude fix this")["id"]
+        self.agent.conf.update(idle_minutes=0.01)
+        threading.Timer(2.0, lambda: open(os.path.join(self.d, "end"), "w").close()).start()
+        self.agent.run_one(thread)
+        text = self.st.thread(thread)["messages"][-1]["text"]
+        self.assertIn("finished but did not post its answer", text)     # it ran to its end, not stopped
+
+
+# a stand-in for `claude -p` that starts a tool (a child process that sleeps), says so
+# as its step and never ends by itself
+HANGING = """#!{python}
+import json, os, subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+with open(os.path.join(os.environ["FAKE_DIR"], "child.pid"), "w") as h:
+    h.write(str(child.pid))
+print(json.dumps({{"type": "assistant", "message": {{"content": [
+    {{"type": "tool_use", "name": "Bash", "input": {{"description": "Run the tool"}}}}]}}}}), flush=True)
+time.sleep(300)
+"""
+
+
+def gone(pid):
+    """Whether process `pid` has ended (a zombie counts)."""
+    try:
+        with open("/proc/{}/stat".format(pid)) as h:
+            return h.read().rsplit(")", 1)[1].split()[0] == "Z"
+    except FileNotFoundError:
+        return True
+
+
+class StopTest(unittest.TestCase):
+    """A reviewer's Stop: the requests leave the queue (store.stop), the session's process group is killed (Agent.stop)."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        os.makedirs(os.path.join(self.d, "repo"))
+        fake = os.path.join(self.d, "claude")
+        with open(fake, "w") as h:
+            h.write(HANGING.format(python=sys.executable))
+        os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+        os.environ["FAKE_DIR"] = self.d
+        self.addCleanup(os.environ.pop, "FAKE_DIR", None)
+        path = os.path.join(self.d, "review-desk.json")
+        with open(path, "w") as h:
+            json.dump({"data_dir": "data", "projects": {"p": {
+                "latex_root": "repo", "main": "main.tex", "agent": {"cwd": "repo", "command": [fake]}}}}, h)
+        self.cfg = config.Config(path)
+        self.agent = agent.Agent(self.cfg, "p", dict(self.cfg.project("p"), agent=self.cfg.raw["projects"]["p"]["agent"]))
+        self.st = self.agent.store
+        agent.AGENTS["p"] = self.agent
+        self.addCleanup(agent.AGENTS.pop, "p", None)
+
+    def wait(self, test, what):
+        for _ in range(400):
+            if test():
+                return
+            time.sleep(0.05)
+        self.fail(what)
+
+    def test_stop_kills_the_session_and_its_tools_and_the_run_ends_as_stopped(self):
+        thread = self.st.add_thread("amir", {"type": "plan", "node": "n1"}, "@claude fix this")["id"]
+        self.assertEqual(self.agent.dispatch(), [thread])
+        self.wait(lambda: self.st.requests().get(thread, {}).get("step") == "Run the tool", "the session did not start")
+        pid_file = os.path.join(self.d, "child.pid")
+        self.wait(lambda: os.path.exists(pid_file), "no child")
+        with open(pid_file) as h:
+            child = int(h.read())
+        session = self.agent.procs[thread].pid
+        self.st.stop(thread, "amir")
+        self.assertTrue(agent.stop("p", thread))
+        self.wait(lambda: thread not in self.agent.busy(), "the run did not end")
+        self.wait(lambda: gone(child) and gone(session), "the session or its tool still runs")
+        texts = [m["text"] for m in self.st.thread(thread)["messages"]]
+        self.assertEqual(len(texts), 2)                     # the request and the stop: no failure answer
+        self.assertTrue(texts[1].startswith("Stopped by amir."))
+        self.assertEqual(self.st.queue(), [])
+        self.assertEqual(self.agent._state()["running"], [])   # not run again after a restart
+        self.assertEqual(self.agent.next_requests(), [])     # nor now
+        self.assertEqual(self.agent.procs, {})
+        self.assertFalse(agent.stop("p", thread))            # nothing runs for it any more
+
+    def test_a_stop_before_the_claim_runs_nothing(self):
+        thread = self.st.add_thread("amir", {"type": "plan", "node": "n1"}, "@claude fix this")["id"]
+        self.st.stop(thread, "amir")
+        self.agent.run_one(thread)
+        self.assertFalse(os.path.exists(os.path.join(self.d, "child.pid")))
+        self.assertEqual([m["text"] for m in self.st.thread(thread)["messages"]][1:], ["Stopped by amir."])
+
+    def test_a_stop_between_the_claim_and_the_process_start_ends_the_session_at_once(self):
+        thread = self.st.add_thread("amir", {"type": "plan", "node": "n1"}, "@claude fix this")["id"]
+        claim = self.st.claim
+        def claim_then_stop(*args, **kwargs):     # the Stop comes in just after the claim
+            out = claim(*args, **kwargs)
+            self.st.stop(thread, "amir")
+            self.assertFalse(agent.stop("p", thread))   # no process yet
+            return out
+        self.st.claim = claim_then_stop
+        started = time.time()
+        self.agent.run_one(thread)
+        self.assertLess(time.time() - started, 30)
+        texts = [m["text"] for m in self.st.thread(thread)["messages"]]
+        self.assertEqual(len(texts), 2)
+        self.assertTrue(texts[1].startswith("Stopped by amir."))
+        self.assertEqual(self.agent.procs, {})
 
 
 if __name__ == "__main__":

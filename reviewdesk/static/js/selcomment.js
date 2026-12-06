@@ -19,6 +19,11 @@ const GAP = 4;     // between the two icons
 export const ICON = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">' +
   '<path fill="currentColor" d="M4 3h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H9l-5 4v-4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/>' +
   '<path stroke="var(--panel)" stroke-width="2" stroke-linecap="round" d="M12 7v7M8.5 10.5h7"/></svg>';
+// the same glyph as an outline only, at the same size and place: a draft comment's mark
+// (commentmarks.js), its PDF pin (pdfview.js) and its row in the comments list (main.js)
+export const ICON_OUTLINE = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">' +
+  '<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M4 3h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H9l-5 4v-4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/>' +
+  '<path stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M12 7v7M8.5 10.5h7"/></svg>';
 // sparkles, the usual mark of an AI assistant: the "Ask Claude" button and the Claude-chat badge (main.js)
 const star = (x, y, r) => `M${x} ${y - r}Q${x} ${y} ${x + r} ${y}Q${x} ${y} ${x} ${y + r}Q${x} ${y} ${x - r} ${y}Q${x} ${y} ${x} ${y - r}Z`;
 export const SPARKLES = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">' +

@@ -53,7 +53,7 @@ class Instrument(unittest.TestCase):
                                                                "base": base, "start": text.index("One"), "end": text.index("One") + 3}}
             pins = commentmarks.instrument(copy, disk, "main.tex", [thread], {base: text}.get)
             lines = linemarks.instrument(copy, disk, "main.tex", ["main.tex"], pins)
-            self.assertEqual(lines["ids"], [("main.tex", 3, "start"), ("main.tex", 3, "end"),
+            self.assertEqual(list(lines["ids"].values()), [("main.tex", 3, "start"), ("main.tex", 3, "end"),
                                             ("main.tex", 5, "start"), ("main.tex", 5, "end")])
             with open(os.path.join(copy, "main.tex")) as handle:
                 marked = handle.read()
@@ -72,7 +72,7 @@ class Instrument(unittest.TestCase):
             helpers.write(os.path.join(tmp, "copy", "main.tex"), text.replace("One", "%% chapter build: One"))
             pins = commentmarks.instrument(os.path.join(tmp, "copy"), os.path.join(tmp, "disk"), "main.tex", [], None)
             out = linemarks.instrument(os.path.join(tmp, "copy"), os.path.join(tmp, "disk"), "main.tex", ["main.tex"], pins)
-            self.assertEqual(out["ids"], [])
+            self.assertEqual(out["ids"], {})
 
 
 def mark(page, x, top, bottom):

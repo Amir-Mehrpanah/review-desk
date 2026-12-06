@@ -14,7 +14,9 @@
 // The base of a file is the selected hitl item's `base` for the item's own lines when
 // the file is one of its places (the whole file when a place has no lines), and HEAD
 // (the source repository's HEAD now) for every other line. Hunks come from GET /api/p/P/diff
-// (reviewdesk/diff.py) on the saved file: they are fetched again after a save.
+// (reviewdesk/diff.py) on the saved file: they are fetched again after a save. A hunk is
+// one paragraph's change (diff.py splits git's hunks per paragraph), so hunks may touch:
+// each keeps a mark of its own (a gap above a change right below another).
 // Commit: against HEAD, the change view has [Commit] (this hunk) and [Commit file] (all
 // hunks of the file): a message field; Enter closes the change view at once, then POST
 // /api/p/P/commit (reviewdesk/source.py) commits in the source repository; the message
@@ -161,10 +163,11 @@ class DiffGutter {
     this.open = null;          // {hunk, widget}
     cm.setOption('gutters', [...cm.getOption('gutters').filter((g) => g !== GUTTER && g !== 'CodeMirror-linenumbers'),
       GUTTER, 'CodeMirror-linenumbers']);
-    cm.on('gutterClick', (_cm, line, gutter) => {
+    cm.on('gutterClick', (_cm, line, gutter, ev) => {
       if (gutter !== GUTTER) return;
-      const marker = (cm.lineInfo(line).gutterMarkers || {})[GUTTER];
-      if (marker && marker.hunk) this.toggle(marker.hunk);
+      const mark = ev && ev.target.closest && ev.target.closest('.rd-diff-mark');
+      if (mark && mark.hunk) this.toggle(mark.hunk);
+      else this.toggleAt(line);
     });
     cm.on('swapDoc', () => this.close());
     cm.addKeyMap({ 'Alt-D': () => this.toggleAt(cm.getCursor().line) });
@@ -183,15 +186,28 @@ class DiffGutter {
     this.base = base;
     this.actions = actions || null;
     cm.clearGutter(GUTTER);
+    // one cell per line: the bar of the change on it, then the marks of deletions there
+    // (a hunk is one paragraph's change, diff.py, so changes may touch: each keeps its own mark)
+    const owner = new Map();
     for (const hunk of hunks) {
-      for (const line of markedLines(hunk, cm.lineCount())) {
-        if (line >= cm.lineCount()) continue;
+      if (hunk.kind !== 'deleted') for (const line of markedLines(hunk, cm.lineCount())) owner.set(line, hunk);
+    }
+    const cells = new Map();
+    for (const hunk of [...hunks.filter((x) => x.kind !== 'deleted'), ...hunks.filter((x) => x.kind === 'deleted')]) {
+      markedLines(hunk, cm.lineCount()).forEach((line, i) => {
+        if (line >= cm.lineCount()) return;
         const top = hunk.kind === 'deleted' && hunk.start === 1;
-        const mark = h('div', { class: `rd-diff-mark ${hunk.kind}${top ? ' top' : ''}`, dataset: { line: hunk.start },
+        const after = hunk.kind !== 'deleted' && i === 0 && owner.has(line - 1);
+        const mark = h('div', { class: `rd-diff-mark ${hunk.kind}${top ? ' top' : ''}${after ? ' after' : ''}`, dataset: { line: hunk.start },
                                 title: `${WHAT[hunk.kind]} against ${hunk.base || base}: click (or Alt+D) to show the change` });
         mark.hunk = hunk;
-        cm.setGutterMarker(line, GUTTER, mark);
-      }
+        if (!cells.has(line)) {
+          cells.set(line, h('div', { class: 'rd-diff-cell' }));
+          cm.setGutterMarker(line, GUTTER, cells.get(line));
+        }
+        cells.get(line).append(mark);
+        cells.get(line).classList.add(hunk.kind);     // the cell names the kinds of change on its line
+      });
     }
   }
 

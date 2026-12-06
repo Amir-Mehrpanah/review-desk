@@ -87,6 +87,127 @@ class GitHunksTest(unittest.TestCase):
                              [("added", 1), ("modified", 4)])
 
 
+def _para(tag, i, n, marker=None):
+    return ("\\paragraph{%s %d.}\n" % (tag, i) + ("%% plan: %s\n" % marker if marker else "")
+            + "".join("%s text %d line %d.\n" % (tag, i, k) for k in range(n)))
+
+
+# a section rewritten wholesale, as git's default diff shows it: one hunk (its blank and
+# \paragraph lines repeat among the changed ones). The new text has plan markers.
+HEAD_M = ("\\section{Methods}\\label{sec:m}\nOld opening one.\nOld opening two.\n"            # lines 1-4
+          + "".join("\n" + _para("Old", i, 4) for i in range(8)))                          # Old 0: 5-10, ...
+OPENING_M = "\\section{Methods}\n\\label{sec:m}\n% plan: m-p1\nNew opening.\n"               # lines 1-5
+WORK_M = OPENING_M + "".join("\n" + _para("New", i, 3, "m-p%d" % (i + 2)) for i in range(3))   # New 0: 6-11, 1: 12-17, 2: 18-22
+
+
+def shape(pieces):
+    return [(h["kind"], h["start"], h["count"], h["old_start"], len(h["old"])) for h in pieces]
+
+
+def content(pieces):
+    """The pieces' old and new lines but blank ones, in any order."""
+    return sorted((tuple(x for x in h["old"] if x.strip()), tuple(x for x in h["new"] if x.strip())) for h in pieces)
+
+
+def assert_independent(case, old, new):
+    """Each piece of hunks(old, new) commits alone (applied to old) and discards alone
+    (reversed on new); then the other pieces, as computed before, still apply (their
+    places moved by the lines the first one added or removed) and give the rest, and
+    the hunks of what is left are those pieces again, up to blank lines (git may
+    pair a blank line of one paragraph with another's once the texts differ less)."""
+    pieces = diff.hunks(old, new)
+    for k, piece in enumerate(pieces):
+        grow = piece["count"] - len(piece["old"])
+        others = [dict(h, old_start=h["old_start"] + (grow if j > k else 0)) for j, h in enumerate(pieces) if j != k]
+        head = diff.apply_hunks(old, new, [piece])                       # commit this piece
+        case.assertEqual(diff.apply_hunks(head, new, others), new, k)
+        case.assertEqual(content(diff.hunks(head, new)), content(others), k)
+        others = [dict(h, start=h["start"] - (grow if j > k else 0)) for j, h in enumerate(pieces) if j != k]
+        work = diff.apply_hunks(new, old, [diff.reverse(piece)])         # discard this piece
+        case.assertEqual(diff.apply_hunks(old, work, others), work, k)
+        case.assertEqual(diff.apply_hunks(work, old, [diff.reverse(h) for h in others]), old, k)
+        case.assertEqual(content(diff.hunks(old, work)), content(others), k)
+
+
+class UnitsTest(unittest.TestCase):
+    def test_a_paragraph_with_its_head_and_the_blank_lines_after_it(self):
+        text = ["\\section{A}\\label{sec:a}", "% plan: a-p1", "Text one.", "Text two.", "", "",
+                "\\paragraph{B.}", "Text three.", "\\paragraph{C.}", "% plan: a-p2", "Text four.",
+                "% a comment after text", "% plan: a-p3", "Text five."]
+        units = diff.Units(text)
+        self.assertEqual(units.of, [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 2, 2, 3, 3])
+        self.assertEqual(units.names[0], {"heading": {"\\section{A}"}, "marker": {"a-p1"}, "label": {"sec:a"}})
+        self.assertEqual(units.names[2]["marker"], {"a-p2"})
+        self.assertEqual(units.span(9), (8, 11))
+
+
+class SplitTest(unittest.TestCase):
+    """A git hunk -> one piece per unit (diff.py's docstring)."""
+
+    def test_a_section_rewritten_wholesale_is_one_git_hunk_and_one_piece_per_unit(self):
+        self.assertEqual(len(diff._git_ranges(diff.lines(HEAD_M), diff.lines(WORK_M))), 1)
+        pieces = diff.hunks(HEAD_M, WORK_M)
+        self.assertEqual(shape(pieces),
+                         [("modified", 1, 5, 1, 4),                      # the section's opening: same heading
+                          ("added", 6, 6, 5, 0), ("added", 12, 6, 5, 0), ("added", 18, 5, 5, 0),   # new nodes
+                          ] + [("deleted", 23, 0, 5 + 6 * i, 6) for i in range(7)]                 # old paragraphs
+                         + [("deleted", 23, 0, 47, 5)])
+        self.assertEqual(pieces[1]["new"][:2], ["\\paragraph{New 0.}", "% plan: m-p2"])
+        self.assertEqual(pieces[4]["old"][0], "\\paragraph{Old 0.}")
+        for piece in pieces:                                             # no piece holds two plan nodes' places
+            self.assertLessEqual(sum(line.startswith("% plan:") for line in piece["new"]), 1)
+
+    def test_each_piece_commits_and_discards_alone(self):
+        assert_independent(self, HEAD_M, WORK_M)
+        assert_independent(self, HEAD_M.replace("Old opening one.", "New opening."), WORK_M)
+        assert_independent(self, E2E_HEAD, E2E_WORK)
+
+    def test_a_new_paragraph_before_an_edited_one(self):
+        self.assertEqual(len(diff._git_ranges(diff.lines(E2E_HEAD), diff.lines(E2E_WORK))), 1)
+        added, modified = diff.hunks(E2E_HEAD, E2E_WORK)
+        self.assertEqual((added["kind"], added["start"], added["new"]), ("added", 3, ["A new paragraph.", ""]))
+        self.assertEqual((modified["kind"], modified["start"], modified["old"], modified["new"]),
+                         ("modified", 5, ["Second paragraph, its first line,"],
+                          ["Second paragraph, its first line, edited"]))
+
+    def test_a_blank_line_goes_with_the_paragraph_after_it(self):
+        old, new = "First.\n\nSecond.\n", "First.\n\nSecond.\n\nThird, new.\n"
+        self.assertEqual([(h["kind"], h["start"], h["new"]) for h in diff.hunks(old, new)],
+                         [("added", 4, ["", "Third, new."])])
+        assert_independent(self, "First.\n\nSecond.\n", "First, edited.\n\nSecond.\n\nThird, new.\n")
+
+    def pieces(self, old, new):
+        """split on one range over the whole texts: the rule alone, whatever git's hunks."""
+        old, new = diff.lines(old), diff.lines(new)
+        return diff.split(old, new, (0, len(old), 0, len(new)), diff.Units(old), diff.Units(new))
+
+    def test_without_markers_paragraphs_pair_in_order_by_shared_words(self):
+        old = "Alpha one.\nAlpha two.\n\nBeta one.\nBeta two.\n\nGamma one.\n"
+        new = "Alpha one, edited.\nAlpha two.\n\nA new paragraph.\n\nBeta one.\nBeta two, edited.\n\nGamma one.\n"
+        self.assertEqual([(h["kind"], h["old"][:1], h["new"][:1]) for h in self.pieces(old, new)],
+                         [("modified", ["Alpha one."], ["Alpha one, edited."]),
+                          ("added", [], ["A new paragraph."]),
+                          ("modified", ["Beta one."], ["Beta one."])])          # Gamma is equal: no piece
+        rewritten = self.pieces("P one.\n\nQ two.\n", "X three.\n\nY four.\n")   # nothing shared: by order
+        self.assertEqual([(h["kind"], h["old"], h["new"]) for h in rewritten],
+                         [("modified", ["P one.", ""], ["X three.", ""]), ("modified", ["Q two."], ["Y four."])])
+
+    def test_names_pair_and_part(self):
+        old = "\\paragraph{A.}\nOld a.\n\n\\paragraph{B.}\nOld b.\n"
+        renamed = self.pieces(old, "\\paragraph{B.}\nNew b.\n")          # B pairs with B, A is deleted
+        self.assertEqual([(h["kind"], h["old"][:1], h["new"][:1]) for h in renamed],
+                         [("deleted", ["\\paragraph{A.}"], []), ("modified", ["\\paragraph{B.}"], ["\\paragraph{B.}"])])
+        other = self.pieces("\\paragraph{A.}\nSame words here.\n", "\\paragraph{Z.}\nSame words here.\n")
+        self.assertEqual([h["kind"] for h in other], ["added", "deleted"])   # different headings never pair
+        marked = self.pieces("Some text.\n", "% plan: x-p1\nSome text, edited.\n")   # a marker added: no conflict
+        self.assertEqual([h["kind"] for h in marked], ["modified"])
+
+
+E2E_HEAD = "First paragraph.\n\nSecond paragraph, its first line,\nand its second line.\n"
+E2E_WORK = E2E_HEAD.replace("\nSecond paragraph, its first line,",
+                            "\nA new paragraph.\n\nSecond paragraph, its first line, edited")
+
+
 class SpansTest(unittest.TestCase):
     def test_one_word_in_a_long_line(self):
         old = "In this chapter we show that the gradient of the loss is bounded by a constant times the norm."

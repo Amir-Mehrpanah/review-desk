@@ -21,7 +21,20 @@ human-in-the-loop items and citation checks drawn on both. It runs on
   lists, headings; never in a table, math, a float or any other environment)
   and change nothing typeset; when a build with them fails, the desk builds
   again at once without them, publishes that PDF and says so in the build
-  status.
+  status. Each row of the comments list has **Resolve** (**Reopen**) and
+  **Delete** (asked first, in the row) of its own, so the thread need not be
+  opened; Delete is offered on a thread all of whose messages are one's own or
+  Claude's.
+- **Draft comments**: what is typed in a new comment's box is kept on the
+  server as one's draft (saved a moment after the last key, and at once when
+  the box is left, e.g. by selecting text elsewhere); an empty box makes none.
+  A draft shows as the comment icon in outline, "Draft comment", at its text in
+  the editor and the PDF, and as a Draft row in the comments list (kept by
+  "open only"); a click reopens the box with its text, to post or delete.
+  Drafts are their author's only (on every device), follow the text through
+  edits like comments, are in no count, build mark or CLI listing, and an
+  `@claude` in one queues nothing until it is posted. A reply being typed is
+  no draft: it survives redraws of the open thread only.
 - **Ask Claude**: the sparkles button on a selection opens a chat with Claude,
   and `@claude` in any comment queues a request for it. The mention picks the
   model: `@claude` the default model, `@opus` or `@fable` that model (more in
@@ -29,9 +42,33 @@ human-in-the-loop items and citation checks drawn on both. It runs on
   answered, and a session that fails quotes Claude's own error. Each request
   gets its own Claude session at once (up to `agent.max_sessions`, default 4);
   two on the same or touching lines of a file run one after the other
-  ([agent.py](reviewdesk/agent.py)).
+  ([agent.py](reviewdesk/agent.py)). **Stop** on the request's chip (asked
+  first, in the chip) cancels a queued request or ends a running session
+  (its claude process and everything it started); the thread says "Stopped
+  by NAME.", and changes the session already made stay for Discard in the
+  changes view. **Details** on the chip of a working request opens the
+  session's last steps (up to 50), each with its time: its tool calls, its
+  text, the subagents it starts, and the progress of a workflow or background
+  agent it runs, which also keeps the step line moving while the session waits
+  on one. A session is stopped when it shows no progress for
+  `agent.idle_minutes` (default 20: no event of its own, of its workflows or of
+  its background agents) or has run for `agent.timeout_minutes` (default 480,
+  a hard cap); its answer says which limit fired. A request to commit runs
+  `review-desk queue commit`, which commits the changes on the paragraphs the
+  comment is on (each with its heading, plan marker and the blank lines after
+  it) and nothing else, each with the HEAD lines it replaces; the default
+  message names the committed lines.
 - **Change bars against git** in the editor gutter and the PDF margin, with
-  the old text on click, and **Commit** from the page.
+  the old text on click, and **Commit** and **Discard** from the page. A
+  change is one paragraph's: git's hunks are split so that none holds two
+  paragraphs (a paragraph with its heading, `% plan:` marker and the blank
+  lines after it), even where git makes one hunk of a section rewritten
+  wholesale. The old side of each piece is the old paragraph it pairs with:
+  same heading, marker or label first, never two with different headings or
+  markers, then by order and shared words; a new paragraph with no
+  counterpart is an insertion of its own, an old one a deletion of its own
+  ([diff.py](reviewdesk/diff.py)). Each piece commits or discards alone and
+  leaves the others as they were.
 - **Plan status marks**: each plan node's status (done, trial, draft, redo,
   stale, ...) beside its heading in the editor and the PDF; a right-click
   changes it.
@@ -68,20 +105,35 @@ human-in-the-loop items and citation checks drawn on both. It runs on
   each citation, from `cited_papers/grounding.json`
   ([format](docs/grounding-format.md)); hovering shows the claim, the quote
   from the cited paper with its page, and a **Redo check** button.
-- **Compile**, at the level chosen in the settings, each labelled with its
-  last build's seconds on this project: **Full**, or **Edited part only**
+- **Compile**, at the level chosen in the settings (the build status says
+  how long each compile took): **Full**, **Edited part only**
   (LuaLaTeX): one pass of the main file up to the end of the top-level
   `\input` or `\include` part that holds the files changed since the last full
   compile, the parts after it left out, with the full compile's `.aux`
   (`reviewdesk/onlypart.py`); a full compile, with the reason in the build
-  status, whenever the part's pages could differ from a full compile's. With
+  status, whenever the part's pages could differ from a full compile's; or
+  **Edited part alone (preview)** (LuaLaTeX): one pass of that part alone, the
+  other parts left out, the document ended after it and no page before it
+  shipped out, with the full compile's `.aux` and its counters where the part
+  starts (page, chapter, equation, ...), so its numbers, pages and references
+  are the full compile's while what the parts left out set for it (an
+  acronym's first use, a macro) may differ; Edited part only instead, with the
+  reason, when the part does not start at the top of a page in the full
+  compile, starts elsewhere alone, or the pass has a TeX error. With
   LuaLaTeX every pass forks from a warm engine that has already loaded the
   preamble (`reviewdesk/texfork.py`); the desk starts those engines in the
   background when it starts and after each build (`review-desk warm`), so no
   compile waits for one. Builds run without the calling shell's `SHLVL`, `_`,
   `OLDPWD` and `PWD` and the service manager's ids of the desk's start, so one
   started from the page or from any shell keeps that engine. An unchanged tree
-  reuses the last PDF.
+  reuses the last PDF. The Edited part levels show in the dropdown only when
+  the project's engine is LuaLaTeX.
+- **LaTeX engine** in the settings (gear): pdfLaTeX, XeLaTeX or LuaLaTeX, the
+  project's `build.engine`, shared by every viewer. The server writes that one
+  value into the config file the desk was started with (the rest of the file
+  stays as it is) and the next compile uses it; it refuses while a build runs.
+  Leaving LuaLaTeX stops the project's warm engines; choosing it starts them.
+  The settings' build facts say which engine compiled the PDF.
 - **Live reload**: a file or a grounding record changed on disk shows in the
   page within seconds, without a reload.
 
@@ -136,7 +188,8 @@ key.
 }
 ```
 
-Then `./review-desk publish mybook` and restart `serve`. The desk writes into
+Then `./review-desk publish mybook` and restart `serve`. The engine can be
+changed later from the settings panel without a restart. The desk writes into
 your repository only when you save (into the working tree, uncommitted) or
 press **Commit**; builds run in a copy under `var/build/`.
 
@@ -188,7 +241,7 @@ set, else the `pdflatex` on `PATH`, and skip when there is neither
 The unit tests cover the SyncTeX parser and both lookup directions (and that
 the browser's `sync.js` answers exactly as the Python does), comment
 anchoring after insertions, deletions, re-wrapping and edits, the plan-tree
-and hitl parsers (the JSON format: validation and anchor resolution), the store, the `@claude` queue and hitl verdicts, accounts and sessions,
+and hitl parsers (the JSON format: validation and anchor resolution), the store, the `@claude` queue and hitl verdicts, drafts (their author's only, never queued until posted, their anchors following edits, posting one a comment) and deleting a whole thread, accounts and sessions,
 the file lock across threads and processes, bundle staging and pruning,
 saves into the working tree (no commit or branch, mode kept, a change on disk
 since loading refused, path and symlink escapes), the branchless snapshot
@@ -196,7 +249,9 @@ repository and an old repository's `review` branch kept, publishing a saved
 edit and the Compile endpoint with a
 stand-in build command (the saved edit is built, the stale state clears, the
 build runs in the background and only once, a failed build reports the LaTeX
-errors and keeps the old bundle, the last status survives a restart), the HTTP API (login required, forged authors ignored,
+errors and keeps the old bundle, the last status survives a restart, what ran
+at each compile level), the compile levels with real LuaLaTeX builds (the
+edited part only, the part alone and its fallbacks), the HTTP API (login required, forged authors ignored,
 range requests, host and origin checks), the goal data (on its plan node at
 publish, a file of another node refused, the writing-loop status written to
 the goal data only, the angle round trip through `angles add` and `angles
@@ -210,7 +265,7 @@ account, starts a server on a free port and drives the page with Playwright
 `~/.cache/ms-playwright`): login, plan node → source and PDF, hitl item →
 file, line and page, click → PDF highlight, double-click and Ctrl+click →
 source line, a drag over PDF text selects it (one line, across lines, zoomed
-in with Dim on) and Ctrl+C copies it while a single click does not jump, comments on a source range (with `@claude`, its queued and working chips, claimed and answered by the CLI),
+in with Dim on) and Ctrl+C copies it while a single click does not jump, comments on a source range (with `@claude`, its queued and working chips, claimed and answered by the CLI, stopped from the chip after its confirmation),
 words selected or Alt+clicked in the PDF, a plan node and a hitl item, angles, a plan node's goal data (one
 tree, no Goals tab; its loop status chip, takeaway, requests and sentences, ranked current round, choice,
 edit, own angle and comment read back by `angles status`, the loop status changed in its goal data only), an edit saved with Ctrl+S into the
@@ -220,7 +275,10 @@ stale-PDF notice, comments and forward search following the edit, the dark
 theme (toggle, contrast, survives a reload, follows the system), the
 highlight fading and flashing again, `\ref` and `\cite` links jumping to
 page 2 (pointer and outline on hover), Compile (running status with the user, new PDF in
-place, stale notice cleared, log, forward search on the compiled edit), the
+place, stale notice cleared, log, forward search on the compiled edit; each
+compile level of the dropdown, with LuaLaTeX: the edited part only, the
+edited part alone with the full compile's numbers and page numbers, and the
+full compile instead with its reason), the
 layout (toggles hide and show each pane and the others take its space, the
 file explorer opens files and marks the open one, keyboard toggles with a
 focus ring, close buttons, a divider drag and arrow keys,
@@ -230,7 +288,7 @@ in the dark theme, and the page with `localStorage` blocked, which starts at the
 no Source line (one placed by its heading, one by its parent, with the
 notice), the PDF keeping its place while its pane is hidden, pins following a
 zoom, a reply being typed surviving another post, comment highlights (light blue, hover popover, click opens the thread; resolved: the grey comment glyph), grounding icons above-right of the hyperref label and following a rewritten grounding.json live, logging in again after the session ended keeping unsaved
-edits, a JSON hitl item selecting exactly its resolved lines with the whole range highlighted in the PDF and its detail panel, Approve and Revise (Esc cancels, feedback sent) landing in the queue, settled items leaving the list and coming back with show settled, a withdrawn verdict, the diff gutter in the editor and the PDF change bars with their old text, Commit from the editor's change view (prefilled message, Esc cancels, the commit lands in a throwaway clone of the example made by `run.sh` and the mark goes), the changed word of a modified line marked with the word class, the PDF change bar exactly at its changed line's typeset text, plan markers (unplanned paragraphs under their section's node, Add node writing the marker and the plan file, Remove node after a confirmation, two nodes on one paragraph shown on both), and no console errors: 186 checks. Screenshots of the example go to
+edits, a JSON hitl item selecting exactly its resolved lines with the whole range highlighted in the PDF and its detail panel, Approve and Revise (Esc cancels, feedback sent) landing in the queue, settled items leaving the list and coming back with show settled, a withdrawn verdict, the diff gutter in the editor and the PDF change bars with their old text, Commit from the editor's change view (prefilled message, Esc cancels, the commit lands in a throwaway clone of the example made by `run.sh` and the mark goes), the changed word of a modified line marked with the word class, the PDF change bar exactly at its changed line's typeset text, plan markers (unplanned paragraphs under their section's node, Add node writing the marker and the plan file, Remove node after a confirmation, two nodes on one paragraph shown on both), drafts (a composer left with text becomes an outline draft glyph and a Draft row, reopened with its text from either, posted as a comment and gone; an empty one makes none), the comments list's Resolve, Reopen and Delete on a row without opening the thread, and no console errors: 256 checks. Screenshots of the example go to
 `docs/screenshots/`; screenshots of your own project go to
 `docs/screenshots/private/`, which git ignores. `run.sh paper` builds the
 example with the TeX on `PATH`. `run.sh <project>` takes the project from

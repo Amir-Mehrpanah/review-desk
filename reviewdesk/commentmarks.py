@@ -4,14 +4,16 @@ Before TeX runs, `instrument` rewrites the build directory's copy of the .tex
 sources (never the project, never the bundle's sources) with zero-width marks:
 
 - comment marks: at the END of each source comment's text it puts `\\rdpm{N}`, as
-  citemarks.py does after each \\cite. When the mark is typeset it leaves a
+  citemarks.py does after each \\cite (N: citemarks.mark_key of its file and its place
+  among the file's comment marks). When the mark is typeset it leaves a
   zero-size, borderless PDF link annotation named `rdpm-K` at the point where the
   comment's text ends, on its baseline (the engine writes its /Rect in page
   coordinates after every transformation), and a line `N K page ht dp` in
   `<job>.rdpin`, written at shipout (`ht`, `dp`: the strut of the font there, so
   the page can centre the comment icon on the typeset line);
 - word marks: at every safe word start and, where safe, at that word's end it
-  puts `\\rdw{B}` (B = 2 * word + 0 for the start, + 1 for the end), which
+  puts `\\rdw{B}` (B = citemarks.mark_key of its file and 2 * word + 0 for the start,
+  + 1 for the end, `word` the word's place among the file's marked words), which
   saves its position (\\pdfsavepos) and writes `B x y page ht dp` (x, y in sp) to
   `<job>.rdword` at shipout. A selection in the PDF is mapped to the source by
   which word marks it holds (`select`).
@@ -71,7 +73,8 @@ import re
 
 from . import anchor as anchor_mod
 from . import scancache
-from .citemarks import CITE, DOCUMENTCLASS, LABELLED, _code_end, _markable, annotations, pdf_words
+from .citemarks import (CITE, DOCUMENTCLASS, KEY_STRIDE, LABELLED, _code_end, _markable, annotations, file_numbers,
+                        mark_key, pdf_words)
 
 MACRO_FILE = "rdpins.tex"
 MACROS = r"""% review desk: exact comment and word positions (reviewdesk/commentmarks.py); build copy only
@@ -652,9 +655,10 @@ def insert_marks(text, inserts):
     return "".join(out)
 
 
-def _comment_marks(name, text, threads, blob, main, ids, made, skip):
-    """The end marks of the comments `threads` of file `name` (its build text `text`):
-    [(offset, mark)]; appends to `ids` and `made`, calls skip(thread, reason, line)."""
+def _comment_marks(name, text, threads, blob, main, ids, made, skip, number=0):
+    """The end marks of the comments `threads` of file `name` (its build text `text`, its file
+    number `number`): [(offset, mark)]; puts each mark's number (citemarks.mark_key) in `ids`
+    and its thread in `made`, calls skip(thread, reason, line)."""
     base = anchor_mod.text_id(text)
     places = []
     for t in threads:
@@ -675,9 +679,10 @@ def _comment_marks(name, text, threads, blob, main, ids, made, skip):
         if any(where == w for w, _ in inserts):
             skip(t, "another comment ends at the same place", line)
             continue
-        ids.append(t["id"])
+        key = mark_key(number, len(inserts))
+        ids[key] = t["id"]
         made[t["id"]] = {"file": name, "line": line, "base": base, "start": start, "end": end}
-        inserts.append((where, "\\rdpm{%d}" % (len(ids) - 1)))
+        inserts.append((where, "\\rdpm{%d}" % key))
     return inserts
 
 
@@ -692,14 +697,15 @@ def _word_spans(text, main):
     return [(s, e, ends[e][0] if ends[e][1] is None else None) for s, e in spans]
 
 
-def _word_marks(name, text, main, first, cache=scancache.NONE):
-    """The word marks of file `name` (its build text `text`), its words numbered from
-    `first`: ([(offset, mark)], [[start, end] in the source of each word marked]).
+def _word_marks(name, text, main, number=0, cache=scancache.NONE):
+    """The word marks of file `name` (its build text `text`, its file number `number`), its
+    words numbered from 0 (citemarks.mark_key): ([(offset, mark)], [[start, end] in the
+    source of each word marked]).
     `cache`: a scancache.ScanCache for the scan (_word_spans)."""
     words = []
     inserts = []
     for k, (s, e, end) in enumerate(cache.get("words", text, lambda: _word_spans(text, name == main), name == main)):
-        b = 2 * (first + k)
+        b = mark_key(number, 2 * k)
         words.append([s, e])
         inserts.append((s, "\\rdw{%d}" % b))
         if end is not None:
@@ -782,11 +788,13 @@ def instrument(src_dir, source_dir, main, threads, blob, files=(), cache=scancac
     when its text is in it (anchor.relocate from its base, `blob(sha)` -> text) and
     its end is a safe place (`check_ends`). `cache`: a scancache.ScanCache for the
     scans of the files' text.
-    -> {"ids": [thread id], "made": {thread id: {"file", "line", "base", "start", "end"}},
+    -> {"ids": {N: thread id}, "made": {thread id: {"file", "line", "base", "start", "end"}},
         "skipped": [{"id", "file", "line", "reason"}], "originals": {name: bytes},
         "words": {"files": [{"file", "base"}], "words": [[file index, start, end]]},
+        "word_ranges": {file number: [index of its first word in "words", its words]},
         "inserts": {name: [(offset in the original text, inserted text)]},
-        "excluded": {name: reason}} (inserts: what was put into each file, so linemarks.py
+        "excluded": {name: reason}} (N: each comment mark's number; file number: citemarks.file_numbers
+    of `files`, then the other files commented; inserts: what was put into each file, so linemarks.py
     can add its marks to the same text; excluded: the files with no marks, `excluded_files`)"""
     by_file, skipped = {}, []
     for thread in threads:
@@ -794,8 +802,9 @@ def instrument(src_dir, source_dir, main, threads, blob, files=(), cache=scancac
         if a.get("type") == "source" and thread.get("status") in ("open", "resolved"):
             by_file.setdefault(a["file"], []).append(thread)
     word_files = sorted(f for f in set(files) if f.endswith(".tex"))
-    ids, made, originals, inserted = [], {}, {}, {}
+    ids, made, originals, inserted, word_ranges = {}, {}, {}, {}, {}
     words = {"files": [], "words": []}
+    numbers = file_numbers(files, by_file)
     excluded = excluded_files(src_dir, set(by_file) | set(word_files) | {main}, main, cache)
     for name in sorted(set(by_file) | set(word_files)):
         commented = by_file.get(name, [])
@@ -816,12 +825,13 @@ def instrument(src_dir, source_dir, main, threads, blob, files=(), cache=scancac
             for t in commented:
                 skip(t, "the build's copy of the file is not the file on disk (a skip-parts build's main file, or an edit during the build)")
             continue
-        inserts = _comment_marks(name, text, commented, blob, main, ids, made, skip) if commented else []
+        inserts = _comment_marks(name, text, commented, blob, main, ids, made, skip, numbers[name]) if commented else []
         if name in word_files:
-            more, spans = _word_marks(name, text, main, len(words["words"]), cache)
+            more, spans = _word_marks(name, text, main, numbers[name], cache)
             inserts += more
             if spans:
                 index = len(words["files"])
+                word_ranges[numbers[name]] = [len(words["words"]), len(spans)]
                 words["files"].append({"file": name, "base": anchor_mod.text_id(text)})
                 words["words"] += [[index, s, e] for s, e in spans]
         if not inserts:
@@ -849,9 +859,9 @@ def instrument(src_dir, source_dir, main, threads, blob, files=(), cache=scancac
             with open(os.path.join(src_dir, name), "wb") as handle:
                 handle.write(data)
         skipped += [dict(made[i], id=i, reason="no \\documentclass in the main file") for i in ids]
-        ids, made, originals, words, inserted = [], {}, {}, {"files": [], "words": []}, {}
+        ids, made, originals, words, inserted, word_ranges = {}, {}, {}, {"files": [], "words": []}, {}, {}
     return {"ids": ids, "made": made, "skipped": skipped, "originals": originals, "words": words, "inserts": inserted,
-            "excluded": excluded}
+            "excluded": excluded, "word_ranges": word_ranges}
 
 
 def _rows(path, width):
@@ -885,11 +895,11 @@ def read(path, instrumented, pdf):
         except ValueError:
             continue
         up, down = _pt(parts[3]), _pt(parts[4])
-        if 0 <= n < len(ids) and up is not None and down is not None:
+        if n in ids and up is not None and down is not None:
             seen.setdefault(ids[n], []).append((k, page, up, down))
     rects = annotations(pdf, "rdpm", want=[row[0] for rows in seen.values() for row in rows])
     marks, skipped = {}, list(instrumented["skipped"])
-    for tid in ids:
+    for tid in ids.values():
         rows = seen.get(tid, [])
         info = made[tid]
         if len(rows) != 1 or rows[0][0] not in rects:
@@ -909,17 +919,22 @@ SP_PER_BP = 65536 * 72.27 / 72
 def read_words(path, instrumented):
     """Join `<job>.rdword` with the words `instrumented` marked. A word whose start
     was typeset other than once is left out; an end typeset other than once is
-    left out (the word keeps its start)."""
+    left out (the word keeps its start). The marks' B are the bundle's: 2 * the word's
+    index in "words" + 0 for its start, + 1 for its end."""
     words = instrumented.get("words") or {"files": [], "words": []}
+    word_ranges = instrumented.get("word_ranges") or {}
     rows = []
     count = {}
     for parts in _rows(path, 6):
         try:
-            b, x, y, page = (int(p) for p in parts[:4])
+            n, x, y, page = (int(p) for p in parts[:4])
         except ValueError:
             continue
+        number, local = divmod(n, KEY_STRIDE)   # citemarks.mark_key
+        first, many = word_ranges.get(number, (0, 0))
+        b = 2 * first + local
         up, down = _pt(parts[4]), _pt(parts[5])
-        if 0 <= b < 2 * len(words["words"]) and up is not None and down is not None:
+        if local < 2 * many and up is not None and down is not None:
             rows.append([b, page, round(x / SP_PER_BP, 2), round(y / SP_PER_BP, 2), round(up, 2), round(down, 2)])
             count[b] = count.get(b, 0) + 1
     marks = [r for r in rows if count[r[0]] == 1 and count.get(r[0] - r[0] % 2) == 1]

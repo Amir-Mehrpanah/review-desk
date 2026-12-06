@@ -95,10 +95,32 @@ def _markable(match):
     return COMMAND.match(match.group(0)).group(1) in LABELLED and "#" not in match.group(1)
 
 
-def mark_text(text, name, ids):
-    """`text` with \\rdcm{N} after each markable \\cite; appends (name, line, nth) to `ids`."""
-    out, in_verbatim = [], False
-    for number, line in enumerate(text.split("\n"), 1):
+# Mark numbers. Every kind of mark (citemarks.py, commentmarks.py, linemarks.py) numbers the
+# marks of a file within that file, after the file's own number: N = KEY_STRIDE * file number +
+# ordinal in the file. A file's marked copy then depends on its own text only (and on the set
+# of file names): an edit renumbers the marks of the file edited and of no other.
+KEY_STRIDE = 10 ** 9
+
+
+def file_numbers(names, more=()):
+    """{name: file number}: the place of each of `names` in their sorted order, then of each
+    name of `more` not in `names`, after them in sorted order."""
+    first = sorted(set(names))
+    return {n: i for i, n in enumerate(first + sorted(set(more) - set(first)))}
+
+
+def mark_key(number, ordinal):
+    """The mark number of the `ordinal`-th mark (0-based) of a kind in file number `number`."""
+    if not 0 <= ordinal < KEY_STRIDE:
+        raise ValueError("mark ordinal {} out of range".format(ordinal))
+    return number * KEY_STRIDE + ordinal
+
+
+def mark_text(text, name, ids, number=0):
+    """`text` with \\rdcm{N} after each markable \\cite, N = mark_key(number, k) for its k-th
+    one; puts N: (name, line, nth) in `ids`."""
+    out, in_verbatim, k = [], False, 0
+    for lineno, line in enumerate(text.split("\n"), 1):
         code_end = _code_end(line)
         inserts, scanned = [], 0
         for nth, m in enumerate(CITE.finditer(line)):
@@ -107,8 +129,10 @@ def mark_text(text, name, ids):
             scanned = max(scanned, min(m.start(), code_end))
             if in_verbatim or m.start() >= code_end or not _markable(m):
                 continue
-            ids.append((name, number, nth))
-            inserts.append((m.end(), "\\rdcm{%d}" % (len(ids) - 1)))
+            key = mark_key(number, k)
+            k += 1
+            ids[key] = (name, lineno, nth)
+            inserts.append((m.end(), "\\rdcm{%d}" % key))
         for v in VERBATIM.finditer(line[:code_end], scanned):
             in_verbatim = v.group(1) == "begin"
         for at, mark in reversed(inserts):
@@ -120,9 +144,10 @@ def mark_text(text, name, ids):
 def instrument(src_dir, main, names):
     """Mark the citations of the .tex files `names` (relative to `src_dir`, the
     build copy) and load the macros on the \\documentclass line of `main`.
-    -> {"ids": [(file, line, nth)], "originals": {name: bytes}} (originals: the
-    unmarked text of every file changed, for the bundle's sources)."""
-    ids, originals = [], {}
+    -> {"ids": {N: (file, line, nth)}, "originals": {name: bytes}} (N: each mark's number,
+    mark_key; originals: the unmarked text of every file changed, for the bundle's sources)."""
+    ids, originals = {}, {}
+    numbers = file_numbers(names)
     for name in names:
         if not name.endswith(".tex"):
             continue
@@ -133,7 +158,7 @@ def instrument(src_dir, main, names):
             text = data.decode("utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        marked = mark_text(text, name, ids)
+        marked = mark_text(text, name, ids, numbers[name])
         if name == main:
             m = DOCUMENTCLASS.search(marked)
             if not m:
@@ -150,7 +175,7 @@ def instrument(src_dir, main, names):
         for name, data in originals.items():
             with open(os.path.join(src_dir, name), "wb") as handle:
                 handle.write(data)
-        ids, originals = [], {}
+        ids, originals = {}, {}
     return {"ids": ids, "originals": originals}
 
 
@@ -349,7 +374,7 @@ def known_words(pdf, pages):
 
 def read(path, ids, pdf):
     """Join `<job>.rdcite` (None or missing: no marks) with the PDF's `rdcm-K`
-    annotations for the citations `ids`. -> the marks, plus "unplaced": rows
+    annotations for the citations `ids` (instrument's). -> the marks, plus "unplaced": rows
     without an annotation (should be 0)."""
     marks, unplaced, rows = [], 0, []
     if path and os.path.isfile(path):
@@ -363,7 +388,7 @@ def read(path, ids, pdf):
                     size = float(parts[3])
                 except ValueError:
                     continue
-                if 0 <= n < len(ids):
+                if n in ids:
                     rows.append((n, k, page, size))
     rects = annotations(pdf, want=[k for _n, k, _page, _size in rows])
     for n, k, page, size in rows:

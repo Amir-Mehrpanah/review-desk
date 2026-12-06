@@ -10,7 +10,7 @@
     review-desk queue answer PROJECT THREAD [--quote TEXT [--place FILE:LINE[-END]]]
                                          post an answer as "Claude" (and put the comment on TEXT)
     review-desk queue commit PROJECT THREAD [-m MESSAGE]
-                                         commit only the changes on the comment's lines
+                                         commit only the changes on the comment's paragraphs
     review-desk angles add PROJECT UNIT "statement"
     review-desk angles choices PROJECT   what the reviewers chose
     review-desk angles status PROJECT UNIT...   choice and open comments per unit (for workflows)
@@ -293,25 +293,21 @@ def cmd_queue(args):
         print("posted as {} to {} ({} message(s) in the thread)".format(store.CLAUDE, thread["id"], len(thread["messages"])))
         return
     if args.action == "commit":
-        path, hunks, sha = _commit_at_comment(cfg, st, args)
-        print("committed {} ({} hunk(s) of {})".format(sha[:7], len(hunks), path))
-
-
-def _touches(hunk, first, last):
-    """Whether a hunk (diff.hunks: its new lines start..start+count-1; a deletion
-    sits before line `start`) is on lines first..last or at their edge."""
-    if hunk["count"]:
-        return hunk["start"] <= last and hunk["start"] + hunk["count"] - 1 >= first
-    return first <= hunk["start"] <= last + 1
+        path, pieces, sha, lines = _commit_at_comment(cfg, st, args)
+        print("committed {} ({} change(s) on {}:{})".format(sha[:7], len(pieces), path, lines))
 
 
 def _commit_at_comment(cfg, st, args):
-    """queue commit: the changes on the comment's lines, as its file reads now (the
-    hunks of the file against HEAD that touch those lines), become one commit on
-    the current branch (source.Source.commit: only those hunks are staged, the
-    working tree is not touched). It holds the lock the desk's Save and Commit
-    hold, so commits of sessions that run at once are made one after the other,
-    each with only its own hunks. -> (file, hunks, commit id)"""
+    """queue commit: the changes on the comment's units (its paragraphs with their
+    headings, markers and blank lines after them, diff.py), as its file reads
+    now (the anchor relocated), and nothing else, become one commit on the
+    current branch: diff.scoped, the file's hunks against HEAD (one per unit)
+    that lie on those units, each whole, with the HEAD lines it replaces. A
+    hunk reaching beyond them: nothing is committed and the error names its
+    lines. source.Source.commit stages only that and never touches the working
+    tree. It holds the lock the desk's Save and Commit hold, so commits of
+    sessions that run at once are made one after the other, each with only its
+    own units. -> (file, hunks, commit id, the committed lines as LINE or FIRST-LAST)"""
     target = st.thread(args.thread)["anchor"]
     if target.get("type") != "source":
         raise store.StoreError("commit: thread {} is not on source text".format(args.thread))
@@ -327,14 +323,19 @@ def _commit_at_comment(cfg, st, args):
         at, _ = anchor_mod.relocate(text, target, st.blob(target.get("base")) if target.get("base") else None)
         if at["status"] == "removed":
             raise store.StoreError("commit: the comment's text was deleted; nothing was committed")
-        hunks = [h for h in diff.hunks(src.show("HEAD", path), text) if _touches(h, at["line"], at["end_line"])]
-        if not hunks:
-            raise store.StoreError("commit: no change against HEAD on {}:{}-{}; nothing was committed".format(
-                path, at["line"], at["end_line"]))
-        lo = min(h["start"] for h in hunks)
-        hi = max(h["start"] + max(h["count"], 1) - 1 for h in hunks)
-        message = args.message or "Review desk: {}:{}".format(path, lo if hi <= lo else "{}-{}".format(lo, hi))
-        return path, hunks, src.commit(path, hunks, message)
+        try:
+            pieces, (first, last) = diff.scoped(src.show("HEAD", path), text, at["line"], at["end_line"])
+        except diff.Straddle as error:
+            raise store.StoreError("commit: in {}, {} (the comment's paragraphs); nothing was committed".format(
+                path, error))
+        if not pieces:
+            raise store.StoreError("commit: no change against HEAD on {}:{}-{} (the comment's paragraphs); "
+                                   "nothing was committed".format(path, first, last))
+        lo = min(h["start"] for h in pieces)
+        hi = max(h["start"] + max(h["count"], 1) - 1 for h in pieces)
+        lines = str(lo) if hi <= lo else "{}-{}".format(lo, hi)
+        message = args.message or "Review desk: {}:{}".format(path, lines)
+        return path, pieces, src.commit(path, pieces, message), lines
 
 
 def _stated_place(cfg, st, args):
@@ -504,8 +505,10 @@ def build_parser():
     p.add_argument("--to", metavar="HOST:DATA_DIR", help="send the bundle to another machine's data directory (rsync, ssh)")
     p.add_argument("--remote-command", help="the review-desk command on that machine (default: review-desk)")
     p.add_argument("--level", choices=bundle.LEVELS, default="normal",
-                   help="part: one pass up to the end of the top-level part holding the files changed since "
-                   "the last full build, the parts after it left out (LuaLaTeX); the full build when that cannot be exact")
+                   help="normal: the full build. part: one pass up to the end of the top-level part holding the "
+                   "files changed since the last full build, the parts after it left out (LuaLaTeX); the full build "
+                   "when that cannot be exact. alone: a preview, one pass of that part alone, its numbers, pages and "
+                   "references from the last full build (LuaLaTeX); part when it cannot be built alone")
     p.set_defaults(func=cmd_publish)
 
     p = sub.add_parser("warm", help="have the warm LuaLaTeX servers of a project's next builds ready, no build (the desk runs it)")
@@ -552,7 +555,8 @@ def build_parser():
     p.add_argument("--quote", help="answer: the commented text as it now reads, after your edit; the comment "
                                    "is put on it (it must occur exactly once on the comment's lines, or on --place)")
     p.add_argument("--place", metavar="FILE:LINE[-END]", help="answer, with --quote: where that text now is")
-    p.add_argument("-m", "--message", help="commit: the commit message (default: Review desk: FILE:LINES)")
+    p.add_argument("-m", "--message", help="commit: the commit message (default: Review desk: FILE:LINES, the "
+                                           "committed lines)")
     p.add_argument("--done", action="store_true", help="list: the answered requests")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_queue)

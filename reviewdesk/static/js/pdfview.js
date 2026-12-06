@@ -4,7 +4,7 @@
 // comment pins and Alt+click on a word. Coordinates handed in and out are PDF points from
 // the page's top-left corner, the same as the SyncTeX index.
 
-import { ICON } from './selcomment.js';   // the comment glyph, for the pins
+import { ICON, ICON_OUTLINE } from './selcomment.js';   // the comment glyph (outline: a draft), for the pins
 
 const V = '/static/vendor/pdfjs/';
 const FLASH_MS = 1400;   // a SyncTeX highlight shows, then fades out (see .hl in app.css)
@@ -200,7 +200,7 @@ export class PdfView {
     }
   }
 
-  // pins: [{id, page, x, y, resolved, label, line}]: the comment glyph at the editor's size,
+  // pins: [{id, page, x, y, resolved, draft, label, line}]: the comment glyph at the editor's size,
   // fixed on screen (app.css .pin). A source comment's pin (line) starts at x and is centred
   // vertically on y, the middle of its typeset line, so it sits on that line just after its
   // text; an older comment on a PDF spot has its tail on the spot (x, y).
@@ -213,12 +213,12 @@ export class PdfView {
       if (!page) continue;
       const el = document.createElement('button');
       el.type = 'button';
-      el.className = 'pin' + (pin.resolved ? ' resolved' : '') + (pin.active ? ' active' : '') + (pin.line ? ' on-line' : '');
+      el.className = 'pin' + (pin.resolved ? ' resolved' : '') + (pin.draft ? ' draft' : '') + (pin.active ? ' active' : '') + (pin.line ? ' on-line' : '');
       el.style.left = (pin.x * this.scale) + 'px';
       el.style.top = (pin.y * this.scale) + 'px';
       el.dataset.label = pin.label || 'Comment';   // shown on a held hover or focus (commentmarks.js)
       el.setAttribute('aria-label', el.dataset.label);
-      el.innerHTML = ICON;   // the comment glyph: blue, grey once resolved
+      el.innerHTML = pin.draft ? ICON_OUTLINE : ICON;   // the comment glyph: blue, grey once resolved; a draft's an outline
       el.dataset.thread = pin.id;
       el.addEventListener('click', (ev) => { ev.stopPropagation(); if (this.on.pin) this.on.pin(pin.id); });
       el.addEventListener('dblclick', (ev) => ev.stopPropagation());

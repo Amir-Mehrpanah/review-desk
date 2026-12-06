@@ -432,7 +432,7 @@ class Handler(BaseHTTPRequestHandler):
             if what == "compile" and not rest:
                 if post:
                     body = self.read_json() or {}
-                    # {"level": "figures"}: the compile level (bundle.LEVELS), default normal
+                    # {"level": "part"}: the compile level (bundle.LEVELS), default normal
                     build, started = self.app.builds.start(project, user, str(body.get("level") or "normal"))
                     return self.send_json(dict(self.app.builds.status(project), build=build, started=started))
                 if get:
@@ -530,8 +530,17 @@ class Handler(BaseHTTPRequestHandler):
                 st = self.app.store(project)
                 if post:
                     st.set_default_model(user.name, (self.read_json() or {}).get("default_model"))
-                return self.send_json({"default_model": st.default_model(user.name), "models": sorted(st.models)})
+                return self.send_json(dict({"default_model": st.default_model(user.name), "models": sorted(st.models)},
+                                           **self.engine_info(project)))
+            if post and what == "engine" and not rest:   # the project's LaTeX engine, for every viewer
+                self.app.builds.set_engine(project, str((self.read_json() or {}).get("engine") or ""))
+                return self.send_json(self.engine_info(project))
         raise HttpError(404 if get or post else 405, "not found")
+
+    def engine_info(self, project):
+        """{"engine": the project's build engine, None without a build, "engines": the choices}"""
+        engine = self.app.builds.can_build(project) and self.app.config.engine(project)
+        return {"engine": engine or None, "engines": list(config_mod.ENGINES)}
 
     def static(self, rest):
         if not rest or any(p.startswith(".") or "/" in p or "\\" in p for p in rest):
@@ -867,8 +876,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def comments(self, project, directory, manifest, rest, user):
         st = self.app.store(project)
+        if self.command != "POST" and len(rest) == 2 and rest[1] == "activity":
+            return self.send_json(st.activity(rest[0]))   # a working request's last steps: its Details
         if self.command != "POST":
-            threads = [t for t in st.threads() if t["status"] != "removed"]   # gone with their text
+            threads =[t for t in st.threads() if t["status"] != "removed"]   # gone with their text
+            threads += st.drafts(user.name)   # drafts: their author's only
             texts = {}
             for thread in threads:
                 target = thread["anchor"]
@@ -885,10 +897,11 @@ class Handler(BaseHTTPRequestHandler):
                         thread["at"] = st.place(thread, texts[name])
             threads = [t for t in threads if t["status"] != "removed"]
             # a source comment's exact place in the PDF: the build's mark at its start, when
-            # its anchor is still the range of the text that build compiled (commentmarks.py)
+            # its anchor is still the range of the text that build compiled (commentmarks.py);
+            # builds mark no drafts
             pins = commentmarks.load(os.path.join(directory, "commentmarks.json"))
             for thread in threads:
-                mark = commentmarks.mark_for(pins, thread)
+                mark = thread["status"] != "draft" and commentmarks.mark_for(pins, thread)
                 if mark:
                     thread["mark"] = mark
             requests = st.requests()
@@ -897,25 +910,43 @@ class Handler(BaseHTTPRequestHandler):
                     thread["request"] = requests[thread["id"]]
             return self.send_json(threads)
         body = self.read_json()
-        if not rest:
+        if not rest or rest == ["drafts"]:   # a new comment, or a new draft (store.add_draft)
             target = body.get("anchor")
             if isinstance(target, dict) and target.get("type") == "source":
                 target = self.source_anchor(project, directory, manifest, target)
             elif isinstance(target, dict) and target.get("type") == "pdf":
                 raise HttpError(400, "a comment made in the PDF is on its source words: select them (pdfwords)")
-            return self.send_json(st.add_thread(user.name, target, body.get("text"),
-                                                claude_chat=body.get("ask_claude") is True))
+            add = st.add_draft if rest else st.add_thread
+            return self.send_json(add(user.name, target, body.get("text"), claude_chat=body.get("ask_claude") is True))
+        if len(rest) == 2 and rest[1] in ("draft", "submit", "discard"):   # a draft, by its author
+            try:
+                if rest[1] == "discard":
+                    st.discard_draft(rest[0], user.name)
+                    return self.send_json({"discarded": rest[0]})
+                change = st.edit_draft if rest[1] == "draft" else st.submit_draft
+                return self.send_json(change(rest[0], user.name, body.get("text")))
+            except store.NotYours as error:
+                raise HttpError(403, str(error))
         if len(rest) == 2 and rest[1] == "reply":
             return self.send_json(st.reply(rest[0], user.name, body.get("text")))
         if len(rest) == 2 and rest[1] == "status":
             return self.send_json(st.set_status(rest[0], user.name, body.get("status")))
-        if len(rest) == 2 and rest[1] == "delete":   # a message, by its author
+        if len(rest) == 2 and rest[1] == "delete":   # a message, by its author; {"all": true}: the thread
             try:
+                if body.get("all") is True:
+                    return self.send_json(st.delete_thread(rest[0], user.name))
                 return self.send_json(st.delete_message(rest[0], user.name, str(body.get("message") or "")))
             except store.NotYours as error:
                 raise HttpError(403, str(error))
             except store.Busy as error:
                 raise HttpError(409, str(error))
+        if len(rest) == 2 and rest[1] == "stop":   # Stop: the thread's request, queued or working
+            try:
+                thread = st.stop(rest[0], user.name)   # out of the queue first: the session ends as stopped
+            except store.NothingPending as error:
+                raise HttpError(409, str(error))
+            agent_mod.stop(project, rest[0])   # its running session, if any: the process group killed
+            return self.send_json(thread)
         raise HttpError(404, "not found")
 
     def pdf_words(self, directory, manifest):

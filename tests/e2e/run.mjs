@@ -539,7 +539,87 @@ st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.arg
   await page.waitForFunction(() => (document.querySelector('#detail .request-step-text') || {}).textContent === 'Reading chapters/x.tex',
     null, { timeout: 15000 }).catch(() => {});
   check('request chip: a later step replaces the shown one without reload', await stepText() === 'Reading chapters/x.tex');
-
+  // the polls while Claude works (new steps; plan files written on disk, which reread the plan) keep the
+  // detail panel's scroll position, with the pointer resting on the chip
+  {
+    await page.evaluate(() => { const d = document.getElementById('detail'); d.style.flex = '0 0 140px';
+      const c = d.querySelector('.request-chip'); d.scrollTop += c.getBoundingClientRect().top - d.getBoundingClientRect().top - 40; });
+    const chipBox = await page.locator('#detail .request-chip').boundingBox();
+    await page.mouse.move(chipBox.x + 10, chipBox.y + chipBox.height / 2);
+    const scrollOf = () => page.evaluate(() => document.getElementById('detail').scrollTop);
+    const top = await scrollOf();
+    const planFile = path.join(path.dirname(args.data), path.basename(args.data) + '-plans', args.project, plan.node + '.md');
+    const planText = fs.existsSync(planFile) ? fs.readFileSync(planFile, 'utf8') : null;
+    const moved = [];
+    for (const [i, text] of ['Search the related work', 'Edit sections/related.tex'].entries()) {
+      step(text);
+      if (planText && /^note: .*$/m.test(planText)) fs.writeFileSync(planFile, planText.replace(/^note: .*$/m, `note: e2e scroll check ${i}`));
+      await page.waitForFunction((x) => (document.querySelector('#detail .request-step-text') || {}).textContent === x, text, { timeout: 15000 }).catch(() => {});
+      await page.waitForTimeout(4500);   // a further poll, and the plan read again
+      moved.push(await scrollOf());
+    }
+    const planReread = await page.evaluate((id) => /e2e scroll check 1/.test((window.reviewDesk.S.plan.nodes[id] || {}).note || ''), plan.node);
+    if (planText !== null) fs.writeFileSync(planFile, planText);
+    check('request chip: polls with a changing step and plan files changed on disk keep the detail panel\'s scroll position (pointer on the chip)',
+      top > 0 && moved.every((y) => y === top) && await stepText() === 'Edit sections/related.tex' && (planText === null || planReread),
+      JSON.stringify({ top, moved, planReread }));
+    await page.evaluate(() => { document.getElementById('detail').style.flex = ''; });
+  }
+  // Details: the session's recent steps, newest first with their times, fetched while open; a new step
+  // joins the list in place (the thread not redrawn, the scroll kept); Hide details closes it
+  {
+    const chipSel = `#detail .thread[data-thread="${mine.id}"] > .request-chip`;
+    // the plan file put back above is read again first (a plan change redraws the panel, as it should)
+    await page.waitForFunction((id) => !/e2e scroll check/.test((window.reviewDesk.S.plan.nodes[id] || {}).note || ''),
+      plan.node, { timeout: 15000 }).catch(() => {});
+    await page.click(`${chipSel} .request-details`);
+    await page.waitForSelector(`${chipSel} .request-activity li`, { timeout: 10000 }).catch(() => {});
+    const items = () => page.evaluate((sel) => [...document.querySelectorAll(`${sel} .request-activity li`)].map((li) =>
+      [li.textContent.includes('Invalid Date') ? 'Invalid Date' : li.querySelector('span').textContent,
+        !!(li.querySelector('time') && li.querySelector('time').getAttribute('datetime')) && !isNaN(new Date(li.querySelector('time').textContent.length ? li.querySelector('time').getAttribute('datetime') : ''))]), chipSel);
+    const opened = await items();
+    const expanded = await page.getAttribute(`${chipSel} .request-details`, 'aria-expanded').catch(() => null);
+    await page.evaluate(() => { const d = document.getElementById('detail'); d.style.flex = '0 0 140px';
+      const c = d.querySelector('.request-chip'); d.scrollTop += c.getBoundingClientRect().top - d.getBoundingClientRect().top - 40;
+      d.querySelector('.thread').dataset.e2eKept = '1'; });
+    const scrollOf = () => page.evaluate(() => document.getElementById('detail').scrollTop);
+    const top = await scrollOf();
+    step('Check the citation');
+    await page.waitForFunction((sel) => { const li = document.querySelector(`${sel} .request-activity li span`);
+      return li && li.textContent === 'Check the citation'; }, chipSel, { timeout: 15000 }).catch(() => {});
+    const after = { list: await items(), top: await scrollOf(), stepLines: await page.locator(`${chipSel} .request-step`).count(),
+      kept: await page.evaluate(() => (document.querySelector('#detail .thread') || { dataset: {} }).dataset.e2eKept === '1') };
+    await page.click(`${chipSel} .request-details`);
+    const closed = { lists: await page.locator(`${chipSel} .request-activity`).count(),
+      expanded: await page.getAttribute(`${chipSel} .request-details`, 'aria-expanded').catch(() => null),
+      label: await page.textContent(`${chipSel} .request-details`).catch(() => ''), step: await stepText() };
+    await page.evaluate(() => { document.getElementById('detail').style.flex = ''; });
+    // a reply it cannot read (an older server answers the activity URL with the thread list) draws no time it cannot parse
+    const odd = await page.evaluate(async (id) => {
+      const real = window.fetch;
+      window.fetch = async (url, o) => String(url).endsWith(`/comments/${id}/activity`)
+        ? new Response(JSON.stringify([{ id: 'x', messages: [] }, { time: 'soon', text: 'Odd step' }, { time: 1796552718, text: 'Epoch step' }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }) : real(url, o);
+      try {
+        const sel = `#detail .thread[data-thread="${id}"] > .request-chip`;
+        document.querySelector(`${sel} .request-details`).click();
+        for (let i = 0; i < 100 && !document.querySelector(`${sel} .request-activity li`); i++) await new Promise((r) => setTimeout(r, 50));
+        const list = document.querySelector(`${sel} .request-activity`);
+        const out = { text: list ? list.textContent : '', items: list ? list.querySelectorAll('li').length : 0, times: list ? list.querySelectorAll('time').length : -1 };
+        document.querySelector(`${sel} .request-details`).click();
+        return out;
+      } finally { window.fetch = real; }
+    }, mine.id);
+    const want = ['Edit sections/related.tex', 'Search the related work', 'Reading chapters/x.tex', 'List the chapter files'];
+    check('request chip: Details lists the session\'s steps newest first with their times; a new step joins the list without redrawing the thread (scroll kept); while open, the one-line step gives way to the list (its newest step in full); Hide details closes it and brings the line back',
+      expanded === 'true' && JSON.stringify(opened.map((x) => x[0])) === JSON.stringify(want) && opened.every((x) => x[1]) &&
+      JSON.stringify(after.list.map((x) => x[0])) === JSON.stringify(['Check the citation', ...want]) &&
+      top > 0 && after.top === top && after.kept && after.stepLines === 0 &&
+      closed.lists === 0 && closed.expanded === 'false' && closed.label === 'Details' && closed.step === 'Check the citation' &&
+      !after.list.some((x) => /Invalid Date/.test(x[0])) &&
+      odd.items === 2 && odd.times === 0 && !/Invalid Date/.test(odd.text) && odd.text.includes('Odd step'),
+      JSON.stringify({ expanded, opened, top, after, closed, odd }));
+  }
   // -- answer from the CLI as Claude while a reply is being typed; leaving the box, the page shows it --
   const replyBox = `#detail .thread[data-thread="${mine.id}"] textarea`;
   await page.click(replyBox);
@@ -688,6 +768,57 @@ st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.arg
   await page.click(`#detail .thread[data-thread="${mine.id}"] button:has-text("Reopen")`);
   await page.waitForSelector(cmtSel, { timeout: 5000 }).catch(() => {});
   await page.mouse.move(2, 2);
+
+  // -- Stop on the chip: a new request on the thread, claimed with a step; Stop asks first, in the chip
+  // (Cancel keeps the request; a new step keeps the question open); Stop takes the request out of the
+  // queue, the chip goes and the thread says so; stopping it again is a 409 --
+  {
+    execFileSync('python3', ['-c', `import sys; sys.path.insert(0, sys.argv[1])
+from reviewdesk import store
+store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude one more look")`,
+      path.resolve(here, '..', '..'), args.data, args.project, mine.id, args.user]);
+    execFileSync(cli, ['--data', args.data, 'queue', 'claim', args.project, mine.id, 'looking again']);
+    step('Read the plan again');
+    const chipSel = `#detail .thread[data-thread="${mine.id}"] > .request-chip`;
+    await page.waitForSelector(`${chipSel}.working .request-step`, { timeout: 15000 }).catch(() => {});
+    // Stop: at the end of the "Claude is working…" line (the step below it), red (--err)
+    const look = await page.evaluate((sel) => {
+      const chip = document.querySelector(sel), stop = chip.querySelector('.request-stop'), label = chip.querySelector('.request-line > span:not(.spinner)');
+      const probe = document.createElement('span'); probe.style.color = 'var(--err)'; document.body.append(probe);
+      const err = getComputedStyle(probe).color; probe.remove();
+      const s = stop.getBoundingClientRect(), l = label.getBoundingClientRect(), c = chip.getBoundingClientRect(), st = chip.querySelector('.request-step').getBoundingClientRect();
+      const d = chip.querySelector('.request-details').getBoundingClientRect();
+      return { label: label.textContent, sameLine: Math.abs((s.top + s.bottom) / 2 - (l.top + l.bottom) / 2) < 4, atEnd: c.right - s.right < 16,
+        detailsBefore: Math.abs((d.top + d.bottom) / 2 - (s.top + s.bottom) / 2) < 4 && d.right <= s.left,
+        stepBelow: st.top >= s.bottom - 2, red: getComputedStyle(stop).color === err && getComputedStyle(stop).borderTopColor === err };
+    }, chipSel);
+    check('request chip: Stop sits at the end of the "Claude is working…" line, Details just before it, the step below, and Stop is red',
+      look.label === 'Claude is working…' && look.sameLine && look.atEnd && look.detailsBefore && look.stepBelow && look.red, JSON.stringify(look));
+    await page.click(`${chipSel} .request-stop`);
+    const question = await page.textContent(`${chipSel} .request-confirm`).catch(() => '');
+    await page.click(`${chipSel} .request-confirm button.quiet`);
+    const kept = { working: await page.locator(`${chipSel}.working`).count(), asking: await page.locator(`${chipSel} .request-confirm`).count(),
+      stop: await page.isVisible(`${chipSel} .request-stop`) };
+    await page.click(`${chipSel} .request-stop`);
+    step('Write the answer');
+    await page.waitForFunction((x) => (document.querySelector('#detail .request-step-text') || {}).textContent === x, 'Write the answer', { timeout: 15000 }).catch(() => {});
+    const askingAfterStep = await page.locator(`${chipSel} .request-confirm`).count();
+    await page.click(`${chipSel} .request-confirm button.danger`);
+    const lastText = (id) => { const t = [...document.querySelectorAll(`#detail .thread[data-thread="${id}"] .msg-text`)].pop(); return t ? t.textContent : ''; };
+    await page.waitForFunction((id) => { const t = [...document.querySelectorAll(`#detail .thread[data-thread="${id}"] .msg-text`)].pop();
+      return !!t && t.textContent.startsWith('Stopped by'); }, mine.id, { timeout: 15000 }).catch(() => {});
+    const note = await page.evaluate(lastText, mine.id);
+    const chips = await page.locator(chipSel).count();
+    expect409 = true;   // the second stop
+    const again = await page.evaluate(async (id) => (await fetch(`/api/p/${window.reviewDesk.S.project}/comments/${id}/stop`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, mine.id);
+    expect409 = false;
+    const pending = JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString()).filter((e) => e.thread === mine.id);
+    check('request chip: Stop asks in the chip (Cancel keeps it working, a new step keeps the question); Stop removes the chip, the thread says "Stopped by NAME." and a second stop is a 409',
+      question.startsWith('Stop Claude?') && kept.working === 1 && kept.asking === 0 && kept.stop && askingAfterStep === 1 &&
+      chips === 0 && note.startsWith(`Stopped by ${args.user}.`) && again === 409 && pending.length === 0,
+      JSON.stringify({ question, kept, askingAfterStep, chips, note, again, pending: pending.length }));
+  }
 
   // -- Alt+click on a word in the PDF: a comment on that source word; none away from the text --
   if (plan.select) {
@@ -1308,6 +1439,123 @@ st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.arg
     (await page.locator(`.thread-row[data-id="${mine.id}"] .chip.request`).count()) === 0 &&
     (await page.locator('.thread-row .chip.request.queued').count()) >= 1);
 
+  // -- drafts: a composer left with text becomes an outline draft at its anchor; an empty one makes none --
+  {
+    const lineWithText = (from) => page.evaluate((from) => { const { cm } = window.reviewDesk; let l = from;
+      while (l < cm.lineCount() - 1 && cm.getLine(l).trim().length < 8) l++; return l; }, from);
+    const selectLine = (l) => page.evaluate((l) => { const { cm } = window.reviewDesk; cm.focus();
+      cm.setSelection({ line: l, ch: 0 }, { line: l, ch: cm.getLine(l).length }); }, l);
+    const queued = (id) => JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString()).filter((e) => e.thread === id);
+    const draftLine = await lineWithText(plan.clickLine);   // the line after the comment's (0-based: plan.clickLine + 1)
+    const elsewhere = await lineWithText(0);
+    const counted = await page.textContent('#count-comments');
+    await selectLine(draftLine);
+    await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
+    await page.click('.sel-comment');
+    await page.keyboard.type('@claude a half-written draft');
+    await selectLine(elsewhere);   // a selection elsewhere: the box is left
+    await page.waitForSelector('.thread-row.draft', { timeout: 8000 }).catch(() => {});
+    await page.waitForSelector('.CodeMirror .rd-cmt-icon.draft', { timeout: 8000 }).catch(() => {});
+    const made = await page.evaluate(() => {
+      const { S } = window.reviewDesk, t = S.threads.find((x) => x.status === 'draft');
+      const icon = document.querySelector('.CodeMirror .rd-cmt-icon.draft'), row = document.querySelector('.thread-row.draft');
+      const glyph = (x) => x && [...x.querySelectorAll('svg path')].map((p) => p.getAttribute('d')).join('|');
+      const pin = t && document.querySelector(`.pin.draft[data-thread="${t.id}"]`);
+      return t && { id: t.id, at: t.at && t.at.line, icon: !!icon && icon.dataset.thread === t.id, label: icon && icon.getAttribute('aria-label'),
+        outline: !!icon && icon.querySelector('svg path').getAttribute('fill') === 'none',
+        sameShape: !!icon && glyph(icon).split('|')[0] === glyph(document.querySelector('.sel-comment')).split('|')[0],
+        size: icon && [icon.offsetWidth, icon.offsetHeight], openOnly: document.getElementById('open-only').checked,
+        chip: row && row.querySelector('.chip.draft') && row.querySelector('.chip.draft').textContent,
+        rowIcon: !!(row && row.querySelector('.draft-icon svg')), rowButtons: row && [...row.querySelectorAll('.row-act')].map((b) => b.title),
+        pin: pin ? pin.getAttribute('aria-label') : null };
+    });
+    check('drafts: a composer left with text (a selection elsewhere) becomes a draft: an outline comment glyph at its text in the editor (same shape and size, "Draft comment") and a Draft row with the outline glyph, Delete only, kept by "open only"',
+      !!made && made.at === draftLine + 1 && made.icon && made.label === 'Draft comment' && made.outline && made.sameShape &&
+      made.size[0] === 13 && made.openOnly && made.chip === 'Draft' && made.rowIcon && JSON.stringify(made.rowButtons) === '["Delete draft"]',
+      JSON.stringify(made));
+    check('drafts: a draft is not counted, its PDF pin is the outline "Draft comment", and its @claude is not queued',
+      !!made && await page.textContent('#count-comments') === counted && /^Draft comment/.test(made.pin || '') && queued(made.id).length === 0,
+      JSON.stringify([counted, made && made.pin, made && queued(made.id)]));
+    // reopened from the editor glyph: the composer with its text; then from the list row
+    await page.evaluate(() => { window.reviewDesk.S.selected = null; window.reviewDesk.cm.setCursor({ line: 0, ch: 0 }); });
+    await page.click('.CodeMirror .rd-cmt-icon.draft');
+    await page.waitForSelector('#detail textarea[data-draft]', { timeout: 3000 }).catch(() => {});
+    const fromIcon = await page.inputValue('#detail textarea[data-draft]').catch(() => '');
+    await page.evaluate(() => { window.reviewDesk.S.selected = null; });
+    await page.click('.thread-row.draft');
+    await page.waitForSelector('#detail textarea[data-draft]', { timeout: 3000 }).catch(() => {});
+    const fromRow = await page.inputValue('#detail textarea[data-draft]').catch(() => '');
+    check('drafts: a click on the draft glyph or on its row reopens the composer at its anchor with its text',
+      fromIcon === '@claude a half-written draft' && fromRow === fromIcon && (await page.textContent('#detail h2')).includes('Draft'),
+      JSON.stringify([fromIcon, fromRow]));
+    // finished and posted: an ordinary comment (queued for Claude now), the draft gone
+    await page.click('#detail textarea[data-draft]');
+    await page.keyboard.press('End');
+    await page.keyboard.type(', now finished.');
+    await page.click('#detail form.composer button[type=submit]');
+    await page.waitForSelector(`#detail .thread[data-thread="${made && made.id}"]`, { timeout: 5000 }).catch(() => {});
+    const posted = await page.evaluate((id) => { const { S } = window.reviewDesk, t = S.threads.find((x) => x.id === id);
+      return { status: t && t.status, text: t && t.messages[0].text, drafts: S.threads.filter((x) => x.status === 'draft').length,
+        rows: document.querySelectorAll('.thread-row.draft').length, icons: document.querySelectorAll('.CodeMirror .rd-cmt-icon.draft').length,
+        mark: document.querySelectorAll(`.CodeMirror .rd-cmt[data-thread="${id}"]`).length };
+    }, made && made.id);
+    check('drafts: posting it makes an ordinary comment (its @claude queued now), the draft, its row and glyph gone',
+      posted.status === 'open' && posted.text === '@claude a half-written draft, now finished.' && posted.drafts === 0 && posted.rows === 0 &&
+      posted.icons === 0 && posted.mark >= 1 && !!made && queued(made.id).length === 1, JSON.stringify(posted));
+    // an empty composer left makes no draft
+    await selectLine(elsewhere);
+    await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
+    await page.click('.sel-comment');
+    await page.keyboard.type('x');
+    await page.keyboard.press('Backspace');
+    await selectLine(draftLine);
+    await page.waitForTimeout(1500);
+    check('drafts: a composer left empty makes no draft',
+      await page.evaluate(() => !window.reviewDesk.S.threads.some((x) => x.status === 'draft') && !document.querySelector('.thread-row.draft')));
+    // -- comments list: Resolve, Reopen and Delete on the row, without opening the thread --
+    const id = made && made.id, rowSel = `.thread-row[data-id="${id}"]`;
+    await page.evaluate(() => { window.reviewDesk.S.selected = null; const o = document.getElementById('open-only'); o.checked = false; o.dispatchEvent(new Event('change')); });
+    const notOpened = () => page.evaluate(() => window.reviewDesk.S.selected === null);
+    await page.click(`${rowSel} .row-resolve`);
+    await page.waitForSelector(`${rowSel} .row-reopen`, { timeout: 5000 }).catch(() => {});
+    const resolved = [await page.evaluate((id) => window.reviewDesk.S.threads.find((x) => x.id === id).status, id), await notOpened()];
+    await page.focus(`${rowSel} .row-reopen`);
+    await page.keyboard.press('Enter');
+    await page.waitForSelector(`${rowSel} .row-resolve`, { timeout: 5000 }).catch(() => {});
+    const reopened = [await page.evaluate((id) => window.reviewDesk.S.threads.find((x) => x.id === id).status, id), await notOpened()];
+    check('comments list: Resolve and Reopen on a row (mouse and keyboard) change the thread\'s status without opening it',
+      resolved[0] === 'resolved' && resolved[1] && reopened[0] === 'open' && reopened[1], JSON.stringify([resolved, reopened]));
+    await page.click(`${rowSel} .row-delete`);
+    const asked = await page.evaluate((sel) => { const c = document.querySelector(`${sel} .row-confirm`);
+      return c && { text: c.textContent, focus: document.activeElement === c.querySelector('button.danger') }; }, rowSel);
+    await page.keyboard.press('Escape');
+    const kept = await page.evaluate((sel) => !!document.querySelector(sel) && !document.querySelector(`${sel} .row-confirm`), rowSel);
+    await page.click(`${rowSel} .row-delete`);
+    await page.click(`${rowSel} .row-confirm button.danger`);
+    await page.waitForFunction((id) => !window.reviewDesk.S.threads.some((x) => x.id === id), id, { timeout: 5000 }).catch(() => {});
+    const gone = await page.evaluate((id) => !window.reviewDesk.S.threads.some((x) => x.id === id), id);
+    check('comments list: Delete on a row asks in the row (Esc keeps it), then deletes the thread and its request without opening it',
+      !!asked && /Delete this comment/.test(asked.text) && asked.focus && kept && gone && await notOpened() && queued(id).length === 0,
+      JSON.stringify([asked, kept, gone]));
+    // a draft's row: Delete only, which deletes the draft
+    await selectLine(draftLine);
+    await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
+    await page.click('.sel-comment');
+    await page.keyboard.type('a draft to delete');
+    await selectLine(elsewhere);
+    await page.waitForSelector('.thread-row.draft', { timeout: 8000 }).catch(() => {});
+    const draftMade = await page.evaluate(() => window.reviewDesk.S.threads.filter((x) => x.status === 'draft').length);
+    await page.evaluate(() => { window.reviewDesk.S.selected = null; });
+    await page.click('.thread-row.draft .row-delete');
+    await page.click('.thread-row.draft .row-confirm button.danger');
+    await page.waitForFunction(() => !window.reviewDesk.S.threads.some((x) => x.status === 'draft'), null, { timeout: 5000 }).catch(() => {});
+    const draftGone = await page.evaluate(() => ({ drafts: window.reviewDesk.S.threads.filter((x) => x.status === 'draft').length,
+      icons: document.querySelectorAll('.rd-cmt-icon.draft').length, selected: window.reviewDesk.S.selected }));
+    check('comments list: a draft\'s row Delete deletes the draft (its glyph too) without opening it',
+      draftGone.drafts === 0 && draftGone.icons === 0 && draftGone.selected === null, JSON.stringify([draftMade, draftGone]));
+    await page.evaluate(() => { const o = document.getElementById('open-only'); o.checked = true; o.dispatchEvent(new Event('change')); });
+  }
+
   // -- hitl item comment --------------------------------------------------------
   await page.click('.tabs button[data-tab=hitl]');
   await page.click(`.hitl-row[data-id="${plan.hitl}"]`);
@@ -1927,10 +2175,10 @@ st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.arg
       atMark.line && atMark.text && atMark.text.inside && atMark.built && atMark.built.off === 0 && atMark.built.ends, JSON.stringify(atMark));
     await shot('9-compiled');
 
-    // compile level (settings): Full, or Edited part only (onlypart.py: LuaLaTeX only, so the
-    // example paper, a pdflatex project, compiles in full, with the reason), each labelled with
-    // its last build's seconds here (compile.py durations); then the example as a LuaLaTeX
-    // project, its last part starting on a page of its own, for a real part build; then back
+    // compile level (settings): Full, Edited part only or Edited part alone (onlypart.py: LuaLaTeX
+    // only, so the example paper, a pdflatex project, compiles in full, with the reason), each
+    // option only its name; then the example as a LuaLaTeX project, its last part starting on a
+    // page of its own, for a real part build and a build of the part alone; then back
     const normal = await page.evaluate(() => ({ bundle: window.reviewDesk.S.manifest.bundle_id, pages: window.reviewDesk.S.manifest.pdf.pages }));
     const compileAt = async (level) => {
       await inSettings(() => page.selectOption('#compile-level', level));
@@ -1959,25 +2207,34 @@ st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.arg
     // the printed number of the page that holds `words` (the plain page style: the page's last line)
     const printed = (r, words) => { const t = r.pageTexts.find((x) => x.includes(words)); return t ? t.trim().split('\n').pop().trim() : null; };
     const opts = await page.evaluate(() => [...document.querySelectorAll('#compile-level option')].map((o) => ({ value: o.value, hidden: o.hidden, disabled: o.disabled, title: o.title, text: o.textContent })));
-    check('compile level: a dropdown in the settings, Full with the seconds of its last build here, Edited part only with none yet; no Compile chapter button',
-      !(await page.$eval('#compile-level-label', (el) => el.hidden)) && opts.map((o) => o.value).join() === 'normal,part' &&
-      opts.every((o) => !o.hidden && !o.disabled) && /^Full \(last [\d.]+ s\)$/.test(opts[0].text) && opts[1].text === 'Edited part only' &&
-      opts[1].title.includes('changed since the last full compile') && !(await page.$('#compile-chapter')) && !(await page.$('#fast-compile')), JSON.stringify(opts));
-    const pdfl = await compileAt('part');
-    check('edited part only on a pdflatex project: the full compile instead, the reason in the status and the build log, the whole document',
-      pdfl.stored === 'part' && pdfl.build.level === 'part' && /needs LuaLaTeX, not pdflatex/.test(pdfl.build.full_build) &&
-      pdfl.shown.build.level === 'normal' && pdfl.shown.title.includes('Full compile instead of the edited part only: the edited-part build needs LuaLaTeX') &&
-      pdfl.dialog.includes('full compile instead of the edited part only') && pdfl.text.includes('Two older works') &&
-      pdfl.shown.pages === normal.pages && pdfl.shown.header === '' && /^Full \(last [\d.]+ s\)$/.test(pdfl.shown.options[0]) &&
-      pdfl.shown.options[1] === 'Edited part only',
-      JSON.stringify({ build: pdfl.build, shown: pdfl.shown, dialog: pdfl.dialog }));
-    // the example as a LuaLaTeX project (the build config, read by each build) whose last part
-    // starts on a page of its own (same line count, so the plan's lines stay)
-    const conf = JSON.parse(fs.readFileSync(args.config, 'utf8'));
-    const setEngine = (engine) => { conf.projects[args.project].build.engine = engine; fs.writeFileSync(args.config, JSON.stringify(conf, null, 1)); };
+    check('compile level: a dropdown in the settings, Full, Edited part only and Edited part alone (preview), each only its name, the Edited part levels hidden on a pdflatex project; no Compile chapter button',
+      !(await page.$eval('#compile-level-label', (el) => el.hidden)) && opts.map((o) => o.value).join() === 'normal,part,alone' &&
+      opts.map((o) => o.hidden).join() === 'false,true,true' && opts.every((o) => !o.disabled) && opts[0].text === 'Full' && opts[1].text === 'Edited part only' &&
+      opts[2].text === 'Edited part alone (preview)' &&
+      opts[1].title.includes('changed since the last full compile') && opts[2].title.startsWith('A preview') && !(await page.$('#compile-chapter')) && !(await page.$('#fast-compile')), JSON.stringify(opts));
+    // the LaTeX engine (settings): the project's, written into the desk's config file by the
+    // server (config.set_engine) and read by each build; the Edited part levels with LuaLaTeX only
     const relatedFile = path.join(args.source, args.prefix, 'sections', 'related.tex'), introFile = path.join(args.source, args.prefix, 'sections', 'intro.tex');
     const relatedText = fs.readFileSync(relatedFile, 'utf8'), introText = fs.readFileSync(introFile, 'utf8');
-    setEngine('lualatex');
+    const fileEngine = () => JSON.parse(fs.readFileSync(args.config, 'utf8')).projects[args.project].build.engine;
+    const engineShown = () => page.evaluate(() => ({ engine: document.getElementById('engine').value, label: !document.getElementById('engine-label').hidden,
+      names: [...document.querySelectorAll('#engine option')].map((o) => o.textContent).join(),
+      hidden: [...document.querySelectorAll('#compile-level option')].filter((o) => o.hidden).map((o) => o.value).join() }));
+    const setEngine = (engine) => inSettings(async () => {
+      await page.selectOption('#engine', engine);
+      await page.waitForFunction((e) => window.reviewDesk.S.engine === e, engine, { timeout: 10000 });
+    });
+    const pdfEngine = await engineShown();
+    await setEngine('lualatex');
+    const luaEngine = await engineShown();
+    await page.reload();
+    await page.waitForFunction(() => window.reviewDesk && window.reviewDesk.S.manifest && window.reviewDesk.S.engine, null, { timeout: 30000 });
+    const reloadedEngine = await engineShown();
+    check('LaTeX engine: the settings show the project\'s engine; choosing LuaLaTeX writes it into the config, shows the Edited part levels and survives a reload',
+      pdfEngine.label && pdfEngine.engine === 'pdflatex' && pdfEngine.names === 'pdfLaTeX,XeLaTeX,LuaLaTeX' && pdfEngine.hidden === 'part,alone' &&
+      luaEngine.engine === 'lualatex' && luaEngine.hidden === '' && fileEngine() === 'lualatex' &&
+      reloadedEngine.engine === 'lualatex' && reloadedEngine.hidden === '', JSON.stringify({ pdfEngine, luaEngine, reloadedEngine, file: fileEngine() }));
+    // the example whose last part starts on a page of its own (same line count, so the plan's lines stay)
     fs.writeFileSync(relatedFile, relatedText.replace('\\section{Older works}', '\\clearpage\\section{Older works}'));
     const first = await compileAt('part');
     check('edited part only after a pdflatex build: the full compile instead (no part records yet), now with LuaLaTeX',
@@ -1988,14 +2245,25 @@ st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.arg
     const part = await compileAt('part');
     // sections/related is the last part, its last page shared with the bibliography: nothing is
     // left out, and the .aux lines written after it are the full compile's (onlypart.check)
-    check('edited part only: one pass up to the end of the edited part (sections/related) with the full compile\'s section and page numbers; the parts before it as in the full compile, SyncTeX on the partial PDF; the level and its seconds shown',
+    check('edited part only: one pass up to the end of the edited part (sections/related) with the full compile\'s section and page numbers; the parts before it as in the full compile, SyncTeX on the partial PDF; the level shown, the options only their names',
       part.build.level === 'part' && !part.build.full_build && part.shown.build.level === 'part' && part.shown.build.part === 'sections/related' &&
       part.shown.build.passes === 1 && part.text.includes('set the whole scene') && part.text.includes('Introduction') &&
       /3\s+Older works/.test(part.text) && printed(part, 'set the whole scene') === printed(first, 'set the scene') &&
       part.shown.pages === first.shown.pages && part.shown.related === first.shown.related && part.shown.related !== null && part.shown.intro === first.shown.intro && part.bib > 0 && part.bib === first.bib &&
       part.shown.label.includes('only sections/related') && /edited part only/.test(part.shown.header) && part.dialog.includes('not the final PDF') &&
-      /^Edited part only \(last [\d.]+ s\)$/.test(part.shown.options[1]) && /^Full \(last [\d.]+ s\)$/.test(part.shown.options[0]),
+      part.shown.options.join() === 'Full,Edited part only,Edited part alone (preview)',
       JSON.stringify({ build: part.build, shown: part.shown, first: first.shown, dialog: part.dialog, bib: [part.bib, first.bib], page: printed(part, 'set the whole scene'), full: printed(first, 'set the scene') }));
+    const alone = await compileAt('alone');
+    // the part alone: its pages only (no introduction before it, no bibliography after it), with the
+    // full compile's section and page numbers; a preview
+    check('edited part alone: a preview of the edited part (sections/related) without the parts around it, the full compile\'s section and page numbers, said in the status, the header and the dialog',
+      alone.build.level === 'alone' && !alone.build.full_build && !alone.build.part_build && alone.shown.build.level === 'alone' &&
+      alone.shown.build.part === 'sections/related' && alone.shown.build.passes === 1 && alone.text.includes('set the whole scene') &&
+      !alone.text.includes('Introduction') && /3\s+Older works/.test(alone.text) && alone.shown.pages < first.shown.pages &&
+      printed(alone, 'set the whole scene') === printed(first, 'set the scene') &&
+      alone.shown.label.includes('preview of sections/related alone') && alone.shown.header === 'edited part alone, a preview' &&
+      alone.dialog.includes('not the final PDF') && alone.shown.options[2] === 'Edited part alone (preview)',
+      JSON.stringify({ build: alone.build, shown: alone.shown, dialog: alone.dialog, page: printed(alone, 'set the whole scene') }));
     fs.writeFileSync(introFile, introText.replace('This is the first', 'This is the very first'));
     const two = await compileAt('part');
     check('edited part only, edits in two parts: the full compile instead, the reason shown',
@@ -2004,11 +2272,13 @@ st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.arg
       two.shown.title.includes('the edited files are in 2 top-level parts'), JSON.stringify({ build: two.build, shown: two.shown }));
     fs.writeFileSync(relatedFile, relatedText);
     fs.writeFileSync(introFile, introText);
-    setEngine('pdflatex');
+    await setEngine('pdflatex');
     const back = await compileAt('normal');
     check('compile level back to full: the whole document again, nothing about the level in the header',
       back.stored === 'normal' && back.shown.build.level === 'normal' && back.text.includes('Two older works') &&
-      back.shown.pages === normal.pages && back.shown.header === '', JSON.stringify({ stored: back.stored, shown: back.shown }));
+      back.shown.pages === normal.pages && back.shown.header === '' && fileEngine() === 'pdflatex' &&
+      (await engineShown()).hidden === 'part,alone' && /compiled with pdfLaTeX in/.test(await page.textContent('#bundle-facts')),
+      JSON.stringify({ stored: back.stored, shown: back.shown, file: fileEngine() }));
   }
 
   // commit: a hunk committed from the editor's change view into the source repository
@@ -2084,6 +2354,79 @@ st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.arg
       restored.said === `Discarded the change at line 1 of ${plan.otherFile}` && onDisk() === headText &&
       restored.text === headText && !restored.dirty && !restored.mark &&
       !srcGit('status', '--porcelain', '--', `examples/paper/${plan.otherFile}`), JSON.stringify({ ...restored, text: restored.text.slice(0, 60) }));
+
+    // one change per paragraph: a new paragraph written before an edited one is one hunk of
+    // git's diff; the gutter shows two marks and a click opens only that paragraph's change.
+    // In a page of its own (a fresh login, on the host name localhost), edited while that page may
+    // still be loading: what it says meanwhile (Saved) stays on the message line
+    const ctxq = await browser.newContext({ viewport: { width: 1680, height: 1000 } });
+    const q = await ctxq.newPage();
+    q.on('pageerror', (e) => errors.push(String(e)));
+    await q.goto(args.base.replace('//127.0.0.1:', '//localhost:') + '/?project=' + args.project);
+    await q.waitForSelector('#login:not([hidden])');
+    await q.fill('#login-name', args.user);
+    await q.click('#login-form button[type=submit]');
+    await q.waitForSelector('.plan-row');
+    await q.evaluate((f) => window.reviewDesk.openFile(f), plan.otherFile);
+    await q.waitForFunction((f) => window.reviewDesk.S.current === f, plan.otherFile);
+    const lineOf = (text) => q.evaluate((t) => {
+      const { cm } = window.reviewDesk; let n = -1;
+      cm.eachLine((l) => { if (n < 0 && l.text.includes(t)) n = cm.getLineNumber(l); });
+      return n;
+    }, text);
+    await q.evaluate(() => { document.getElementById('message').textContent = ''; const { cm } = window.reviewDesk;
+      cm.replaceRange('\nFirst e2e paragraph.\n\nSecond e2e paragraph, its first line,\nand its second line.\n', { line: cm.lastLine(), ch: cm.getLine(cm.lastLine()).length }); cm.focus(); });
+    await q.keyboard.press('Control+s');
+    await q.waitForFunction(() => /Saved .* to the working tree/.test(document.getElementById('message').textContent));
+    srcGit('commit', '-q', '-m', 'E2E: two paragraphs', '--', `examples/paper/${plan.otherFile}`);
+    await q.waitForFunction(() => !document.querySelector('.CodeMirror .rd-diff-mark'), null, { timeout: 10000 }).catch(() => {});
+    await q.evaluate(() => { document.getElementById('message').textContent = ''; const { cm } = window.reviewDesk;
+      const at = cm.getValue().indexOf('\nSecond e2e paragraph, its first line,') + 1;
+      const from = cm.posFromIndex(at), to = cm.posFromIndex(at + 'Second e2e paragraph, its first line,'.length);
+      cm.replaceRange('A new e2e paragraph.\n\nSecond e2e paragraph, its first line, edited', from, to); cm.focus(); });
+    await q.keyboard.press('Control+s');
+    await q.waitForFunction(() => /Saved .* to the working tree/.test(document.getElementById('message').textContent));
+    const added = await lineOf('A new e2e paragraph.'), edited = await lineOf('its first line, edited');
+    await q.waitForFunction((l) => document.querySelector(`.CodeMirror .rd-diff-mark.modified[data-line="${l + 1}"]`), edited, { timeout: 10000 }).catch(() => {});
+    const marks = await q.evaluate(([a, e]) => {
+      const { cm, diff } = window.reviewDesk;
+      const at = (l) => [...(((cm.lineInfo(l).gutterMarkers || {})['rd-diff'] || {}).children || [])].map((m) => m.className);
+      return { added: at(a), blank: at(a + 1), edited: at(e), hunks: diff.gutter.hunks.map((x) => `${x.kind} ${x.start}+${x.count}`) };
+    }, [added, edited]);
+    check('two paragraphs changed in one git hunk show as two change marks in the gutter, one per paragraph',
+      marks.hunks.join() === `added ${added + 1}+2,modified ${edited + 1}+1` && marks.added.join() === 'rd-diff-mark added' &&
+      marks.blank.join() === 'rd-diff-mark added' && marks.edited.join() === 'rd-diff-mark modified after', JSON.stringify(marks));
+    await q.click(`.CodeMirror .rd-diff-mark.modified[data-line="${edited + 1}"]`);
+    const view = await q.evaluate(() => {
+      const v = document.querySelector('.CodeMirror .rd-diff-view');
+      return v && { old: v.querySelector('.rd-diff-old').textContent, now: v.querySelector('.rd-diff-new').textContent,
+                    head: v.querySelector('.rd-diff-head').textContent };
+    });
+    check('clicking the edited paragraph\'s mark opens only that paragraph\'s change, not the new paragraph',
+      !!view && view.old.includes('Second e2e paragraph, its first line,') && view.now.includes('its first line, edited') &&
+      !view.old.includes('A new e2e') && !view.now.includes('A new e2e') && view.head.includes(`line ${edited + 1}`), JSON.stringify(view));
+    // a Discard of the new paragraph's mark throws away that paragraph only: the edited one keeps its
+    // mark and its text, in the editor and on disk
+    await q.keyboard.press('Escape');
+    await q.click(`.CodeMirror .rd-diff-mark.added[data-line="${added + 1}"]`);
+    await q.click('.CodeMirror .rd-diff-view .rd-discard-hunk');
+    await q.click('.CodeMirror .rd-discard-go');
+    await q.waitForFunction(() => window.reviewDesk.diff.gutter.hunks.length === 1 && !window.reviewDesk.cm.getValue().includes('A new e2e paragraph.'),
+      null, { timeout: 10000 }).catch(() => {});
+    const other = await q.evaluate(() => {
+      const { cm, diff } = window.reviewDesk;
+      return { hunks: diff.gutter.hunks.map((x) => `${x.kind}:${cm.getLine(x.start - 1)}`), text: cm.getValue().includes('its first line, edited'),
+               gone: !cm.getValue().includes('A new e2e paragraph.') };
+    });
+    const disk = onDisk();
+    check('discarding one paragraph\'s change leaves the other paragraph\'s change as it was',
+      other.hunks.join() === 'modified:Second e2e paragraph, its first line, edited' && other.text && other.gone &&
+      disk.includes('Second e2e paragraph, its first line, edited') && !disk.includes('A new e2e paragraph.'), JSON.stringify(other));
+    // (each piece commits and discards alone: tests/test_commit.py, test_diff.py); the file back as at HEAD
+    await ctxq.close();
+    srcGit('checkout', '--', `examples/paper/${plan.otherFile}`);
+    await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t && !window.reviewDesk.S.docs.get(window.reviewDesk.S.current).dirty,
+      onDisk(), { timeout: 15000 }).catch(() => {});     // this page has the file as on disk again
   }
 
   // -- a saved edit of another file shows against HEAD in the diff gutter ------------

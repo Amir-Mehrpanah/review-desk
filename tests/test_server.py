@@ -6,7 +6,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from reviewdesk import anchor, bundle, grounding, server, store, synctex
+from reviewdesk import agent, anchor, bundle, grounding, server, store, synctex
 from tests import helpers
 from tests.helpers import Client
 
@@ -125,7 +125,9 @@ class ServerTest(unittest.TestCase):
 
     def test_settings_keep_each_reviewers_default_model(self):
         client = self.ann()
-        self.assertEqual(client.call("/api/p/demo/settings")[1], {"default_model": None, "models": ["fable", "opus"]})
+        # engine: None, a server without a build config (the project's LaTeX engine: test_engine.py)
+        self.assertEqual(client.call("/api/p/demo/settings")[1], {"default_model": None, "models": ["fable", "opus"],
+                                                                  "engine": None, "engines": ["pdflatex", "xelatex", "lualatex"]})
         status, out, _ = client.call("/api/p/demo/settings", {"default_model": "opus"})
         self.assertEqual((status, out["default_model"]), (200, "opus"))
         self.assertEqual(client.call("/api/p/demo/settings", {"default_model": "gpt"})[0], 400)
@@ -174,6 +176,90 @@ class ServerTest(unittest.TestCase):
         status, out, _ = client.call("/api/p/demo/comments/{}/delete".format(t["id"]), {"message": one})
         self.assertEqual(status, 200)
         self.assertEqual(out["status"], "open")   # not the only message: just it goes
+
+    def test_drafts_are_their_authors_only_follow_the_text_and_post_as_comments(self):
+        client = self.ann()
+        sha = client.call("/api/p/demo/file?path=main.tex")[1]["sha"]
+        status, d, _ = client.call("/api/p/demo/comments/drafts", {
+            "anchor": {"type": "source", "file": "main.tex", "line": 3, "ch": 0, "quote": "\\input{sec/intro}",
+                       "sha": sha, "dirty": False}, "text": "@claude half"})
+        self.assertEqual((status, d["status"], d["anchor"]["base"]), (200, "draft", sha), d)
+        status, _, _ = client.call("/api/p/demo/comments/drafts", {
+            "anchor": {"type": "source", "file": "main.tex", "line": 3, "quote": "x", "sha": sha, "dirty": True}, "text": "x"})
+        self.assertEqual(status, 409)   # as a comment: only on the saved file
+        st = store.Store(self.data, "demo")
+        self.assertFalse([e for e in st.queue() if e["thread"] == d["id"]])
+        mine = {t["id"]: t for t in client.call("/api/p/demo/comments")[1]}[d["id"]]
+        self.assertEqual((mine["status"], mine["at"]["line"], "mark" in mine), ("draft", 3, False))
+        bob = Client(self.base)
+        bob.login("Bob")
+        self.assertNotIn(d["id"], [t["id"] for t in bob.call("/api/p/demo/comments")[1]])
+        for path in ("draft", "submit", "discard"):
+            self.assertEqual(bob.call("/api/p/demo/comments/{}/{}".format(d["id"], path), {"text": "x"})[0], 403)
+        self.assertEqual(bob.call("/api/p/demo/comments/{}/reply".format(d["id"]), {"text": "x"})[0], 400)
+        status, d, _ = client.call("/api/p/demo/comments/{}/draft".format(d["id"]), {"text": "@claude half more"})
+        self.assertEqual((status, d["messages"][0]["text"]), (200, "@claude half more"))
+        status, t, _ = client.call("/api/p/demo/comments/{}/submit".format(d["id"]), {"text": "@claude all of it"})
+        self.assertEqual((status, t["status"], t["id"]), (200, "open", d["id"]))
+        self.assertEqual([e["text"] for e in st.queue() if e["thread"] == t["id"]], ["@claude all of it"])
+        self.assertIn(t["id"], [x["id"] for x in bob.call("/api/p/demo/comments")[1]])
+        st.reply(t["id"], store.CLAUDE, "Done.")   # the class shares one queue: leave it empty
+        _, e, _ = client.call("/api/p/demo/comments/drafts", {"anchor": {"type": "plan", "node": "01-intro"}, "text": "maybe"})
+        self.assertEqual(client.call("/api/p/demo/comments/{}/discard".format(e["id"]), {})[0], 200)
+        self.assertNotIn(e["id"], [x["id"] for x in client.call("/api/p/demo/comments")[1]])
+
+    def test_a_whole_thread_is_deleted_by_its_only_author(self):
+        client = self.ann()
+        _, t, _ = client.call("/api/p/demo/comments", {"anchor": {"type": "plan", "node": "01-intro"}, "text": "gone soon"})
+        bob = Client(self.base)
+        bob.login("Bob")
+        self.assertEqual(bob.call("/api/p/demo/comments/{}/delete".format(t["id"]), {"all": True})[0], 403)
+        status, out, _ = client.call("/api/p/demo/comments/{}/delete".format(t["id"]), {"all": True})
+        self.assertEqual((status, out["status"]), (200, "removed"))
+        self.assertNotIn(t["id"], [x["id"] for x in client.call("/api/p/demo/comments")[1]])
+
+    def test_stop_ends_the_threads_request_and_a_finished_one_is_a_409(self):
+        client = self.ann()
+        _, t, _ = client.call("/api/p/demo/comments", {"anchor": {"type": "plan", "node": "01-intro"}, "text": "@claude look"})
+        st = store.Store(self.data, "demo")
+        st.claim(t["id"], "on it")
+        stopped = []
+        class Running:                 # the project's agent (agent.AGENTS), with a session for the thread
+            def stop(self, thread):
+                stopped.append((thread, [e for e in st.queue() if e["thread"] == thread]))
+                return True
+        agent.AGENTS["demo"] = Running()
+        self.addCleanup(agent.AGENTS.pop, "demo", None)
+        self.assertEqual(Client(self.base).call("/api/p/demo/comments/{}/stop".format(t["id"]), {})[0], 401)
+        bob = Client(self.base)
+        bob.login("Bob")
+        status, out, _ = bob.call("/api/p/demo/comments/{}/stop".format(t["id"]), {})
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["messages"][-1]["text"].split(".")[0], "Stopped by Bob")
+        self.assertEqual(stopped, [(t["id"], [])])     # the session is ended once its requests are out of the queue
+        self.assertNotIn("request", {x["id"]: x for x in client.call("/api/p/demo/comments")[1]}[t["id"]])
+        status, out, _ = bob.call("/api/p/demo/comments/{}/stop".format(t["id"]), {})
+        self.assertEqual((status, out["error"]), (409, "Claude's request on this thread has already finished"))
+        self.assertEqual(len(stopped), 1)
+
+    def test_a_working_requests_activity_is_its_own_fetch(self):
+        client = self.ann()
+        _, t, _ = client.call("/api/p/demo/comments", {"anchor": {"type": "plan", "node": "01-intro"}, "text": "@claude look"})
+        path = "/api/p/demo/comments/{}/activity".format(t["id"])
+        self.assertEqual(client.call(path)[1], [])        # queued: no steps
+        st = store.Store(self.data, "demo")
+        asked = [e["message"] for e in st.claim(t["id"])]
+        st.step(t["id"], asked, "List the files")
+        st.step(t["id"], asked, "Workflow loop started")
+        status, out, _ = client.call(path)
+        self.assertEqual(status, 200)
+        self.assertEqual([s["text"] for s in out], ["List the files", "Workflow loop started"])
+        request = {x["id"]: x for x in client.call("/api/p/demo/comments")[1]}[t["id"]]["request"]
+        self.assertEqual(request["step"], "Workflow loop started")
+        self.assertNotIn("activity", request)             # the comments poll does not carry the list
+        self.assertEqual(Client(self.base).call(path)[0], 401)
+        st.reply(t["id"], store.CLAUDE, "done")            # answered: out of the queue (the store is shared)
+        self.assertEqual(client.call(path)[1], [])
 
     def test_source_comment_is_anchored_from_the_saved_file(self):
         client = self.ann()

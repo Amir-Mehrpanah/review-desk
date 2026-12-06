@@ -273,6 +273,34 @@ class CommentsTest(unittest.TestCase):
         with self.assertRaisesRegex(store.StoreError, "no pending request"):
             self.store.claim(t["id"])
 
+    def test_stop_takes_a_working_and_a_queued_request_out_and_says_so(self):
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "@claude ground this")
+        self.store.claim(t["id"], "on it")
+        self.store.reply(t["id"], "Ann", "@claude and this")       # queued while it works
+        thread = self.store.stop(t["id"], "Bob")
+        self.assertEqual((self.store.queue(), self.store.requests()), ([], {}))
+        done = self.store.queue("done")
+        self.assertEqual([(e["state"], e["stopped_by"]) for e in done], [("stopped", "Bob")] * 2)
+        note = thread["messages"][-1]
+        self.assertEqual(note["author"], store.CLAUDE)
+        self.assertTrue(note["text"].startswith("Stopped by Bob. Changes Claude already made to files stay"))
+        self.assertEqual(set(note["answers"]), {m["id"] for m in thread["messages"][:2]})
+        self.assertEqual(self.store.thread(t["id"])["messages"][-1], note)
+        with self.assertRaisesRegex(store.NothingPending, "already finished"):   # nothing left to stop
+            self.store.stop(t["id"], "Bob")
+        with self.assertRaises(store.NothingPending):                          # nor to claim
+            self.store.claim(t["id"])
+
+    def test_stop_of_a_queued_request_and_after_an_answer(self):
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "@claude ground this")
+        self.assertEqual(self.store.stop(t["id"], "Ann")["messages"][-1]["text"], "Stopped by Ann.")
+        self.assertEqual(self.store.queue("done")[0]["state"], "stopped")
+        self.store.reply(t["id"], "Ann", "@claude again")
+        self.store.reply(t["id"], store.CLAUDE, "Done.")
+        with self.assertRaises(store.NothingPending):
+            self.store.stop(t["id"], "Ann")
+        self.assertEqual(self.store.thread(t["id"])["messages"][-1]["text"], "Done.")
+
     def test_queue_claim_command_and_list_marks_working(self):
         t = self.store.add_thread("Ann", {"type": "plan", "node": "n"}, "@claude check")
         other = self.store.add_thread("Ann", {"type": "plan", "node": "m"}, "@claude also")
@@ -289,6 +317,88 @@ class CommentsTest(unittest.TestCase):
         self.assertIn("2 pending request(s)", text)
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cli.main(["--data", self.tmp.name, "queue", "claim", "demo", "c-1-a"]), 1)
+
+
+class DraftsTest(unittest.TestCase):
+    """Drafts: a comment still being written, its author's only, never queued until posted."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = store.Store(self.tmp.name, "demo")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_a_draft_is_its_authors_only_and_in_no_list(self):
+        d = self.store.add_draft("Ann", {"type": "plan", "node": "01-intro"}, " half a thought ")
+        self.assertEqual((d["status"], d["messages"][0]["text"]), ("draft", "half a thought"))
+        self.assertEqual([t["id"] for t in self.store.drafts("Ann")], [d["id"]])
+        self.assertEqual(self.store.drafts("Bob"), [])
+        self.assertEqual(self.store.threads(), [])       # no list, count, build mark or CLI sees it
+        self.assertEqual(store.unit_status(self.store, ["plan:01-intro"])[0]["comments"], [])
+        for call in (lambda: self.store.reply(d["id"], "Ann", "more"),
+                     lambda: self.store.set_status(d["id"], "Ann", "open"),
+                     lambda: self.store.delete_message(d["id"], "Ann", d["messages"][0]["id"])):
+            with self.assertRaises(store.StoreError):
+                call()
+        for call in (lambda: self.store.edit_draft(d["id"], "Bob", "mine"),
+                     lambda: self.store.submit_draft(d["id"], "Bob", "mine"),
+                     lambda: self.store.discard_draft(d["id"], "Bob")):
+            with self.assertRaises(store.NotYours):
+                call()
+        with self.assertRaises(store.StoreError):
+            self.store.add_draft("Ann", {"type": "plan", "node": "01-intro"}, "  ")   # an empty box makes no draft
+
+    def test_a_draft_mentioning_claude_is_queued_only_once_posted(self):
+        d = self.store.add_draft("Ann", {"type": "plan", "node": "01-intro"}, "@claude look")
+        self.store.edit_draft(d["id"], "Ann", "@opus look here")
+        self.assertEqual(self.store.queue(), [])
+        chat = self.store.add_draft("Ann", {"type": "plan", "node": "01-intro"}, "why?", claude_chat=True)
+        self.assertEqual(self.store.queue(), [])
+        t = self.store.submit_draft(d["id"], "Ann", "@opus look here, please")
+        self.assertEqual((t["id"], t["status"], [m["text"] for m in t["messages"]]), (d["id"], "open", ["@opus look here, please"]))
+        self.assertEqual([(e["thread"], e.get("model")) for e in self.store.queue()], [(d["id"], "opus")])
+        self.assertEqual([x["id"] for x in self.store.threads()], [d["id"]])
+        self.assertEqual([x["id"] for x in self.store.drafts("Ann")], [chat["id"]])
+        self.store.submit_draft(chat["id"], "Ann", "why?")   # a Claude chat: queued without a mention
+        self.assertEqual(len(self.store.queue()), 2)
+        with self.assertRaises(store.StoreError):
+            self.store.edit_draft(d["id"], "Ann", "again")   # posted: no draft any more
+
+    def test_a_discarded_draft_leaves_nothing(self):
+        d = self.store.add_draft("Ann", {"type": "hitl", "item": "h1"}, "maybe")
+        self.store.discard_draft(d["id"], "Ann")
+        self.assertEqual(self.store.drafts("Ann"), [])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "review", "demo", "comments", d["id"] + ".json")))
+
+    def test_a_drafts_anchor_follows_edits_and_goes_with_its_text(self):
+        old = "a\nkeep \\cite{x} here\nb\n"
+        self.store.put_blob(old)
+        d = self.store.add_draft("Ann", anchor.make(old, "f.tex", 2, 2, "\\cite{x}", ch=5), "hm")
+        new = "top\n" + old
+        at = self.store.place(d, new)
+        self.assertEqual((at["line"], at["status"]), (3, "moved"))
+        stored = self.store.drafts("Ann")[0]
+        self.assertEqual((stored["status"], stored["anchor"]["base"], stored["anchor"]["line"]), ("draft", anchor.text_id(new), 3))
+        self.assertEqual(self.store.place(stored, new.replace("keep \\cite{x} here\n", ""))["status"], "removed")
+        self.assertEqual(self.store.drafts("Ann"), [])
+
+    def test_delete_thread_only_when_every_message_is_yours_or_claudes(self):
+        t = self.store.add_thread("Ann", {"type": "plan", "node": "01-intro"}, "@claude one")
+        self.store.claim(t["id"], "on it")
+        with self.assertRaises(store.Busy):
+            self.store.delete_thread(t["id"], "Ann")
+        self.store.reply(t["id"], store.CLAUDE, "done")
+        self.store.reply(t["id"], "Ann", "@claude two")
+        with self.assertRaises(store.NotYours):
+            self.store.delete_thread(t["id"], "Bob")
+        out = self.store.delete_thread(t["id"], "Ann")
+        self.assertEqual((out["status"], out["removed_reason"]), ("removed", "deleted by its author"))
+        self.assertEqual(self.store.queue(), [])
+        self.assertEqual(sorted(e["state"] for e in self.store.queue("done")), ["answered", "deleted"])
+        u = self.store.add_thread("Ann", {"type": "plan", "node": "01-intro"}, "mine")
+        self.store.reply(u["id"], "Bob", "his")
+        with self.assertRaises(store.NotYours):
+            self.store.delete_thread(u["id"], "Ann")
 
 
 class AnswerQuoteTest(unittest.TestCase):

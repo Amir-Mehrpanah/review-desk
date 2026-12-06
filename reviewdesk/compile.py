@@ -12,8 +12,8 @@ Each build leaves <data>/builds/<project>/<id>.log (the publish output) and
 <data>/builds/<project>/last.json (its status, for the page and after a
 restart).
 
-When the desk starts and after each build (but a part build that ran as one:
-its copy and both servers are then as the next builds need them), `review-desk warm` runs in the
+When the desk starts and after each build (but a build of bundle.PASS_LEVELS that ran
+as one: its copy and both servers are then as the next builds need them), `review-desk warm` runs in the
 background (bundle.warm, output in <data>/builds/<project>/warm.log): it has the
 warm LuaLaTeX servers of the project's next builds ready, so no compile waits
 for one to start.
@@ -25,15 +25,18 @@ import sys
 import threading
 import time
 
-from . import bundle, texfork, util
+from . import bundle, config as config_mod, texfork, util
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAUNCHER = os.path.join(ROOT, "review-desk")
 TAIL_LINES = 40
 KEEP_LOGS = 10
 ERROR_LINE = re.compile(r"^(! .*|.*:\d+: .*|.*(?:Error|error):.*)$")
-# bundle.run_build's line when a part build turns into a full one
-FULL_INSTEAD = re.compile(r"^publish: edited part only: (.*); running the full build instead$", re.M)
+# bundle.run_build's line when a build at a level of bundle.PASS_LEVELS turns into a full one
+FULL_INSTEAD = re.compile(r"^publish: (?:%s): (.*); running the full build instead$" % "|".join(
+    re.escape(n) for n in bundle.LEVEL_NAMES.values()), re.M)
+# bundle.run_build's line when an alone build turns into a part build
+PART_INSTEAD = re.compile(r"^publish: edited part alone: (.*); running the edited part only instead$", re.M)
 # bundle.run_build's line when the build with marks failed and runs again without them
 MARKS_DROPPED = re.compile(r"^publish: marks dropped: (.*); building again without marks$", re.M)
 
@@ -130,11 +133,13 @@ class Builds:
             if build and build.get("state") == "running":     # the server stopped during that build
                 build = dict(build, state="interrupted", message="the server stopped during this build")
         other = running if running and running["project"] != project else None
-        if build and build.get("state") == "running" and build.get("level") == "part" and not build.get("full_build"):
+        if build and build.get("state") == "running" and build.get("level") in bundle.PASS_LEVELS:
             # the fallback is the publish log's first lines: shown while the long build runs
-            reason = full_build_reason(os.path.join(self._dir(project), build["log"]))
-            if reason:
-                build["full_build"] = reason
+            log = os.path.join(self._dir(project), build["log"])
+            for key, line in (("full_build", FULL_INSTEAD), ("part_build", PART_INSTEAD)):
+                reason = build.get(key) or full_build_reason(log, line)
+                if reason:
+                    build[key] = reason
         return {"build": self.view(build), "other": self.view(other), "can_build": self.can_build(project)}
 
     def start(self, project, user, level="normal"):
@@ -153,15 +158,39 @@ class Builds:
             build_id = util.new_id("b")
             log_path = os.path.join(directory, build_id + ".log")
             proc = self._child(["publish", project, "--level", level], log_path)
-            last = util.read_json(os.path.join(directory, "last.json")) or {}
             status = {"id": build_id, "project": project, "level": level, "state": "running", "user": user.name, "user_id": user.id,
                       "started": util.now(), "started_at": time.time(), "log": os.path.basename(log_path),
                       "build_log": os.path.join(entry["build"]["work_dir"], "build.log"),
-                      "durations": last.get("durations") or {}, "_proc": proc}
+                      "_proc": proc}
             self.running = status
             util.write_json(os.path.join(directory, "last.json"), self.view(status))
         threading.Thread(target=self._wait, args=(status, log_path), daemon=True).start()
         return self.view(status), True
+
+    def set_engine(self, project, engine):
+        """Set the project's LaTeX engine (config.Config.set_engine), for its next build. Not
+        while a build runs (409), so no build mixes engines; the slot's lock keeps a build of
+        this server from starting meanwhile, and a publish from a shell reads the config file
+        once, before or after its atomic rename. Leaving LuaLaTeX stops the project's warm
+        servers (texfork.py), which no build would use; choosing it warms them (warm()).
+        -> the engine now"""
+        entry = self._project(project)
+        if engine not in config_mod.ENGINES:
+            raise BuildError(400, "unknown engine {!r}; one of {}".format(engine, ", ".join(config_mod.ENGINES)))
+        was = entry["build"].get("engine", config_mod.ENGINES[0])
+        with self.lock:
+            if self.running or not util.lock_is_free(bundle.build_lock_path(self.data_dir)):
+                raise BuildError(409, "a build is running; change the engine when it has finished")
+            try:
+                self.config.set_engine(project, engine)
+            except config_mod.ConfigError as error:
+                raise BuildError(400, str(error))
+        if was == "lualatex" and engine != "lualatex":
+            for directory in ("src", bundle.PART_DIR):
+                texfork.stop(os.path.join(entry["build"]["work_dir"], directory))
+        if engine != was:
+            self.warm(project)
+        return engine
 
     def _child(self, args, log_path):
         """`review-desk ARGS` as a child process of its own session, its output to `log_path`."""
@@ -205,14 +234,10 @@ class Builds:
         # the part a part build built (bundle.run_build), for the status line
         done["part"] = (current.get("build") or {}).get("part") if current and code == 0 else None
         done["latex_errors"] = latex_errors(status["build_log"])
-        if status.get("level") == "part":
+        if status.get("level") in bundle.PASS_LEVELS:
             done["full_build"] = full_build_reason(log_path)
+            done["part_build"] = full_build_reason(log_path, PART_INSTEAD)
         done["marks_dropped"] = full_build_reason(log_path, MARKS_DROPPED)
-        if code == 0:
-            # what this desk measured for the project at each level: the last build's seconds,
-            # under the level that ran (a part build that ran as a full one is a full build)
-            ran = "normal" if done.get("full_build") else status.get("level", "normal")
-            done["durations"] = dict(status.get("durations") or {}, **{ran: done["seconds"]})
         if code != 0:
             lines = [l for l in done["log_tail"] if l.strip()]
             done["message"] = (lines[-1] if lines else "the build failed (exit {})".format(code))[:300]
@@ -223,8 +248,9 @@ class Builds:
             self.last[status["project"]] = done
             if self.running is status:
                 self.running = None
-        if not (code == 0 and status.get("level") == "part" and not done.get("full_build")):
-            # a part build that ran as one leaves its copy and both servers as the next builds need them
+        if not (code == 0 and status.get("level") in bundle.PASS_LEVELS and not done.get("full_build")):
+            # a build of bundle.PASS_LEVELS that ran as one leaves its copy and both servers as the
+            # next builds need them
             self.warm(status["project"])
 
     def _prune(self, project):

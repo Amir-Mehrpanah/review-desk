@@ -14,35 +14,35 @@ TEX = helpers.tex_bin()
 
 class MarkText(unittest.TestCase):
     def test_marks_after_each_cite_counting_all_on_the_line(self):
-        ids = []
+        ids = {}
         out = citemarks.mark_text("a \\cite{x} b \\nocite{y} c \\citep[p.~3]{z,w}. % \\cite{q}\nnext", "f.tex", ids)
         self.assertEqual(out.split("\n")[0],
                          "a \\cite{x}\\rdcm{0} b \\nocite{y} c \\citep[p.~3]{z,w}\\rdcm{1}. % \\cite{q}")
         # nth counts every grounding.CITE match on the line, as grounding.py does
-        self.assertEqual(ids, [("f.tex", 1, 0), ("f.tex", 1, 2)])
+        self.assertEqual(ids, {0: ("f.tex", 1, 0), 1: ("f.tex", 1, 2)})
 
     def test_skips_verbatim_and_escaped_percent(self):
-        ids = []
+        ids = {}
         text = "50\\% \\cite{a}\n\\begin{verbatim}\n\\cite{b}\n\\end{verbatim}\n\\cite{c}"
         out = citemarks.mark_text(text, "f.tex", ids)
         self.assertIn("\\cite{a}\\rdcm{0}", out)
         self.assertIn("\n\\cite{b}\n", out)
-        self.assertEqual([i[1] for i in ids], [1, 5])
+        self.assertEqual([i[1] for i in ids.values()], [1, 5])
 
     def test_multicite_not_marked(self):
-        ids = []
+        ids = {}
         citemarks.mark_text("\\parencites{a}{b}", "f.tex", ids)
-        self.assertEqual(ids, [])
+        self.assertEqual(ids, {})
 
     def test_project_macros_and_definitions_not_marked(self):
-        ids = []
+        ids = {}
         out = citemarks.mark_text("\\citeddotsgraphic{w}{x} \\newcommand{\\d}[1]{\\citenum{#1}} \\citet{k}", "f.tex", ids)
-        self.assertEqual(ids, [("f.tex", 1, 2)])
+        self.assertEqual(ids, {0: ("f.tex", 1, 2)})
         self.assertTrue(out.endswith("\\citet{k}\\rdcm{0}"))
 
     def test_lines_unchanged_in_number(self):
         text = "x\n\\cite{a} \\cite{b}\n\ny"
-        self.assertEqual(citemarks.mark_text(text, "f.tex", []).count("\n"), text.count("\n"))
+        self.assertEqual(citemarks.mark_text(text, "f.tex", {}).count("\n"), text.count("\n"))
 
 
 @unittest.skipUnless(TEX, helpers.NO_TEX)

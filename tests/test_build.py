@@ -344,6 +344,60 @@ class BuildTest(unittest.TestCase):
             self.assertIn("main.tex is in no top-level part", manifest["build"]["full_build"])
 
     @unittest.skipUnless(LUALATEX, "no lualatex in REVIEW_DESK_TEX")
+    def test_alone_level(self):
+        """level alone: a preview, the edited part's pages only, with the full build's numbers and
+        references, the full build's outputs never written; the edited part only, with the
+        reason, when the part cannot be built alone; the full build when nothing was edited."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "project")
+            main = ("\\documentclass{article}\n\\usepackage{hyperref}\n\\begin{document}\n\\section{Main}\\label{s:m}\n"
+                    "\\input{sec/a}\n\\input{sec/z}\n\\end{document}\n")
+            helpers.write(os.path.join(root, "main.tex"), main)
+            helpers.write(os.path.join(root, "sec", "a.tex"),
+                          "\\section{A}\\label{s:a}\\newcommand\\later{LATER}\nAWORD, see \\ref{s:z}.\n")
+            z = "\\clearpage\n\\section{Z}\\label{s:z}\nZEDWORD, back to section \\ref{s:a} on page \\pageref{s:a}.\n"
+            helpers.write(os.path.join(root, "sec", "z.tex"), z)
+            work = os.path.join(tmp, "build")
+            self.addCleanup(texfork.stop, os.path.join(work, "src"))
+            self.addCleanup(texfork.stop, os.path.join(work, bundle.PART_DIR))
+            project = {"id": "p", "title": "P", "main": "main.tex", "latex_root": root,
+                       "build": {"work_dir": work, "commands": "auto", "engine": "lualatex", "path": [TEX_BIN], "env": {}}}
+
+            def build(level):
+                directory, manifest = bundle.build_bundle(project, os.path.join(tmp, "out"), level=level)
+                words = subprocess.run(["pdftotext", os.path.join(directory, "document.pdf"), "-"], stdout=subprocess.PIPE).stdout
+                return manifest, words.decode()
+
+            self.assertEqual(build("alone")[0]["build"]["full_build"], "no full build yet")
+            build("normal")
+            full_sources = os.path.join(work, bundle.FULL_SOURCES)
+            with open(full_sources) as handle:
+                sources = handle.read()
+            manifest, _ = build("alone")
+            self.assertEqual(manifest["build"]["full_build"], "no edited file")
+
+            helpers.write(os.path.join(root, "sec", "z.tex"), z.replace("ZEDWORD", "ZEDWORD EDITED"))
+            manifest, words = build("alone")
+            b = manifest["build"]
+            self.assertEqual((b["level"], b["part"], b["full_build"], b["part_build"], b["passes"]),
+                             ("alone", "sec/z", None, None, 1))
+            self.assertEqual(manifest["pdf"]["pages"], 1)   # the part's page only
+            self.assertIn("ZEDWORD EDITED, back to section 2 on page 1.", words)   # the full build's numbers
+            self.assertNotIn("AWORD", words)
+            self.assertIn("\n2\n", words)   # its page number: the full build's
+
+            # a macro of the part left out: a TeX error built alone; the edited part only instead
+            helpers.write(os.path.join(root, "sec", "z.tex"), z.replace("ZEDWORD", "ZEDWORD \\later"))
+            manifest, words = build("alone")
+            b = manifest["build"]
+            self.assertEqual((b["level"], b["full_build"]), ("part", None))
+            self.assertIn("a TeX error built alone (! Undefined control sequence.)", b["part_build"])
+            self.assertIn("ZEDWORD LATER", words)
+            self.assertIn("AWORD", words)
+            with open(full_sources) as handle:
+                self.assertEqual(handle.read(), sources)   # still the last full build's sources
+
+    @unittest.skipUnless(LUALATEX, "no lualatex in REVIEW_DESK_TEX")
     def test_warm_has_the_next_builds_servers_ready(self):
         """bundle.warm (the desk, at its start and after each build): the full build's server
         started again from its latest pass, in latexmk's environment, and the part build's after

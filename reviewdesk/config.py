@@ -23,6 +23,9 @@ example paper.
           "build": {                                 optional: SyncTeX-enabled build in a copy
             "work_dir": "var/build/mybook",
             "engine": "lualatex",                  pdflatex (default), xelatex or lualatex
+                                                   (ENGINES); the settings panel (gear) sets it
+                                                   (set_engine): LuaLaTeX gives warm passes and
+                                                   the edited-part compile levels
             "commands": "auto",                    or a list of commands; "auto" runs
                                                    latexmk when it is installed and
                                                    reviewdesk/texbuild.py when not
@@ -42,12 +45,20 @@ example paper.
           "agent": {                                 optional: Claude answers @claude requests
             "cwd": "/path/to/repo",                (agent.py has all its keys)
             "max_sessions": 4,                     optional: Claude sessions run at once (default 4)
+            "idle_minutes": 20,                    optional: a session that shows no progress this
+                                                   long (no event of its own, its workflows' or
+                                                   background agents') is stopped (default 20)
+            "timeout_minutes": 480,                optional: a session's hard cap, however active
+                                                   (default 480)
             "models": {"opus": "opus",             optional: mention -> claude --model value;
                        "fable": "fable"}           these two are built in, @claude asks
           }                                        the default model (no --model)
         }
       }
     }
+
+The desk writes one key of this file: a project's build.engine, from the
+settings panel (Config.set_engine); the rest of the file stays byte for byte.
 
 Relative paths are relative to the config file. Only `publish` needs the
 project entries (and `serve`, for saving into the project's working tree,
@@ -56,11 +67,13 @@ need only the data directory.
 """
 import json
 import os
+import tempfile
 
 ENV_CONFIG = "REVIEW_DESK_CONFIG"
 ENV_DATA = "REVIEW_DESK_DATA"
 DEFAULT_NAME = "review-desk.json"
 LOCAL_NAME = "review-desk.local.json"
+ENGINES = ("pdflatex", "xelatex", "lualatex")   # build.engine; the first is the default
 
 
 class ConfigError(Exception):
@@ -134,3 +147,82 @@ class Config:
                 raise ConfigError("project '{}' needs '{}'".format(name, key))
         entry["id"] = name
         return entry
+
+    def engine(self, name):
+        """The project's build engine (ENGINES), or None when it has no build."""
+        build = self.project(name).get("build")
+        return build.get("engine", ENGINES[0]) if build else None
+
+    def set_engine(self, name, engine):
+        """Set the project's build.engine in the config file and reread the file (self.raw).
+        Only the engine's value changes in the text (or the key is added first in its build
+        object); the result is checked to parse as the file with that one change. Written
+        through a temporary file and a rename, so a build that reads the file meanwhile reads
+        the old engine or the new one. The caller keeps two writes apart (compile.Builds)."""
+        if engine not in ENGINES:
+            raise ConfigError("unknown engine {!r}; one of {}".format(engine, ", ".join(ENGINES)))
+        if not self.path:
+            raise ConfigError("the desk was started without a config file")
+        path = os.path.realpath(self.path)   # a linked config: its target is rewritten
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        try:
+            data = json.loads(text)
+        except ValueError as error:
+            raise ConfigError("{}: {}".format(self.path, error))
+        build = ((data.get("projects") or {}).get(name) or {}).get("build")
+        if not isinstance(build, dict) or not build:   # as project() reads it: an empty build is none
+            raise ConfigError("project '{}' has no build in {}".format(name, self.path))
+        span = _value_span(text, ("projects", name, "build", "engine"))
+        if span:
+            new_text = text[:span[0]] + json.dumps(engine) + text[span[1]:]
+        else:   # no engine key yet: first in the build object
+            start = _value_span(text, ("projects", name, "build"))[0] + 1
+            new_text = text[:start] + '"engine": {}, '.format(json.dumps(engine)) + text[start:]
+        build["engine"] = engine
+        if json.loads(new_text) != data:
+            raise ConfigError("{}: could not change build.engine of '{}' alone".format(self.path, name))
+        directory = os.path.dirname(path)
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(new_text)
+            os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+            os.replace(tmp, path)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+        self.raw = data
+
+
+def _value_span(text, keys):
+    """(start, end) of the value at object keys `keys` in the JSON `text`, or None when a key
+    is missing; a key given twice: its last value (the one json.loads keeps)."""
+    decoder = json.JSONDecoder()
+    ws = json.decoder.WHITESPACE
+
+    def skip(i):
+        return ws.match(text, i).end()
+
+    start = skip(0)
+    for key in keys:
+        if text[start:start + 1] != "{":
+            return None
+        i, found = skip(start + 1), None
+        if text[i] == "}":
+            return None
+        while True:
+            name, i = json.decoder.scanstring(text, i + 1)
+            i = skip(skip(i) + 1)   # past the colon
+            end = decoder.raw_decode(text, i)[1]
+            if name == key:
+                found = i
+            i = skip(end)
+            if text[i] == "}":
+                break
+            i = skip(i + 1)   # past the comma
+        if found is None:
+            return None
+        start = found
+    return start, decoder.raw_decode(text, start)[1]

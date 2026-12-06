@@ -1,12 +1,16 @@
 """Commit from the desk into the project's own repository, and HEAD for the diff
 gutter meaning that repository's HEAD now (source.py)."""
+import contextlib
+import io
 import os
 import tempfile
 import unittest
+from unittest import mock
 
-from reviewdesk import diff, server
+from reviewdesk import anchor, cli, diff, server, store
 from tests import helpers
 from tests.helpers import Client, git
+from tests.test_diff import HEAD_M, OPENING_M, WORK_M
 
 PATH = "sec/intro.tex"
 
@@ -30,8 +34,99 @@ class ApplyHunksTest(unittest.TestCase):
         with self.assertRaises(diff.Mismatch):
             diff.apply_hunks(head, "x\na\nB\nc\n", [hunk])       # it moved
         deleted = diff.hunks(head, "a\nc\n")[0]
-        with self.assertRaises(diff.Mismatch):
-            diff.apply_hunks(head, head, [deleted])               # a deletion that is not in the working tree
+        self.assertFalse(diff.current([deleted], head, head))     # a deletion that is not in the working tree:
+        self.assertTrue(diff.current([deleted], head, "a\nc\n"))  # no hunk of it now (Commit and Discard check)
+        self.assertFalse(diff.current([hunk], head, "x\na\nB\nc\n"))
+
+
+class QueueCommitTest(unittest.TestCase):
+    """`review-desk queue commit`: the hunks on the comment's units (its paragraphs), and nothing else."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.project, self.data, self.top = helpers.make_project(self.tmp.name)
+        git(self.top, "config", "user.name", "Owner")
+        git(self.top, "config", "user.email", "owner@example.org")
+        entry = {k: v for k, v in self.project.items() if k != "id"}
+        self.cfg = helpers.make_config(self.tmp.name, {"demo": entry}, self.data)
+        self.store = store.Store(self.cfg.data_dir, "demo")
+        self.file = os.path.join(self.top, "tex", PATH)
+
+    def given(self, head, work):
+        helpers.write(self.file, head)
+        git(self.top, "commit", "-q", "--allow-empty", "-am", "head")
+        helpers.write(self.file, work)
+        self.head = git(self.top, "rev-parse", "HEAD")
+        self.work = work
+
+    def comment(self, line):
+        with open(self.file) as handle:
+            body = handle.read()
+        return self.store.add_thread("amir", anchor.make(body, PATH, line, line), "@claude commit this paragraph")["id"]
+
+    def commit(self, thread):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["--config", self.cfg.path, "queue", "commit", "demo", thread])
+        return code, out.getvalue() + err.getvalue()
+
+    def committed(self):
+        return git(self.top, "show", "HEAD:tex/" + PATH) + "\n"
+
+    def assert_committed(self, code, out, text, lines):
+        self.assertEqual(code, 0, out)
+        self.assertIn("on {}:{}".format(PATH, lines), out)
+        self.assertEqual(self.committed(), text)
+        self.assertEqual(git(self.top, "log", "-1", "--format=%s"), "Review desk: {}:{}".format(PATH, lines))
+        self.assertEqual(git(self.top, "rev-parse", "HEAD~1"), self.head)
+        self.assert_untouched()
+
+    def assert_untouched(self):
+        with open(self.file) as handle:
+            self.assertEqual(handle.read(), self.work)
+        self.assertEqual(git(self.top, "diff", "--cached", "--name-only"), "")
+
+    def head_lines(self, at, inserted):
+        """HEAD_M with these lines put before its line `at`."""
+        old = HEAD_M.split("\n")
+        return "\n".join(old[:at - 1] + inserted + old[at - 1:])
+
+    def test_a_new_paragraph_of_a_section_rewritten_wholesale(self):
+        self.given(HEAD_M, WORK_M)
+        work = WORK_M.split("\n")
+        self.assert_committed(*self.commit(self.comment(14)), self.head_lines(5, work[11:17]), "12-17")
+
+    def test_a_comment_on_the_heading_commits_its_paragraph(self):
+        self.given(HEAD_M, WORK_M)
+        work = WORK_M.split("\n")
+        self.assert_committed(*self.commit(self.comment(6)), self.head_lines(5, work[5:11]), "6-11")
+
+    def test_the_opening_replaces_the_old_opening_only(self):
+        self.given(HEAD_M, WORK_M)
+        rest = HEAD_M.split("\n", 4)[4]
+        self.assert_committed(*self.commit(self.comment(4)), OPENING_M + "\n" + rest, "1-5")
+
+    def test_refused_when_a_change_reaches_beyond_the_paragraphs(self):
+        self.given(HEAD_M, WORK_M)
+        thread = self.comment(14)
+        whole = lambda old, new, rng, *units: [diff._hunk(old, new, *rng)]      # git's one hunk, unsplit
+        with mock.patch.object(diff, "split", whole):
+            code, out = self.commit(thread)
+        self.assertEqual(code, 1)
+        self.assertIn("the change on lines 1-22 reaches beyond lines 12-17", out)
+        self.assertIn("nothing was committed", out)
+        self.assertEqual(git(self.top, "rev-parse", "HEAD"), self.head)
+        self.assert_untouched()
+
+    def test_small_hunks_and_no_change(self):
+        work = helpers.INTRO.replace("First paragraph.", "First, edited.") + "\nThird, new.\n"
+        self.given(helpers.INTRO, work)
+        self.assert_committed(*self.commit(self.comment(3)), helpers.INTRO.replace("First paragraph.", "First, edited."), "3")
+        code, out = self.commit(self.comment(5))                    # the second paragraph has no change
+        self.assertEqual(code, 1)
+        self.assertIn("no change against HEAD on sec/intro.tex:5-6", out)
+        self.assert_untouched()
 
 
 class SourceCase(unittest.TestCase):
@@ -88,6 +183,27 @@ class CommitEndpointTest(SourceCase):
         after = self.hunks()                                           # no publish: the marker is gone
         self.assertEqual([h["new"] for h in after["hunks"]], [["First paragraph, edited."]])
         self.assertEqual(after["rev"], out["commit"])
+
+    def test_pieces_of_one_git_hunk_commit_and_discard_alone(self):
+        helpers.write(self.file, HEAD_M)
+        git(self.top, "commit", "-q", "-am", "a section")
+        helpers.write(self.file, WORK_M)                              # rewritten wholesale: one git hunk
+        body = self.hunks()
+        self.assertEqual([h["kind"] for h in body["hunks"]], ["modified", "added", "added", "added"] + ["deleted"] * 8)
+        status, out, _ = self.commit(hunk=body["hunks"][2])           # New 1, between two other pieces
+        self.assertEqual(status, 200, out)
+        old, work = HEAD_M.split("\n"), WORK_M.split("\n")
+        self.assertEqual(git(self.top, "show", "HEAD:tex/" + PATH) + "\n", "\n".join(old[:4] + work[11:17] + old[4:]))
+        body = self.hunks()
+        self.assertEqual(len(body["hunks"]), 11)
+        deleted = body["hunks"][3]                                    # Old 0's deletion, right after New 2
+        self.assertEqual((deleted["kind"], deleted["old"][0]), ("deleted", "\\paragraph{Old 0.}"))
+        status, out, _ = self.client.call("/api/p/demo/discard", {"path": PATH, "sha": body["sha"], "hunk": deleted})
+        self.assertEqual(status, 200, out)
+        with open(self.file) as handle:
+            back = handle.read()
+        self.assertEqual(back, WORK_M + "\n".join(old[4:10]) + "\n")     # Old 0 back (with its blank line), at its place
+        self.assertEqual(len(self.hunks()["hunks"]), 10)
 
     def test_commit_file(self):
         status, out, _ = self.commit(all=True)

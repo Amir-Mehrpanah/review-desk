@@ -12,7 +12,9 @@
 -- put between two more writes to the same file, \onlypartw{k} before it (k: its
 -- onlypartwattr, 0 when none) and \onlypartw{} after it, so the .aux says which part's
 -- material wrote each of its non-immediate lines.
-local M = { first = {}, last = {}, shared = {}, phys = 0 }
+-- An alone build (onlypart.write_alone, setup's `alone` > 0): every page before the first that
+-- holds part `alone`'s material is discarded, not shipped out (and not counted).
+local M = { first = {}, last = {}, shared = {}, phys = 0, alone = 0 }
 local attr = luatexbase.registernumber("onlypartattr")
 local wattr = luatexbase.registernumber("onlypartwattr")
 local GLYPH, RULE, HLIST, VLIST = node.id("glyph"), node.id("rule"), node.id("hlist"), node.id("vlist")
@@ -21,9 +23,10 @@ local GLUE, KERN, PENALTY, INS, MARK, MATH, DISC = node.id("glue"), node.id("ker
   node.id("ins"), node.id("mark"), node.id("math"), node.id("disc")
 local streams = {}
 
-function M.setup(mainaux, partaux)
+function M.setup(mainaux, partaux, alone)
   streams[mainaux] = true
   streams[partaux] = true
+  M.alone = alone or 0
 end
 
 local function scan(head, found)
@@ -64,13 +67,19 @@ local function tag(head)
 end
 
 function M.ship(boxnum)
-  M.phys = M.phys + 1
   local box = tex.box[boxnum]
   local found = {}
   if box and box.head then
     box.head = tag(box.head)
     scan(box.head, found)
   end
+  if M.alone > 0 then
+    if not found[2 * M.alone] and not M.first[2 * M.alone] then
+      tex.sprint("\\DiscardShipoutBox")
+      return
+    end
+  end
+  M.phys = M.phys + 1
   local page = tex.count["c@page"]
   local lo, hi = math.huge, -math.huge
   for a in pairs(found) do lo = math.min(lo, a); hi = math.max(hi, a) end
@@ -129,6 +138,19 @@ function M.tail()
     if level.head then fields(level.head, out, i > 0) end
   end
   return md5.sumhexa(table.concat(out, ";"))
+end
+
+-- Whether TeX holds material where a part starts that a page break would ship out: an
+-- unfinished paragraph or box, a page begun (\pagegoal is \maxdimen on an empty page), or a box,
+-- rule or insertion waiting to go onto the page. 1 or 0.
+local MAXDIMEN = 1073741823
+function M.pending()
+  if tex.nest.ptr > 0 or tex.pagegoal ~= MAXDIMEN then return 1 end
+  for n in node.traverse(tex.lists.contrib_head) do
+    local id = n.id
+    if id == HLIST or id == VLIST or id == RULE or id == INS then return 1 end
+  end
+  return 0
 end
 
 function M.finish()

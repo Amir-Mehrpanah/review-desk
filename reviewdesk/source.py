@@ -13,9 +13,11 @@ Three uses, all from the server:
   last build (in VS Code, by Claude, or with Commit below) stops showing as
   changed without a publish.
 - Commit: one hunk, or all hunks, of a file shown in the desk becomes a commit
-  on the repository's current branch. Only the index and the history are
-  written, never the working tree: the new lines are taken from the
-  working-tree file, after checking that it still has them at that place.
+  on the repository's current branch (a hunk: one unit's piece, diff.py). Only
+  the index and the history are written, never the working tree: the new lines
+  are taken from the working-tree file, after checking that each hunk is still
+  one of the file's hunks against HEAD (diff.current). `review-desk queue
+  commit` commits the same way the hunks on a comment's units (diff.scoped).
 - Discard: the same hunk, or all hunks, of a file thrown away: the working-tree
   file gets HEAD's lines back at that place (all hunks: the file at HEAD). Only
   the working tree is written, as a save is, and only when the file on disk is
@@ -146,8 +148,8 @@ class Source:
         """Commit these hunks of `path` (diff.hunks of HEAD against what the desk
         shows) on the current branch. -> the new commit id.
 
-        Conflict when the repository is not ready or the working-tree file no
-        longer has a hunk's new lines at that place."""
+        Conflict when the repository is not ready or a hunk is no longer one of
+        the working-tree file's hunks against HEAD (diff.current)."""
         message = (message or "").strip()
         if not message:
             raise ValueError("a commit message is required")
@@ -166,6 +168,8 @@ class Source:
             raise repo.Conflict("{} is not UTF-8 text; commit it with git".format(path))
         head = self.show("HEAD", path)
         try:
+            if not diff.current(hunks, head, work):
+                raise diff.Mismatch("a change is not one of its changes against HEAD any more", None)
             new = diff.apply_hunks(head or "", work, hunks)
         except diff.Mismatch as error:
             raise repo.Conflict("{} in {} differs from the desk's copy: {}. Reload the file; "
@@ -210,6 +214,8 @@ class Source:
             new = head
         else:
             try:
+                if not diff.current([hunk], head, work):
+                    raise diff.Mismatch("the change is not one of its changes against HEAD any more", hunk)
                 new = diff.apply_hunks(work, head, [diff.reverse(hunk)])
             except diff.Mismatch as error:
                 raise repo.Conflict("HEAD of {} changed since the desk showed this change ({}). Reload; "

@@ -5,7 +5,9 @@ Everything is a plain JSON file under <data>/review/<project>/:
     comments/<thread id>.json      one thread per file
                                    (a thread all of whose text was deleted is
                                    kept with status "removed", removed_at and
-                                   removed_reason, and shown nowhere)
+                                   removed_reason, and shown nowhere; a comment
+                                   still being written is a thread with status
+                                   "draft", its author's only: see Drafts below)
     blobs/<sha>                    a version of a source file a comment anchor
                                    was made against or last placed in (its
                                    `base`, anchor.py), by its git blob id
@@ -17,7 +19,9 @@ Everything is a plain JSON file under <data>/review/<project>/:
 A pending request is "queued" until Claude claims it (`claim`): the entry then
 carries state "working", the claim time and a short note, until the answer
 moves it to done/ with its final state ("answered"; or "withdrawn", "removed",
-"deleted" when it leaves unanswered). Each request has its own state: an
+"deleted", "stopped" when it leaves unanswered). A reviewer's Stop (`stop`) takes
+a thread's pending requests out of the queue, queued or working, and posts
+"Stopped by NAME." in the thread; agent.py ends the session. Each request has its own state: an
 answer closes the thread's claimed requests (all of its requests when none is
 claimed), so one queued on the thread while a session works stays queued.
 Every read-modify-write here holds the store's file lock, so several Claude
@@ -59,6 +63,7 @@ from . import util
 CLAUDE = "Claude"
 MODELS = {"opus": "opus", "fable": "fable"}   # mention -> the claude CLI's --model value
 ANCHOR_TYPES = ("source", "pdf", "plan", "hitl")
+ACTIVITY = 50       # the steps a working request keeps (step, activity): its Details on the page
 VERDICTS = ("approve", "revise", "withdraw")
 
 
@@ -72,6 +77,10 @@ class NotYours(StoreError):
 
 class Busy(StoreError):
     """Claude has already claimed the request (the server's 409)."""
+
+
+class NothingPending(StoreError):
+    """The thread has no pending request (answered or stopped meanwhile; the server's 409)."""
 
 
 def models_of(cfg, project):
@@ -114,23 +123,25 @@ class Store:
             raise StoreError("bad thread id")
         return os.path.join(self.root, "comments", thread_id + ".json")
 
-    def threads(self):
+    def threads(self, drafts=False):
+        """Every thread; drafts (status "draft", their author's only) only with `drafts`."""
         directory = os.path.join(self.root, "comments")
         out = []
         if os.path.isdir(directory):
             for name in sorted(os.listdir(directory)):
                 if name.endswith(".json") and not name.startswith("."):
                     data = util.read_json(os.path.join(directory, name))
-                    if data:
+                    if data and (drafts or data.get("status") != "draft"):
                         out.append(data)
         done = self._done_names()
         for data in out:
             self._link_answers(data, done)
         return out
 
-    def thread(self, thread_id):
+    def thread(self, thread_id, drafts=False):
+        """A thread by id; a draft only with `drafts` (no reply, status or queue on a draft)."""
         data = util.read_json(self._thread_path(thread_id))
-        if data is None:
+        if data is None or (data.get("status") == "draft" and not drafts):
             raise StoreError("no such thread: " + thread_id)
         return self._link_answers(data, self._done_names())
 
@@ -276,6 +287,86 @@ class Store:
             self._append(thread, author, text, verdict)
         return thread
 
+    # ---- drafts: a comment still being written -----------------------------
+    # A draft is a thread file with status "draft" and one message, its author's text
+    # so far. Only its author sees it (drafts(); threads() and thread() leave drafts
+    # out, so no list, count, build mark, verdict or CLI sees one), it is never queued
+    # for Claude, and place() moves its source anchor through edits as a comment's.
+    # submit_draft makes it an open thread, queued as a new comment would be.
+    def drafts(self, author):
+        """`author`'s drafts."""
+        return [t for t in self.threads(drafts=True) if t["status"] == "draft" and t["author"] == author]
+
+    def add_draft(self, author, anchor, text, claude_chat=False):
+        """A new draft on `anchor` (claude_chat: of an "Ask Claude" chat). -> the thread"""
+        anchor = clean_anchor(anchor)
+        text = _clean_text(text)
+        now = util.now()
+        thread = {"id": util.new_id("c"), "project": self.project, "status": "draft", "author": author,
+                  "created": now, "updated": now, "anchor": anchor,
+                  "messages": [{"id": util.new_id("m"), "author": author, "time": now, "text": text}]}
+        if claude_chat:
+            thread["claude_chat"] = True
+        with self._locked():
+            util.write_json(self._thread_path(thread["id"]), thread)
+        return thread
+
+    def _draft(self, thread_id, author):
+        thread = self.thread(thread_id, drafts=True)
+        if thread["status"] != "draft":
+            raise StoreError("{} is no draft".format(thread_id))
+        if thread["author"] != author:
+            raise NotYours("only its author can change a draft")
+        return thread
+
+    def edit_draft(self, thread_id, author, text):
+        """The draft's text as its author has written it now. -> the thread"""
+        text = _clean_text(text)
+        with self._locked():
+            thread = self._draft(thread_id, author)
+            thread["messages"][0].update(text=text, time=util.now())
+            thread["updated"] = thread["messages"][0]["time"]
+            util.write_json(self._thread_path(thread_id), thread)
+        return thread
+
+    def submit_draft(self, thread_id, author, text):
+        """Post the draft with `text`: an open thread, its message new (and queued for
+        Claude when it mentions @claude, or in a Claude chat). -> the thread"""
+        text = _clean_text(text)
+        with self._locked():
+            thread = self._draft(thread_id, author)
+            thread.update(status="open", created=util.now(), messages=[])
+            self._append(thread, author, text)
+        return thread
+
+    def discard_draft(self, thread_id, author):
+        """Delete the draft: it was never a comment, so nothing of it is kept."""
+        with self._locked():
+            self._draft(thread_id, author)
+            os.unlink(self._thread_path(thread_id))
+
+    def delete_thread(self, thread_id, author):
+        """`author` deletes a whole thread, all of whose messages are theirs or Claude's:
+        it is removed (status "removed", removed_reason "deleted by its author") and
+        its pending requests leave the queue (marked deleted); a request Claude has
+        claimed is refused (Busy). -> the thread"""
+        with self._locked():
+            thread = self.thread(thread_id)
+            if author == CLAUDE or any(m["author"] not in (author, CLAUDE) for m in thread["messages"]):
+                raise NotYours("only a thread all of whose messages are yours can be deleted")
+            pending = self._queue_dir("pending")
+            mine = [(name, util.read_json(os.path.join(pending, name)) or {})
+                    for name in (sorted(os.listdir(pending)) if os.path.isdir(pending) else [])
+                    if name.startswith(thread_id + "--") and name.endswith(".json")]
+            if any(entry.get("state") == "working" for _, entry in mine):
+                raise Busy("Claude is already working on it")
+            for name, entry in mine:
+                self._to_done(name, entry, "deleted")
+            thread.update(status="removed", removed_at=util.now(), removed_reason="deleted by its author")
+            util.write_json(self._thread_path(thread_id), thread)
+        return thread
+    # ---- end drafts ------------------------------------------------------------
+
     # ---- default model: a reviewer's setting -------------------------------
     def _settings_path(self, author):
         return os.path.join(self.root, "settings", util.safe_name(author) + ".json")
@@ -331,7 +422,7 @@ class Store:
         at, rebased = anchor_mod.relocate(text, src, base_text)
         if at["status"] == "removed":
             with self._locked():
-                stored = self.thread(thread["id"])
+                stored = self.thread(thread["id"], drafts=True)
                 if stored["anchor"] == target and stored["status"] != "removed":   # nobody changed it meanwhile
                     stored.update(status="removed", removed_at=util.now(), removed_reason=at["reason"])
                     util.write_json(self._thread_path(thread["id"]), stored)
@@ -340,7 +431,7 @@ class Store:
         elif rebased is not None:
             self.put_blob(text)
             with self._locked():
-                stored = self.thread(thread["id"])
+                stored = self.thread(thread["id"], drafts=True)
                 if stored["anchor"].get("base") == src.get("base"):   # nobody rebased it meanwhile
                     stored["anchor"] = clean_anchor(rebased)
                     util.write_json(self._thread_path(thread["id"]), stored)
@@ -475,7 +566,7 @@ class Store:
 
     def _to_done(self, name, entry, how):
         """Pending entry `name` leaves the queue: to done/, its `state` the final one
-        (answered, withdrawn, removed or deleted; no longer "working") and `how` its time."""
+        (answered, withdrawn, removed, deleted or stopped; no longer "working") and `how` its time."""
         entry[how] = util.now()
         entry["state"] = how
         util.write_json(os.path.join(self._queue_dir("done"), name), entry)
@@ -493,27 +584,65 @@ class Store:
                         path = os.path.join(pending, name)
                         entry = util.read_json(path) or {}
                         entry.update(state="working", claimed=util.now(), claimed_by=by, note=note)
-                        entry.pop("step", None)
-                        entry.pop("step_time", None)
+                        for key in ("step", "step_time", "activity"):
+                            entry.pop(key, None)
                         util.write_json(path, entry)
                         claimed.append(entry)
         if not claimed:
-            raise StoreError("no pending request on thread " + thread_id)
+            raise NothingPending("no pending request on thread " + thread_id)
         return claimed
+
+    def stop(self, thread_id, by):
+        """`by` stops the thread's pending requests, queued or being worked on: they
+        leave the queue (to done/, state "stopped", stopped_by) and a short message
+        says so in the thread, as an answer to them (so it goes with them when their
+        message is deleted). Changes a session already made to files stay. Ending
+        the session itself is agent.py's (Agent.stop). None pending (answered or
+        stopped meanwhile): NothingPending. -> the thread"""
+        with self._locked():
+            thread = self.thread(thread_id)
+            pending = self._queue_dir("pending")
+            mine = [(name, util.read_json(os.path.join(pending, name)) or {})
+                    for name in (sorted(os.listdir(pending)) if os.path.isdir(pending) else [])
+                    if name.startswith(thread_id + "--") and name.endswith(".json")]
+            if not mine:
+                raise NothingPending("Claude's request on this thread has already finished")
+            working = any(entry.get("state") == "working" for _, entry in mine)
+            for name, entry in mine:
+                entry["stopped_by"] = by
+                self._to_done(name, entry, "stopped")
+            text = "Stopped by {}.".format(by)
+            if working:
+                text += " Changes Claude already made to files stay; Discard them in the changes view if unwanted."
+            message = self._append(thread, CLAUDE, text)
+            message["answers"] = [entry["message"] for _, entry in mine if entry.get("message")]
+            util.write_json(self._thread_path(thread_id), thread)
+        return thread
 
     def step(self, thread_id, messages, text):
         """Record what the session working on the thread's requests is doing now: `text`,
-        a short line, started now, on those of `messages` (request message ids) that are
-        still pending and being worked on (one answered meanwhile is left alone)."""
-        text = " ".join((text or "").split())[:200]
+        one line, started now, on those of `messages` (request message ids) that are
+        still pending and being worked on (one answered meanwhile is left alone); it is
+        also the newest of the request's `activity`, its last ACTIVITY steps."""
+        text = " ".join((text or "").split())
         pending = self._queue_dir("pending")
         with self._locked():
+            now = util.now()
             for message in messages:
                 path = os.path.join(pending, "{}--{}.json".format(thread_id, message))
                 entry = util.read_json(path) if os.path.isfile(path) else None
                 if entry and entry.get("state") == "working":
-                    entry.update(step=text, step_time=util.now())
+                    activity = (entry.get("activity") or []) + [{"time": now, "text": text}]
+                    entry.update(step=text, step_time=now, activity=activity[-ACTIVITY:])
                     util.write_json(path, entry)
+
+    def activity(self, thread_id):
+        """The steps of the session working on the thread's requests, oldest first
+        ([{time, text}], at most ACTIVITY); [] when none works on it now."""
+        for entry in self.queue():
+            if entry["thread"] == thread_id and entry.get("state") == "working":
+                return entry.get("activity") or []
+        return []
 
     def requests(self):
         """Thread id -> the state of its pending request: {state, time, note}, and for one

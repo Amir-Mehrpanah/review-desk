@@ -21,11 +21,16 @@
 /* the editor gutter: a narrow strip left of the line numbers */
 .rd-diff { width: 6px; }
 /* a mark spans its whole line, also a wrapped one (CodeMirror wraps each line in a relative div) */
-.CodeMirror-gutter-wrapper:has(.rd-diff-mark), .CodeMirror-gutter-elt:has(> .rd-diff-mark) { top: 0; bottom: 0; }
+.CodeMirror-gutter-wrapper:has(.rd-diff-mark), .CodeMirror-gutter-elt:has(> .rd-diff-cell) { top: 0; bottom: 0; }
+/* a line's cell holds its own change's bar and the deletions just below (or above) it */
+.rd-diff-cell { position: relative; height: 100%; min-height: 1em; }
 .rd-diff-mark { position: relative; width: 4px; height: 100%; min-height: 1em; margin-left: 1px; cursor: pointer; }
 .rd-diff-mark.modified { background: var(--diff-mod); }
 .rd-diff-mark.added { background: var(--diff-add); }
-.rd-diff-mark.deleted { background: none; }
+/* the first line of a change right below another change: a gap, so each change is a bar of its own */
+.rd-diff-mark.after { top: 2px; height: calc(100% - 2px); min-height: 0; }
+.rd-diff-mark.deleted { position: absolute; left: 0; bottom: 0; height: 6px; min-height: 0; background: none; }
+.rd-diff-mark.deleted.top { bottom: auto; top: 0; }
 .rd-diff-mark.deleted::after { content: ""; position: absolute; left: 0; bottom: -4px; border: 4px solid transparent;
                                border-left: 5px solid var(--diff-del); }
 .rd-diff-mark.deleted.top::after { bottom: auto; top: -4px; }

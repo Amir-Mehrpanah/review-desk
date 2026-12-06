@@ -8,7 +8,7 @@ import { hitlPane } from './hitlpane.js';
 import { DiffDesk } from './diff.js';         // diff gutter
 import { StatusMarks } from './statusmarks.js';   // status marks
 import { statusMenu } from './statusmarks.js';   // status edit
-import { SelComment, SPARKLES } from './selcomment.js';   // selection comment
+import { SelComment, SPARKLES, ICON_OUTLINE } from './selcomment.js';   // selection comment; a draft's outline glyph
 import { Grounding } from './grounding.js';   // grounding
 import { CommentMarks } from './commentmarks.js';   // comment highlights
 import { findBar } from './findbar.js';   // editor search box
@@ -44,12 +44,20 @@ async function api(path, body) {
   return data;
 }
 
+// The message line. -> the message's number, for unsay
 function say(text, isError) {
   const el = $('message');
   el.textContent = text || '';
   el.classList.toggle('error', !!isError);
   clearTimeout(say.timer);
   if (text && !isError) say.timer = setTimeout(() => { el.textContent = ''; }, 5000);
+  say.n = (say.n || 0) + 1;
+  return say.n;
+}
+
+// Clear message `n` (say's number) if it is still the one shown: a message said since stays
+function unsay(n) {
+  if (say.n === n) say('');
 }
 
 function when(iso) {
@@ -82,6 +90,7 @@ const S = {
   selected: null,                    // {kind: plan|hitl|thread|source|pdf, ...}
   collapsed: new Set(), docs: new Map(), current: null, files: new Set(),
   defaultModel: null, models: [],    // settings: the reviewer's default model (server-side) and the project's model names
+  engine: null, engines: [],         // settings: the project's LaTeX engine (null: no build) and the choices
 };
 let cm = null;
 let pdf = null;
@@ -447,13 +456,14 @@ async function inverse(where) {
 // ---- navigator -------------------------------------------------------------
 const STATUS_MARK = { done: '✓', live: '●', trial: '◐', stale: '✗', draft: '○', backlog: '◇', redo: '↻' };
 
-// the threads whose anchor has all the fields of `anchor`, e.g. {type: 'plan', node}
+// the threads whose anchor has all the fields of `anchor`, e.g. {type: 'plan', node}; not
+// one's drafts (their composer shows them: myDraft)
 function threadsOn(anchor) {
-  return S.threads.filter((t) => Object.entries(anchor).every(([k, v]) => t.anchor[k] === v));
+  return S.threads.filter((t) => t.status !== 'draft' && Object.entries(anchor).every(([k, v]) => t.anchor[k] === v));
 }
 
-// a thread shown in the lists, the gutter and the pins: open, or all with "open only" off
-function listed(t) { return t.status === 'open' || !$('open-only').checked; }
+// a thread shown in the lists, the gutter and the pins: open (or one's draft), or all with "open only" off
+function listed(t) { return t.status === 'open' || t.status === 'draft' || !$('open-only').checked; }
 
 function openCount(list) { return list.filter((t) => t.status === 'open').length; }
 function commentChip(list) {
@@ -590,7 +600,7 @@ function refreshPlan() {
   return api(`/api/p/${project}/plan`).then((plan) => {
     if (project !== S.project || JSON.stringify(plan) === JSON.stringify(S.plan)) return;
     S.plan = plan;
-    render();   // the plan pane, the detail panel and the status marks
+    render(false);   // the plan pane, the detail panel and the status marks
   }).catch(() => {});
 }
 // a plan node's children as shown: paragraph nodes in their markers' order in the file on disk now (the
@@ -749,21 +759,66 @@ function drawComments(list, filter) {
   for (const t of rows) {
     const first = t.messages[0];
     const lastMsg = t.messages[t.messages.length - 1];
-    list.append(h('div', {
-      class: 'row thread-row' + (t.status === 'resolved' ? ' resolved' : '') +
+    const draft = t.status === 'draft';
+    const row = h('div', {
+      class: 'row thread-row' + (t.status === 'resolved' ? ' resolved' : '') + (draft ? ' draft' : '') +
         (isSelected({ kind: 'thread', id: t.id }) ? ' selected' : ''),
       dataset: { id: t.id }, onclick: () => select({ kind: 'thread', id: t.id }),
     },
       h('span', { class: 'row-main' },
-        h('span', { class: 'row-note' }, t.claude_chat ? claudeBadge() : null, anchorLabel(t.anchor)),
+        h('span', { class: 'row-note' }, draft ? draftIcon() : null, t.claude_chat ? claudeBadge() : null, anchorLabel(t.anchor)),
         h('span', { class: 'row-title clamp' }, first.text),
         h('span', { class: 'row-note' }, `${first.author} · ${when(t.updated || t.created)}` +
           (t.messages.length > 1 ? ` · ${t.messages.length - 1} repl${t.messages.length > 2 ? 'ies' : 'y'}` : ''))),
       t.request ? h('span', { class: 'chip request ' + t.request.state, title: requestLabel(t.request) },
         t.request.state === 'working' ? 'Claude working' : '@claude queued') : null,
-      t.status === 'resolved' ? h('span', { class: 'chip ok' }, 'resolved') : null));
+      t.status === 'resolved' ? h('span', { class: 'chip ok' }, 'resolved') : null,
+      draft ? h('span', { class: 'chip draft', title: 'Not posted yet: only you see it. Click to finish it' }, 'Draft') : null);
+    row.append(rowActions(t, row));
+    list.append(row);
   }
   if (!rows.length) list.append(h('p', { class: 'muted pad' }, $('open-only').checked ? 'No open comments.' : 'No comments yet.'));
+}
+
+// A comments list row's own buttons, so the thread need not be opened: Resolve (Reopen once
+// resolved) and Delete, a draft Delete only; the same endpoints as the detail panel. Delete asks
+// first, in the row (Esc or Cancel keeps it). A thread can be deleted when all of its messages
+// are one's own or Claude's (store.delete_thread). Their clicks and keys stay off the row's open.
+const RESOLVE = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false">' +
+  '<path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+const REOPEN = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false">' +
+  '<path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3M4.5 4v4h4"/></svg>';
+function rowActions(t, row) {
+  const draft = t.status === 'draft', mine = S.user && t.messages.every((m) => m.author === S.user.name || m.author === 'Claude');
+  const icon = (cls, label, svg, onclick) => {
+    const b = h('button', { type: 'button', class: 'row-act ' + cls, title: label, 'aria-label': label, onclick });
+    b.innerHTML = svg;
+    return b;
+  };
+  const box = h('span', { class: 'row-actions', onclick: (ev) => ev.stopPropagation(), onkeydown: (ev) => ev.stopPropagation() });
+  if (!draft) {
+    const open = t.status === 'open';
+    box.append(icon(open ? 'row-resolve' : 'row-reopen', open ? 'Resolve' : 'Reopen', open ? RESOLVE : REOPEN,
+      () => act(`comments/${t.id}/status`, { status: open ? 'resolved' : 'open' }, () => say(open ? 'Comment resolved' : 'Comment reopened'))));
+  }
+  if (!draft && !mine) return box;
+  const del = icon('row-delete', draft ? 'Delete draft' : 'Delete comment', TRASH, () => {
+    if (row.querySelector('.msg-confirm')) return;
+    const cancel = () => { ask.remove(); del.focus(); };
+    const yes = h('button', { type: 'button', class: 'danger', onclick: () => draft
+      ? draftOp(async () => { await api(`/api/p/${S.project}/comments/${t.id}/discard`, {}); forgetDraft(t.id); say('Draft deleted'); await refreshReview(true); })
+      : act(`comments/${t.id}/delete`, { all: true }, () => say('Comment deleted')) }, 'Delete');
+    const question = draft ? 'Delete this draft?' : 'Delete this comment and its replies?';
+    // msg-confirm: in the row (the list redraws only on a change of the comments)
+    const ask = h('div', { class: 'msg-confirm row-confirm', role: 'group', 'aria-label': question,
+      onclick: (ev) => ev.stopPropagation(),
+      onkeydown: (ev) => { ev.stopPropagation(); if (ev.key === 'Escape') { ev.preventDefault(); cancel(); } } },
+      h('span', {}, question), yes, h('button', { type: 'button', class: 'quiet', onclick: cancel }, 'Cancel'));
+    row.append(ask);
+    yes.focus();
+  });
+  box.append(del);
+  return box;
 }
 
 // The hitl items: list, detail panel with verdicts, going to a place (hitlpane.js).
@@ -844,9 +899,9 @@ function updatePins() {
     return { page: r.page, x: r.x + r.w + 4 + 14 * k, y: r.y + r.h / 2, line: true };   // on the line's middle (r.y is its top)
   };
   pdf.setPins(S.threads.filter(() => !S.commentsHidden).map((t) => [t, spot(t)]).filter(([, at]) => at).map(([t, at]) => ({
-    id: t.id, ...at, resolved: t.status === 'resolved',
+    id: t.id, ...at, resolved: t.status === 'resolved', draft: t.status === 'draft',
     active: !S.pinIdle && S.selected && S.selected.kind === 'thread' && S.selected.id === t.id,
-    label: `${t.messages[0].author}: ${t.messages[0].text.slice(0, 120)}`,
+    label: t.status === 'draft' ? `Draft comment: ${t.messages[0].text.slice(0, 120)}` : `${t.messages[0].author}: ${t.messages[0].text.slice(0, 120)}`,
   })));
 }
 
@@ -863,7 +918,8 @@ async function pdfWords(a, b, opts = {}) {
 }
 
 // Redraw what shows the selection: the lists, the detail panel and the PDF pins.
-function render() { drawList(); drawDetail(true); updatePins(); if (diffDesk) diffDesk.update(); /* diff gutter */
+// force false (a poll): the detail panel waits while a box in it is in use (drawDetail).
+function render(force = true) { drawList(); drawDetail(force); updatePins(); if (diffDesk) diffDesk.update(); /* diff gutter */
   if (statusMarks) statusMarks.update(); /* status marks */ }
 
 // A new comment on source text (selected in the editor or in the PDF): its composer, focused.
@@ -892,11 +948,14 @@ function draftKey(el) {
   return JSON.stringify([$('detail').dataset.sel, el.getAttribute('aria-label'), thread && thread.dataset.thread]);
 }
 
+// force: redraw even while a box is in use (the user's own action). The scroll position
+// is kept when the selection drawn is the same one (a refresh), and starts at the top
+// only for another selection.
 function drawDetail(force) {
   if (!force && busyTyping()) { detailBehind = true; return; }
   detailBehind = false;
   const box = $('detail');
-  const scroll = force ? 0 : box.scrollTop;
+  const scroll = box.dataset.sel === JSON.stringify(S.selected) ? box.scrollTop : 0;
   const boxes = () => box.querySelectorAll('textarea, input[type=text]');
   const drafts = new Map([...boxes()].filter((el) => el.value).map((el) => [draftKey(el), el.value]));
   const focused = box.contains(document.activeElement) && draftKey(document.activeElement);
@@ -911,16 +970,18 @@ function drawDetail(force) {
     hitl.detail(box, S.hitl.items.find((i) => i.id === sel.id));
   } else if (sel.kind === 'thread') {
     const t = S.threads.find((x) => x.id === sel.id);
-    if (t) box.append(threadView(t, true)); else box.append(h('p', { class: 'muted' }, 'This comment is gone.'));
+    if (t && t.status === 'draft') draftView(box, t);
+    else if (t) box.append(threadView(t, true)); else box.append(h('p', { class: 'muted' }, 'This comment is gone.'));
   } else if (sel.kind === 'source') {
     const anchor = { type: 'source', file: sel.file, line: sel.line, ch: sel.ch, end_line: sel.end_line, quote: sel.quote,
                      ...(sel.base ? { base: sel.base, start: sel.start, end: sel.end } : { sha: sel.sha, dirty: sel.dirty }) };
     box.append(h('h2', {}, anchorLabel(anchor)), quoteBlock(sel.quote),
-      sel.ask ? composer('Ask Claude', anchor, { ask: true }) : composer('Comment on these lines', anchor));
+      composer(sel.ask ? 'Ask Claude' : 'Comment on these lines', anchor, { ask: !!sel.ask, sel }));
   }
   for (const el of boxes()) {
     const key = draftKey(el);
-    if (!el.value && drafts.has(key)) el.value = drafts.get(key);
+    // a draft's box (data-draft) shows the server's text, which may be behind what was typed
+    if ((!el.value || el.dataset.draft) && drafts.has(key)) el.value = drafts.get(key);
     if (key === focused) el.focus();
   }
   box.scrollTop = scroll;
@@ -1059,35 +1120,159 @@ function claudeBadge() {
   return b;
 }
 
+// ---- drafts: a comment being written, kept on the server (store.py Drafts) ------------
+// What is typed in a new comment's box is saved as its author's draft DRAFT_WAIT ms after the
+// last key and at once when the box loses the focus (leaving it: a selection elsewhere, a click
+// in the PDF): a thread with status "draft", which only its author is sent, never queued for
+// Claude. An empty box makes no draft, and a draft whose box is left empty is deleted. The
+// draft shows as an outline comment glyph in the editor and the PDF and as a Draft row in the
+// comments list; opening it (draftView) gives the same box with its text, to post (submit:
+// an ordinary comment, queued for Claude as any) or delete. A selection's box whose draft is
+// made becomes that draft's view (the selection is the draft's thread), so a redraw keeps it.
+// All the draft requests go one after another (draftOp), the writer of a box (its anchor's, or
+// once made its draft's) outlives a redraw of the box, so one box makes one draft.
+const DRAFT_WAIT = 800;
+let draftChain = Promise.resolve();
+const writers = new Map();   // JSON([anchor, ask]) or 'draft:<id>' -> {id, last, timer}
+function draftOp(fn) {
+  const next = draftChain.then(fn).catch((e) => say(e.message, true));
+  draftChain = next;
+  return next;
+}
+// a draft posted or deleted: its writers go, and it leaves the list, the editor and the PDF at once
+function forgetDraft(id) {
+  for (const [key, w] of writers) if (w.id === id) writers.delete(key);
+  if (!S.threads.some((t) => t.id === id && t.status === 'draft')) return;
+  S.threads = S.threads.filter((t) => t.id !== id);
+  drawList(); drawCommentMarks(); updatePins();
+}
+// one's draft on a plan node or hitl item (their composers show it): its anchor and kind
+function myDraft(anchor, ask) {
+  if (anchor.type !== 'plan' && anchor.type !== 'hitl') return null;
+  return S.threads.find((t) => t.status === 'draft' && t.anchor.type === anchor.type && !!t.claude_chat === !!ask &&
+    (anchor.type === 'plan' ? t.anchor.node === anchor.node : t.anchor.item === anchor.item)) || null;
+}
+// the outline glyph of a draft, in the comments list
+function draftIcon() {
+  const b = h('span', { class: 'draft-icon', title: 'Draft comment', role: 'img', 'aria-label': 'Draft comment' });
+  b.innerHTML = ICON_OUTLINE;
+  return b;
+}
+// a source anchor as sent: its place was taken from the editor's copy of the file; edited since? (sha, dirty)
+// (from the PDF's words: the range of the text the build compiled, `base`; the server checks it)
+function sentAnchor(anchor) {
+  const doc = anchor.type === 'source' && S.docs.get(anchor.file);
+  return anchor.type === 'source' && !anchor.base ? { ...anchor, dirty: anchor.dirty || !doc || doc.dirty || doc.sha !== anchor.sha } : anchor;
+}
+// save box `text` of a composer (anchor, opts) into its writer's draft now; `leaving`: the box lost the focus
+async function writeDraft(w, anchor, opts, text, leaving) {
+  const value = text.value;
+  if (w.failed || value === w.last) return;
+  if (!value.trim()) {   // empty: no draft; one made already goes once the box is left
+    if (!leaving || !w.id) return;
+    await api(`/api/p/${S.project}/comments/${w.id}/discard`, {});
+    forgetDraft(w.id);
+    w.id = null; w.last = '';
+  } else if (w.id) {
+    const t = await api(`/api/p/${S.project}/comments/${w.id}/draft`, { text: value });
+    w.last = value;
+    S.threads = S.threads.map((x) => x.id === t.id ? { ...x, messages: t.messages, updated: t.updated } : x);
+    drawList();   // only its text changed
+    return;
+  } else {
+    let t;
+    try {
+      t = await api(`/api/p/${S.project}/comments/drafts`, { anchor: sentAnchor(anchor), text: value, ...(opts.ask ? { ask_claude: true } : {}) });
+    } catch (e) {   // e.g. the file has unsaved edits: the box keeps the text, posting says the same
+      w.failed = true;
+      say(`Not kept as a draft: ${e.message}`, true);
+      return;
+    }
+    w.id = t.id; w.last = value;
+    writers.set('draft:' + t.id, w);
+    S.threads = [...S.threads, t];
+    if (opts.sel && S.selected === opts.sel) {   // the selection's box is now the draft's (drawDetail keeps its text)
+      S.selected = { kind: 'thread', id: t.id };
+      $('detail').dataset.sel = JSON.stringify(S.selected);
+      keepPlace();
+    }
+  }
+  await refreshReview(false);   // made or gone: its place (at), marks, pins and row
+}
+
+// A draft (one's own, status "draft"): its place and the composer with its text.
+function draftView(box, t) {
+  box.append(h('h2', {}, draftIcon(), t.claude_chat ? claudeBadge() : null,
+    h('a', { href: '#', title: 'Go there', onclick: (ev) => { ev.preventDefault(); goAnchor(t); } }, anchorLabel(t.anchor)),
+    ' ', h('span', { class: 'chip draft' }, 'Draft')));
+  if (t.anchor.quote) box.append(quoteBlock(t.anchor.quote));
+  const label = t.claude_chat ? 'Ask Claude' : { source: 'Comment on these lines', plan: 'Comment on this node', hitl: 'Comment on this item' }[t.anchor.type] || 'Comment';
+  box.append(composer(label, t.anchor, { ask: !!t.claude_chat, draft: t }));
+}
+
 // opts.ask: a chat with Claude (sparkles): the thread's messages go to Claude without @claude
 // opts.angle: a plan node's angle unit: "Add as angle" posts the box's text as an angle of it (angles/<unit>/propose)
+// opts.sel: the selection whose box this is (a new source comment); opts.draft: the draft it shows
+// (else one's draft on its plan node or hitl item: myDraft)
 function composer(label, anchor, opts = {}) {
+  const draft = opts.draft || myDraft(anchor, opts.ask);
+  const key = draft ? 'draft:' + draft.id : JSON.stringify([anchor, !!opts.ask]);
+  if (!writers.has(key)) writers.set(key, { id: draft ? draft.id : null, last: draft ? draft.messages[0].text : '', timer: 0 });
+  const w = writers.get(key);
+  const save = (leaving) => { clearTimeout(w.timer); w.timer = 0; return draftOp(() => writeDraft(w, anchor, opts, text, leaving)); };
   const text = h('textarea', { rows: 3, 'aria-label': label, onkeydown: sendOnCtrlEnter,
-    placeholder: opts.ask ? `Ask Claude about this… (${modelName(S.defaultModel)}; @claude, @opus or @fable picks another)` : 'Write a comment. Mention @claude, @opus or @fable to ask Claude.' });
+    dataset: draft ? { draft: draft.id } : {},
+    oninput: () => { clearTimeout(w.timer); w.timer = setTimeout(() => save(false), DRAFT_WAIT); },
+    // left for a button of its own form (post, delete, add as angle): that button's action deals with the text
+    onblur: (ev) => { if (!text.form.contains(ev.relatedTarget) && (w.timer || (w.id && !text.value.trim()))) save(true); },
+    placeholder: opts.ask ? `Ask Claude about this… (${modelName(S.defaultModel)}; @claude, @opus or @fable picks another)` : 'Write a comment. Mention @claude, @opus or @fable to ask Claude.' },
+    draft ? draft.messages[0].text : '');
   const form = h('form', { class: 'composer' + (opts.ask ? ' ask-claude' : '') + (opts.angle ? ' node-comment' : ''), onsubmit: async (ev) => {
     ev.preventDefault();
     const form = ev.currentTarget;
     if (form.dataset.busy || !text.value.trim()) return;
     form.dataset.busy = '1';   // sending: the button and Ctrl+Enter wait for it
+    clearTimeout(w.timer); w.timer = 0;
     try {
-      // a source comment: its place was taken from the editor's copy of the file; edited since? (sha, dirty)
-      // (from the PDF's words: the range of the text the build compiled, `base`; the server checks it)
-      const doc = anchor.type === 'source' && S.docs.get(anchor.file);
-      const sent = anchor.type === 'source' && !anchor.base ? { ...anchor, dirty: anchor.dirty || !doc || doc.dirty || doc.sha !== anchor.sha } : anchor;
-      const t = await act('comments', { anchor: sent, text: text.value, ...(opts.ask ? { ask_claude: true } : {}) }, (t) => {
+      await draftChain;   // a draft being saved: posted once it is
+      const done = (t) => {
         text.value = '';
+        forgetDraft(t.id);
         if (anchor.type === 'source' || anchor.type === 'pdf') S.selected = { kind: 'thread', id: t.id };
-      });
+      };
+      // a draft: posted as it is now (store.submit_draft); else a new comment
+      const t = w.id ? await act(`comments/${w.id}/submit`, { text: text.value }, done)
+        : await act('comments', { anchor: sentAnchor(anchor), text: text.value, ...(opts.ask ? { ask_claude: true } : {}) }, done);
       if (t) say(opts.ask ? 'Asked Claude' : 'Comment added');
     } finally { delete form.dataset.busy; }
-  } }, opts.ask ? h('div', { class: 'ask-head' }, claudeBadge(), 'Ask Claude', h('span', { class: 'muted ask-model' }, ' · ' + modelName(S.defaultModel))) : null, text,
-    opts.angle ? h('div', { class: 'buttons' }, h('button', { type: 'submit' }, label),
-      h('button', { type: 'button', class: 'add-as-angle', title: 'Add this text as an angle of the node (not a comment)', onclick: async () => {
-        if (!text.value.trim()) return;
-        const out = await act(`angles/${encodeURIComponent(opts.angle)}/propose`, { statement: text.value, outline: '' }, () => { text.value = ''; });
-        if (out) say('Angle added');
-      } }, 'Add as angle'))
-      : h('button', { type: 'submit' }, label));
+  } }, opts.ask ? h('div', { class: 'ask-head' }, claudeBadge(), 'Ask Claude', h('span', { class: 'muted ask-model' }, ' · ' + modelName(S.defaultModel))) : null, text);
+  const discard = w.id || draft ? h('button', { type: 'button', class: 'quiet discard-draft', title: 'Delete this draft', onclick: () => {
+    clearTimeout(w.timer); w.timer = 0;
+    draftOp(async () => {
+      const id = w.id || (draft && draft.id);
+      if (w.id) {   // (left empty, it went already as the box lost the focus)
+        await api(`/api/p/${S.project}/comments/${w.id}/discard`, {});
+        forgetDraft(w.id);
+      }
+      w.id = null; w.last = '';
+      text.value = '';
+      if (S.selected && S.selected.kind === 'thread' && S.selected.id === id) S.selected = null;
+      say('Draft deleted');
+      await refreshReview(true);
+    });
+  } }, 'Delete draft') : null;
+  form.append(opts.angle ? h('div', { class: 'buttons' }, h('button', { type: 'submit' }, label),
+    h('button', { type: 'button', class: 'add-as-angle', title: 'Add this text as an angle of the node (not a comment)', onclick: async () => {
+      if (!text.value.trim()) return;
+      clearTimeout(w.timer); w.timer = 0;
+      await draftChain;
+      const out = await act(`angles/${encodeURIComponent(opts.angle)}/propose`, { statement: text.value, outline: '' }, async () => {
+        text.value = '';
+        if (w.id) { await api(`/api/p/${S.project}/comments/${w.id}/discard`, {}); forgetDraft(w.id); w.id = null; w.last = ''; }
+      });
+      if (out) say('Angle added');
+    } }, 'Add as angle'), discard)
+    : h('div', { class: 'buttons' }, h('button', { type: 'submit' }, label), discard));
   return form;
 }
 
@@ -1117,7 +1302,7 @@ function threadView(t, withAnchor) {
       h('div', { class: 'msg-text' }, m.text));
     box.append(msg);
   }
-  if (t.request) box.append(requestChip(t.request));
+  if (t.request) box.append(requestChip(t.request, t));
   if (t.claude_chat && !withAnchor) box.prepend(h('div', { class: 'ask-head' }, claudeBadge(), 'Chat with Claude'));
   const reply = h('textarea', { rows: 2, placeholder: t.claude_chat ? 'Reply to Claude' : 'Reply (@claude, @opus or @fable asks Claude)', 'aria-label': 'Reply', onkeydown: sendOnCtrlEnter });
   box.append(h('form', { class: 'composer', onsubmit: async (ev) => {
@@ -1167,15 +1352,117 @@ function requestLabel(r) {
   return r.state === 'working' ? 'Claude is working…' + (r.note ? ' ' + r.note : '') + (r.step ? ' — ' + r.step : '')
     : 'queued — waiting for Claude';
 }
-function requestChip(r) {
-  return h('div', { class: 'request-chip ' + r.state, role: 'status' },
-    r.state === 'working' ? h('span', { class: 'spinner', 'aria-hidden': 'true' }) : null,
-    h('span', {}, r.state === 'working' ? 'Claude is working…' : 'queued — waiting for Claude'),
-    r.state === 'working' && r.note ? h('span', { class: 'request-note' }, r.note) : null,
-    r.time ? h('span', { class: 'muted small' }, ' since ' + when(r.time)) : null,
-    r.state === 'working' && r.step ? h('div', { class: 'request-step' }, h('span', { class: 'request-step-text' }, r.step),
+// Stop (thread t's request): asks first, in the chip (Esc or Cancel keeps it running); then
+// POST comments/ID/stop ends the session (or takes the queued request back) and the thread
+// says "Stopped by NAME."; a request that finished meanwhile is a 409, and the page refreshes.
+function requestChip(r, t) {
+  // the first line, Details and Stop at its end; below it the step on one line (cut with …), or,
+  // while Details is open, the activity list instead, whose newest step is that one in full
+  const working = r.state === 'working', open = working && activity.open.has(t.id);
+  const chip = h('div', { class: 'request-chip ' + r.state, role: 'status' }, h('div', { class: 'request-line' },
+    working ? h('span', { class: 'spinner', 'aria-hidden': 'true' }) : null,
+    h('span', {}, working ? 'Claude is working…' : 'queued — waiting for Claude'),
+    working && r.note ? h('span', { class: 'request-note' }, r.note) : null,
+    r.time ? h('span', { class: 'request-since muted small' }, ' since ' + when(r.time)) : null,
+    working ? h('button', { type: 'button', class: 'request-details quiet', 'aria-expanded': String(open),
+      onclick: () => toggleActivity(t), title: 'What this Claude session did lately' }, open ? 'Hide details' : 'Details') : null,
+    h('button', { type: 'button', class: 'request-stop', onclick: () => askStop(chip, r, t),
+      title: working ? 'Stop this Claude session' : 'Cancel this request before Claude starts' }, 'Stop')),
+    working && r.step && !open ? h('div', { class: 'request-step' }, h('span', { class: 'request-step-text' }, r.step),
       r.step_time ? h('span', { class: 'request-step-ago muted small', dataset: { since: r.step_time } }, ago(r.step_time)) : null)
-      : null);
+      : null,
+    open ? activityList(t.id) : null);
+  return chip;
+}
+// Details: a working request's activity, its session's last steps (store.activity: tool calls,
+// its text, subagents, its workflows' progress), newest first, each with its time. Fetched
+// (comments/ID/activity) only while open: on opening and on each poll (refreshActivity).
+const activity = { open: new Set(), lists: new Map() };   // thread ids open; thread id -> its steps
+function activityList(id) {
+  const got = activity.lists.get(id);
+  if (!got) return h('div', { class: 'request-activity muted small' }, 'Loading…');
+  // only steps as store.activity sends them ({time: ISO string, text}); anything else is not drawn
+  const steps = (Array.isArray(got) ? got : []).filter((s) => s && typeof s.text === 'string' && s.text);
+  if (!steps.length) return h('div', { class: 'request-activity muted small' }, 'No steps yet.');
+  return h('ol', { class: 'request-activity', 'aria-label': 'Recent steps of this Claude session' },
+    ...steps.slice().reverse().map((s) => {
+      const at = typeof s.time === 'string' ? new Date(s.time) : null;   // a time it cannot read: none shown
+      return h('li', {}, at && !isNaN(at) ? h('time', { class: 'muted small', datetime: s.time }, at.toLocaleTimeString()) : null,
+        h('span', {}, s.text));
+    }));
+}
+async function toggleActivity(t) {
+  if (activity.open.has(t.id)) { activity.open.delete(t.id); activity.lists.delete(t.id); }
+  else activity.open.add(t.id);
+  updateChips(t);
+  const toggle = document.querySelector(`.thread[data-thread="${t.id}"] > .request-chip .request-details`);
+  if (toggle) toggle.focus();      // the button was redrawn: the focus stays on it
+  if (activity.open.has(t.id)) await refreshActivity();
+}
+// each open Details list fetched again; a changed one replaced in place in its chips (no redraw)
+async function refreshActivity() {
+  for (const id of [...activity.open]) {
+    const t = (S.threads || []).find((x) => x.id === id);
+    if (!t || !t.request || t.request.state !== 'working') { activity.open.delete(id); activity.lists.delete(id); continue; }
+    let steps;
+    try { steps = await api(`/api/p/${S.project}/comments/${id}/activity`); } catch (e) { continue; }
+    if (!activity.open.has(id) || JSON.stringify(steps) === JSON.stringify(activity.lists.get(id))) continue;
+    activity.lists.set(id, steps);
+    for (const old of document.querySelectorAll(`.thread[data-thread="${id}"] > .request-chip > .request-activity`)) {
+      old.replaceWith(activityList(id));
+    }
+  }
+}
+function askStop(chip, r, t) {
+  if (chip.querySelector('.msg-confirm')) return;
+  const stopBtn = chip.querySelector('.request-stop');
+  const cancel = () => { row.remove(); stopBtn.hidden = false; stopBtn.focus(); };
+  const question = r.state === 'working' ? 'Stop Claude? Changes it already made stay.' : 'Cancel this request?';
+  const yes = h('button', { type: 'button', class: 'danger', onclick: async () => {
+    try { await api(`/api/p/${S.project}/comments/${t.id}/stop`, {}); say(r.state === 'working' ? 'Claude stopped' : 'Request cancelled'); }
+    catch (e) { say(e.message, true); }   // finished meanwhile (409): the refresh shows how
+    await refreshReview(true);
+  } }, 'Stop');
+  // msg-confirm: the detail panel waits with its redraws while it is open (busyTyping)
+  const row = h('div', { class: 'msg-confirm request-confirm', role: 'group', 'aria-label': question,
+    onkeydown: (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancel(); } } },
+    h('span', {}, question), yes, h('button', { type: 'button', class: 'quiet', onclick: cancel }, 'Cancel'));
+  stopBtn.hidden = true;
+  chip.append(row);
+  yes.focus();
+}
+// the threads without their requests' steps: equal when a poll brought only new steps
+function withoutSteps(threads) {
+  return (threads || []).map((t) => {
+    if (!t.request) return t;
+    const { step, step_time, ...request } = t.request;
+    return { ...t, request };
+  });
+}
+// A new step shown without a redraw (which would move the scroll, focus, selection and
+// hover the user has): each chip of a working request replaced, and the list chip's title.
+function updateSteps() {
+  for (const t of S.threads) {
+    if (!t.request) continue;
+    updateChips(t);
+    const row = $('side-list').querySelector(`.thread-row[data-id="${t.id}"] .chip.request`);
+    if (row) row.title = requestLabel(t.request);
+  }
+}
+// thread t's request chips drawn again in place
+function updateChips(t) {
+  for (const chip of document.querySelectorAll(`.thread[data-thread="${t.id}"] > .request-chip`)) {
+    const fresh = requestChip(t.request, t), asking = chip.querySelector('.request-confirm');
+    if (!asking) { chip.replaceWith(fresh); continue; }
+    // Stop being confirmed: only Details, the step and the activity change, the question stays (and its focus)
+    const details = chip.querySelector('.request-details'), toggle = fresh.querySelector('.request-details');
+    if (details && toggle) details.replaceWith(toggle);
+    for (const part of ['.request-step', '.request-activity']) {
+      const old = chip.querySelector(part), now = fresh.querySelector(part);
+      if (old) old.remove();
+      if (now) chip.insertBefore(now, asking);
+    }
+  }
 }
 // how long ago an ISO time was: "12 s ago", "3 min ago", "1 h 5 min ago"
 function ago(iso) {
@@ -1285,15 +1572,19 @@ async function refreshReview(force) {
   const [threads, angles, status] = await Promise.all([
     api(`/api/p/${S.project}/comments`), api(`/api/p/${S.project}/angles`), api(`/api/p/${S.project}/status`)]);
   const changed = JSON.stringify([threads, angles]) !== JSON.stringify([S.threads, S.angles]);
+  // only a working request's step changed (store.step, every few seconds): its chips updated in place
+  const stepOnly = changed && JSON.stringify([withoutSteps(threads), angles]) === JSON.stringify([withoutSteps(S.threads), S.angles]);
   S.threads = threads; S.angles = angles; S.repo = status.repo;
   const watched = B.watch;          // a build this page saw running reloads the page itself (buildDone)
   if (!B.reloading) showBuild(status.compile);
   const fromBuild = status.compile && status.compile.build && status.compile.build.bundle === status.bundle;
   if (status.bundle !== S.manifest.bundle_id && !(fromBuild && watched)) newBundle(status.bundle);
   updateStale();
-  if (changed || force) { drawList(); drawDetail(force); drawCommentMarks(); updatePins(); if (groundingMarks) groundingMarks.refreshPop(); }
+  if (stepOnly && !force) updateSteps();
+  else if (changed || force) { drawList(); drawDetail(force); drawCommentMarks(); updatePins(); if (groundingMarks) groundingMarks.refreshPop(); }
   else if (detailBehind) drawDetail();   // a redraw skipped while typing, with comments that did not change since
   if (statusMarks) statusMarks.update();   // status marks: a new plan after a republish
+  if (activity.open.size) await refreshActivity();   // the Details open, each a fetch
 }
 
 async function loadProject(id) {
@@ -1301,7 +1592,7 @@ async function loadProject(id) {
   S.project = id; placed = false;
   S.docs.clear(); S.selected = null; S.planCheck = null; S.planStamp = undefined; S.planFiles = undefined;
   clearEditor();
-  say('Loading…');
+  const loading = say('Loading…');   // cleared at the end unless the reviewer was told something meanwhile (a save)
   await Promise.all([fetchBundle(id), loadSettings(id)]);
   try { S.collapsed = new Set(JSON.parse(localStorage.getItem('rd-collapsed-' + id) || 'null') || defaultCollapsed()); }
   catch (e) { S.collapsed = new Set(defaultCollapsed()); }
@@ -1309,7 +1600,7 @@ async function loadProject(id) {
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem('rd-place-' + id) || 'null'); } catch (e) { /* private mode */ }
   await putPlace(saved || {});
-  say('');
+  unsay(loading);
 }
 
 async function loadPdf(place) {
@@ -1341,7 +1632,8 @@ async function fetchBundle(id) {
   $('bundle-facts').replaceChildren(...[
     `PDF built ${when(S.manifest.created)}` +
       (src.commit ? ` from ${src.commit.slice(0, 8)}${src.dirty ? '+' : ''}` : ''),
-    S.manifest.pdf.pages ? `${S.manifest.pdf.pages} pages` + (b ? `, compiled in ${b.seconds} s` : '') +
+    S.manifest.pdf.pages ? `${S.manifest.pdf.pages} pages` +
+      (b ? `, compiled${b.engine ? ' with ' + (ENGINE_NAMES[b.engine] || b.engine) : ''} in ${b.seconds} s` : '') +
       (b && b.passes ? ` (${b.passes} LaTeX pass${b.passes > 1 ? 'es' : ''})` : '') : null,
     S.manifest.synctex.available ? null : 'No SyncTeX data: links use page numbers',
     level ? `Compiled ${levelText(b)}; compile Full for the final PDF` : null].filter(Boolean).map((t) => h('span', { class: 'tip-line' }, t)));
@@ -1464,28 +1756,26 @@ function compileLevel() {
   const opt = v && [...$('compile-level').options].find((o) => o.value === v && !o.hidden && !o.disabled);
   return opt ? v : 'normal';
 }
-// what a build at the part level holds: a build status or manifest.build (its `part`, once
-// built), or a running build; '' for a full build (a part build that ran as a full one too)
+// what a build at a level other than Full holds: a build status or manifest.build (its `part`,
+// once built), or a running build; '' for a full build (a build that ran as a full one too). An
+// alone build that ran as a part build (`part_build`, bundle.run_build) holds the edited part only
 function levelText(b, short) {
-  if (b.level !== 'part' || b.full_build) return '';
-  return short || !b.part ? 'edited part only' : `only ${b.part}`;
+  if (b.full_build) return '';
+  const level = b.part_build ? 'part' : b.level;
+  if (level === 'part') return short || !b.part ? 'edited part only' : `only ${b.part}`;
+  if (level === 'alone') return short || !b.part ? 'edited part alone, a preview' : `preview of ${b.part} alone`;
+  return '';
 }
 
-// a duration in seconds as the level labels show it
-function secondsText(n) { return n < 10 ? `${Math.round(n * 10) / 10}` : `${Math.round(n)}`; }
+// the level a build was asked for, as its fallback says it (bundle.LEVEL_NAMES)
+const LEVEL_NAMES = { part: 'edited part only', alone: 'edited part alone' };
+function insteadOf(b) { return LEVEL_NAMES[b.level] || 'edited part only'; }
 
 function drawBuild() {
   const info = B.info || {}, btn = $('compile'), st = $('build-status');
   btn.hidden = !info.can_build;
   const run = runningBuild(), b = info.build;
   $('compile-level-label').hidden = !info.can_build;
-  // each level with what this desk measured for the project: its last build's seconds (compile.py durations)
-  const durations = (run && run.project === S.project ? run : b || {}).durations || {};
-  for (const o of $('compile-level').options) {
-    const n = durations[o.value];
-    const label = typeof n === 'number' ? `${o.dataset.label} (last ${secondsText(n)} s)` : o.dataset.label;
-    if (o.textContent !== label) o.textContent = label;
-  }
   if ($('compile-level').value !== compileLevel()) $('compile-level').value = compileLevel();
   btn.textContent = run ? 'Compiling…' : 'Compile';
   btn.setAttribute('aria-busy', run ? 'true' : 'false');
@@ -1525,7 +1815,9 @@ function drawBuild() {
   st.replaceChildren(...(icon ? [icon] : []), ...(clean ? [] : [text]));
   if (clean) st.insertAdjacentHTML('beforeend', INFO);
   st.setAttribute('aria-label', text);
-  st.title = full ? `${clean ? text + '\n' : ''}Full compile instead of the edited part only: ${full}. Click for the build log`
+  const partInstead = !full && (run ? run.project === S.project && run.part_build : b && b.state === 'ok' && b.part_build);
+  st.title = full ? `${clean ? text + '\n' : ''}Full compile instead of the ${insteadOf(run || b)}: ${full}. Click for the build log`
+    : partInstead ? `${clean ? text + '\n' : ''}Edited part only instead of the part alone: ${partInstead}. Click for the build log`
     : clean ? `${text}\nClick for the build log` : levelText(run || b || {}) ? `${text}\nShow the build log` : 'Show the build log';
   st.hidden = !text;
   if (!$('build-dialog').open) return;
@@ -1540,7 +1832,8 @@ function drawBuildDialog() {
   $('build-title').textContent = `Build of ${b.project}${levelText(b) ? ', ' + levelText(b) : ''}`;
   $('build-summary').textContent = `Started by ${b.user} at ${when(b.started)}, ${state}` +
     (levelText(b) ? ' · not the final PDF' : '') +
-    (b.full_build ? ` · full compile instead of the edited part only: ${b.full_build}` : '') +
+    (b.full_build ? ` · full compile instead of the ${insteadOf(b)}: ${b.full_build}` : '') +
+    (b.part_build && !b.full_build ? ` · edited part only instead of the part alone: ${b.part_build}` : '') +
     (b.state === 'failed' && b.message ? ` — ${b.message}` : '') + (b.bundle && b.state === 'ok' ? ` · bundle ${b.bundle}` : '') +
     (b.marks_dropped ? ` · built without marks: the build with marks failed (${b.marks_dropped}); its log is build-marked.log` : '');
   const errs = b.latex_errors || [];
@@ -1685,8 +1978,11 @@ const modelName = (m) => (m ? m[0].toUpperCase() + m.slice(1) : 'Claude\'s defau
 async function loadSettings(id) {
   const out = await api(`/api/p/${id}/settings`);
   S.defaultModel = out.default_model; S.models = out.models;
+  S.engine = out.engine; S.engines = out.engines || [];   // the project's LaTeX engine; null: no build
   drawSettings();
 }
+
+const ENGINE_NAMES = { pdflatex: 'pdfLaTeX', xelatex: 'XeLaTeX', lualatex: 'LuaLaTeX' };
 
 function drawSettings() {
   $('default-model-info').innerHTML = INFO;   // its note is the icon's hover
@@ -1694,6 +1990,13 @@ function drawSettings() {
   sel.replaceChildren(h('option', { value: 'default' }, 'default'),
     ...S.models.map((m) => h('option', { value: m }, m)));
   sel.value = S.defaultModel || 'default';
+  // the LaTeX engine; the Edited part levels need LuaLaTeX (bundle.run_build), compileLevel skips hidden ones
+  $('engine-info').innerHTML = INFO;
+  $('engine-label').hidden = !S.engine;
+  $('engine').replaceChildren(...S.engines.map((e) => h('option', { value: e }, ENGINE_NAMES[e] || e)));
+  $('engine').value = S.engine || '';
+  for (const o of $('compile-level').options) o.hidden = o.value !== 'normal' && S.engine !== 'lualatex';
+  $('compile-level').value = compileLevel();
   $('user-name').textContent = S.user ? S.user.name : '';
 }
 
@@ -1720,6 +2023,14 @@ function wireSettings() {
       S.defaultModel = out.default_model;
       say(`Claude's default model: ${modelName(S.defaultModel)}`);
     } catch (e) { S.defaultModel = was; say(e.message, true); }
+    drawSettings();
+  });
+  // the project's engine, for every viewer's next compile (compile.Builds.set_engine; 409 while a build runs)
+  $('engine').addEventListener('change', async (ev) => {
+    try {
+      S.engine = (await api(`/api/p/${S.project}/engine`, { engine: ev.target.value })).engine;
+      say(`LaTeX engine: ${ENGINE_NAMES[S.engine]}, from the next compile`);
+    } catch (e) { say(e.message, true); }
     drawSettings();
   });
 }

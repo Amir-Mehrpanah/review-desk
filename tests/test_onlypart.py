@@ -356,6 +356,84 @@ class Builds(unittest.TestCase):
         p, out = self.partial(src, full, ["one.tex"])
         self.assertEqual(onlypart.records(out, "main.tex")[1][1][3], 1)
 
+    # ---- the part alone (the alone level): a preview with the full build's numbers
+
+    def run_alone(self, src, full, edited):
+        """The alone build of the edited source: (decision, its output directory, check_alone's
+        verdict), or (decision, None, alone's reason)."""
+        d = onlypart.decide(src, "main.tex", edited, full, "lualatex")
+        self.assertIsNone(d.reason)
+        counters, why = onlypart.alone(d, full, "main.tex")
+        if why:
+            return d, None, why
+        dest = onlypart.write_alone(src, "main.tex", d, counters, "main-alone.tex")
+        self.assertEqual(read(os.path.join(src, dest)).count("\n"), read(os.path.join(src, "main.tex")).count("\n"))
+        out = os.path.join(src, onlypart.OUTPUT_DIR)
+        onlypart.seed(full, out, "main.tex")
+        self.tex(src, onlypart.command(dest, onlypart.OUTPUT_DIR, "main.tex"))
+        return d, out, onlypart.check_alone(full, out, "main.tex", d.part)
+
+    def test_the_part_alone(self):
+        """only the part's pages, its numbers, page numbers and references the full build's; the
+        parts before and after it never read"""
+        for inc in ("input", "include"):
+            with self.subTest(inc=inc):
+                src = self.source(inc)
+                before = self.full_build(src, "full-" + inc)
+                self.edit(src, "chapters/two/sec.tex", "Lorem", "Loremx")
+                d, out, why = self.run_alone(src, before, ["chapters/two/sec.tex"])
+                self.assertIsNone(why)
+                self.assertEqual(d.part.name, "chapters/two")
+                after = self.full_build(src, "after-" + inc)
+                keys = ["ch:two", "sec:two", "eq:two", "fig:two"]
+                self.assertEqual(self.labels(out, keys), self.labels(after, keys))
+                full_rec = onlypart.records(after, "main.tex")[1][d.part.index]
+                mine = onlypart.records(out, "main.tex")[1]
+                self.assertEqual(sorted(mine), [d.part.index])   # no other part read
+                self.assertEqual((mine[d.part.index][0], mine[d.part.index][3]), (full_rec[0], full_rec[3]))
+                self.assertEqual(mine[d.part.index][1], 1)   # the part's first page is the PDF's first
+                log = read(os.path.join(out, "main.log"))
+                self.assertNotIn("A short preface", log)
+                self.assertNotRegex(log, r"Reference `[^']*' on page \S+ undefined")
+                if shutil.which("pdftotext"):   # the full build's pages of the part
+                    first, last = full_rec[1], full_rec[4]
+                    full_pages = subprocess.run(["pdftotext", "-f", str(first), "-l", str(last),
+                                                 os.path.join(after, "main.pdf"), "-"], stdout=subprocess.PIPE).stdout.decode()
+                    self.assertEqual(self.text(out), full_pages)
+                shutil.rmtree(src)
+
+    def test_a_part_that_does_not_start_on_a_page_of_its_own_is_not_built_alone(self):
+        files = dict(FILES, **{"chapters/three.tex": "No page break before this part. " + WORDS})
+        src = self.source("input", files)
+        full = self.full_build(src, "full")
+        self.edit(src, "chapters/three.tex", "No page", "Nox page")
+        _, out, why = self.run_alone(src, full, ["chapters/three.tex"])
+        self.assertIsNone(out)
+        self.assertIn("first page also holds earlier material in the full build", why)
+
+    def test_what_the_parts_left_out_set_differs_alone(self):
+        """the state the parts before set (an acronym's first use, a macro): not there alone; a
+        macro of a part left out is a TeX error (bundle.run_build then builds the edited part
+        only); its first page and numbers are still the full build's"""
+        main = ("\\documentclass{article}\n\\usepackage[acronym]{glossaries}\n\\setacronymstyle{long-short}\n"
+                "\\newacronym{nn}{NN}{neural network}\n\\begin{document}\n"
+                "\\input{one}\n\\input{two}\n\\input{three}\n\\end{document}\n")
+        files = {"one.tex": "\\section{One}First \\gls{nn}.\\newcommand\\later{LATERMACRO}\n",
+                 "two.tex": "\\clearpage\\section{Two}\\label{s:two}Then \\gls{nn}, on page \\thepage.\n",
+                 "three.tex": "\\clearpage\\section{Three}Last.\n"}
+        src = self.source("input", files, main)
+        full = self.full_build(src, "full")
+        self.edit(src, "two.tex", "Then", "And then")
+        _, out, why = self.run_alone(src, full, ["two.tex"])
+        self.assertIsNone(why)
+        if shutil.which("pdftotext"):
+            text = self.text(out)
+            self.assertIn("And then neural network (NN), on page 2.", text)   # the full build: "NN"
+            self.assertNotIn("First", text)
+        self.edit(src, "two.tex", "And then", "And then \\later")
+        _, out, why = self.run_alone(src, full, ["two.tex"])
+        self.assertIn("! Undefined control sequence", read(os.path.join(out, "main.log")))
+
     def test_an_edit_in_the_preamble_needs_a_full_build(self):
         src = self.source("input")
         full = self.full_build(src, "full")

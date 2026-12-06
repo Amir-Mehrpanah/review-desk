@@ -165,7 +165,7 @@ class Instrument(unittest.TestCase):
             threads = [thread(0, "two"), thread(1, "\\cite{k}"), thread(2, "x"), thread(3, "wo"), thread(4, "On"),
                        dict(thread(5, "One"), status="removed")]
             out = commentmarks.instrument(copy, disk, "main.tex", threads, {base: text}.get)
-            self.assertEqual(out["ids"], ["c-0", "c-1"])
+            self.assertEqual(out["ids"], {0: "c-0", 1: "c-1"})
             self.assertEqual({s["id"]: s["reason"] for s in out["skipped"]},
                              {"c-2": "in math", "c-3": "another comment ends at the same place",
                               "c-4": "not at a word's end (before `e`)"})
@@ -190,7 +190,7 @@ class Instrument(unittest.TestCase):
                                                           "end": text.index(line) + len(line)}}
             out = commentmarks.instrument(os.path.join(tmp, "copy"), os.path.join(tmp, "disk"), "main.tex", [t],
                                           {anchor.text_id(text): text}.get)
-            self.assertEqual(out["ids"], ["c-0"])
+            self.assertEqual(out["ids"], {0: "c-0"})
             with open(os.path.join(tmp, "copy", "main.tex")) as handle:
                 self.assertIn("Capacity\\rdpm{0}}\n", handle.read())
 
@@ -216,7 +216,7 @@ class Instrument(unittest.TestCase):
                                                           "base": anchor.text_id(text), "start": text.index("two"), "end": text.index("two") + 3}}
             out = commentmarks.instrument(os.path.join(tmp, "copy"), os.path.join(tmp, "disk"), "main.tex", [t], {}.get,
                                           files=["main.tex"])
-            self.assertEqual((out["ids"], out["words"]["words"]), ([], []))
+            self.assertEqual((out["ids"], out["words"]["words"]), ({}, []))
             self.assertIn("not the file on disk", out["skipped"][0]["reason"])
 
     def test_mark_for_needs_the_same_range_of_the_same_text(self):
@@ -399,7 +399,7 @@ class Build(TexCase):
         helpers.write(os.path.join(source, "main.tex"), FIXTURE)
         for engine in ("pdflatex", "lualatex"):
             made, data, words, pdf = self.same_with_and_without(source, ["main.tex"], engine)
-            self.assertEqual(sorted(data["marks"]), sorted(made["ids"]), engine)   # every mark typeset once, placed
+            self.assertEqual(sorted(data["marks"]), sorted(made["ids"].values()), engine)   # every mark typeset once, placed
             check = commentmarks.verify(pdf, data)
             self.assertEqual((check["checked"], check["off"]), (len(made["ids"]), []), engine)
             starts = {m[0] // 2: m for m in words["marks"] if m[0] % 2 == 0}

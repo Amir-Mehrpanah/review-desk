@@ -94,8 +94,13 @@ LATEXMK_HASH_IGNORE = ('$hash_calc_ignore_pattern{q/xml/}=q/^\\s*<internal packa
                        '$hash_calc_ignore_pattern{q/luc/}=q/^/;')
 # latexmk's line when it ran nothing: no input changed since its last run
 LATEXMK_UP_TO_DATE = re.compile(r"^Latexmk: All targets .* are up-to-date", re.M)
-# the compile levels (run_build): normal, the full build; part, only the edited part (onlypart.py)
-LEVELS = ("normal", "part")
+# the compile levels (run_build): normal, the full build; part, the document up to the end of the
+# edited part (onlypart.py); alone, the edited part alone, a preview (onlypart.write_alone)
+LEVELS = ("normal", "part", "alone")
+# the levels whose one pass runs in PART_DIR, its outputs in onlypart.OUTPUT_DIR, seeded with the full build's
+PASS_LEVELS = ("part", "alone")
+# how the build log names each level that may run as another (FULL_INSTEAD, PART_INSTEAD in compile.py)
+LEVEL_NAMES = {"part": "edited part only", "alone": "edited part alone"}
 # in the build's work_dir: the sources of the last full build, {path: git blob id} (edited_files)
 FULL_SOURCES = "full-sources.json"
 # in the build's work_dir: the copy of the project a part build runs in
@@ -234,8 +239,8 @@ def first_tex_error(path, since=None):
 
 def _no_marks():
     """What instrument() returns when nothing is marked."""
-    return ({"ids": [], "made": {}, "skipped": [], "originals": {}, "words": {"files": [], "words": []},
-             "inserts": {}, "excluded": {}}, {"ids": [], "originals": {}}, {"ids": [], "originals": {}})
+    return ({"ids": {}, "made": {}, "skipped": [], "originals": {}, "words": {"files": [], "words": []},
+             "inserts": {}, "excluded": {}, "word_ranges": {}}, {"ids": {}, "originals": {}}, {"ids": {}, "originals": {}})
 
 
 def run_build(project, source_dir, comments=None, with_marks=None, level="normal", submit=None, after_tex=None):
@@ -245,7 +250,12 @@ def run_build(project, source_dir, comments=None, with_marks=None, level="normal
     the files of that copy changed since the last full build (edited_files, onlypart.py), its
     outputs in onlypart.OUTPUT_DIR there, seeded with the full build's; whenever that cannot
     be exact (onlypart.decide, onlypart.check) the full build runs instead, the reason said
-    as FULL_INSTEAD's line.
+    as FULL_INSTEAD's line. "alone": as "part", but the main file with every other part left
+    out, the part's counters set to the full build's where it starts, the document ended after
+    it and no page before it shipped out (onlypart.write_alone): a preview, its references from
+    the full build; the "part" build instead (`part_build`: why, PART_INSTEAD's line) when the
+    part does not start at the top of a page in the full build (onlypart.alone), starts
+    elsewhere built alone (onlypart.check_alone) or the pass has a TeX error.
     With engine lualatex every pass runs through a warm server (texfork.py) and a full
     build instruments the main file for the part level (onlypart.instrument).
     `comments`: (threads, blob) for the exact comment positions (commentmarks.py),
@@ -256,9 +266,9 @@ def run_build(project, source_dir, comments=None, with_marks=None, level="normal
     that PDF is the result, with `marks_dropped` saying why.
 
     -> {"dir", "out", "pdf", "synctex", "seconds", "peak_rss_mb", "commands", "passes", "level",
-    "part", "full_build", "marks_dropped"}; `dir`: the build copy; `out`: where its outputs
+    "part", "full_build", "part_build", "marks_dropped", "engine"}; `dir`: the build copy; `out`: where its outputs
     are (`dir`, or onlypart.OUTPUT_DIR in it); `commands`: each command run; `passes`: 1 in a
-    part build, None in a full build (latexmk counts its own); `part`: the part built
+    PASS_LEVELS build, None in a full build (latexmk counts its own); `part`: the part built
     (its \\input or \\include name), None in a full build; `full_build`: why a part build
     ran as a full one, else None
     While the build copy's files change (copied, marked, seeded) the locks of its warm servers
@@ -285,8 +295,8 @@ def _run_build(project, source_dir, comments, with_marks, level, hold, submit, a
     engine = build.get("engine", "pdflatex")
     full = os.path.join(build["work_dir"], "src")
     env = build_env(build, os.environ)
-    decision = None
-    if level == "part":
+    decision = counters = part_build = None
+    if level in PASS_LEVELS:
         # decided before any copying where it can be, so the page shows a full build at once (compile.py)
         reason = None
         if engine != "lualatex":   # onlypart.decide's first check, before any copying
@@ -295,7 +305,7 @@ def _run_build(project, source_dir, comments, with_marks, level, hold, submit, a
             reason = "no full build yet"
         if reason:
             hold.close()
-            return _full_instead(project, source_dir, comments, with_marks, reason, submit, after_tex)
+            return _full_instead(project, source_dir, comments, with_marks, reason, submit, after_tex, level)
         src = os.path.join(build["work_dir"], PART_DIR)
         # its output directory (onlypart.seed refills it) neither copied nor deleted by the copy
         own = ("/" + onlypart.OUTPUT_DIR,)
@@ -305,12 +315,17 @@ def _run_build(project, source_dir, comments, with_marks, level, hold, submit, a
         edited, reason = edited_files(project, src, skip=own)
         if reason:
             hold.close()
-            return _full_instead(project, source_dir, comments, with_marks, reason, submit, after_tex)
+            return _full_instead(project, source_dir, comments, with_marks, reason, submit, after_tex, level)
         decision = onlypart.decide(src, main, edited, full, engine)
         if decision.reason:
             hold.close()
-            return _full_instead(project, source_dir, comments, with_marks, decision.reason, submit, after_tex)
-        say("edited part only: {} ({} edited: {})".format(decision.part.name, len(edited), ", ".join(edited[:5])))
+            return _full_instead(project, source_dir, comments, with_marks, decision.reason, submit, after_tex, level)
+        if level == "alone":
+            counters, part_build = onlypart.alone(decision, full, main)
+            if part_build:
+                say("edited part alone: {}; running the edited part only instead".format(part_build))
+                level = "part"
+        say("{}: {} ({} edited: {})".format(LEVEL_NAMES[level], decision.part.name, len(edited), ", ".join(edited[:5])))
         found = decision.found
     else:
         src = full
@@ -329,7 +344,9 @@ def _run_build(project, source_dir, comments, with_marks, level, hold, submit, a
         main_original = handle.read()   # the main file before any mark and any part instrumentation
     names, pins, lines, marked, labels_on = _mark(build, src, source_dir, main, comments, with_marks)
     # the parts, as read before any mark, put on the marked main file (same lines)
-    if decision:
+    if decision and counters:
+        onlypart.write_alone(src, main, decision, counters, dest=main)
+    elif decision:
         onlypart.write(src, main, decision, dest=main)
     elif found:
         why = onlypart.instrument(src, main, found)
@@ -388,7 +405,18 @@ def _run_build(project, source_dir, comments, with_marks, level, hold, submit, a
                 code, said = run(command[:1] + ["-g"] + command[1:])
             codes.append(code)
     seconds = time.time() - started
-    if decision:
+    if counters:
+        # the part alone: as it starts in the full build, and with no TeX error that the material
+        # left out would have prevented (else the edited part only, which runs all before it)
+        error = first_tex_error(job + ".log", started - 1)
+        why = ("a TeX error built alone ({})".format(error) if error else
+               onlypart.check_alone(full, out_dir, main, decision.part))
+        if why:
+            say("edited part alone: {}; running the edited part only instead".format(why))
+            out = run_build(project, source_dir, comments, with_marks, "part", submit, after_tex)
+            out["part_build"] = why
+            return out
+    elif decision:
         why = onlypart.check(full, out_dir, main, decision.part, ignore=PART_MARKS)
         if why:
             return _full_instead(project, source_dir, comments, with_marks, why, submit, after_tex)
@@ -469,8 +497,9 @@ def _run_build(project, source_dir, comments, with_marks, level, hold, submit, a
             "peak_rss_mb": round(peak), "commands": commands, "passes": 1 if decision else None,
             "originals": marked["originals"], "marks": marks,
             "pins": pinned, "words": words, "lines": placed, "level": level,
-            "part": decision.part.name if decision else None, "full_build": None,
-            "marks_dropped": None, "labels": labels}   # labels
+            "part": decision.part.name if decision else None, "full_build": None, "part_build": part_build,
+            "marks_dropped": None, "labels": labels,   # labels
+            "engine": engine}
 
 
 def _cite_marks(path, ids, pdf, pages):
@@ -552,9 +581,10 @@ def part_args(main):
     return onlypart.command(main, onlypart.OUTPUT_DIR, main)[1:]
 
 
-def _full_instead(project, source_dir, comments, with_marks, reason, submit, after_tex):
-    """The full build, run for a part build that cannot be exact, `reason` said (FULL_INSTEAD)."""
-    say("edited part only: {}; running the full build instead".format(reason))
+def _full_instead(project, source_dir, comments, with_marks, reason, submit, after_tex, level="part"):
+    """The full build, run for a build at `level` (PASS_LEVELS) that cannot be done, `reason`
+    said (compile.FULL_INSTEAD)."""
+    say("{}: {}; running the full build instead".format(LEVEL_NAMES[level], reason))
     out = run_build(project, source_dir, comments, with_marks, "normal", submit, after_tex)
     out["full_build"] = reason
     return out
@@ -656,6 +686,10 @@ def edited_files(project, directory, skip=()):
 # `\label{key}` of the sources on that line. A label gets a place only when all of this
 # is exact: its \label is in the sources (not made by a macro), TeX ran it on that line
 # (amsmath runs a display's \label at the display's end) and typeset it exactly once.
+# The same hook takes the desk's position marks (\rdw, \rdpm, \rdlm, \rdle, \rdcm and their
+# number) out of the label's name (\@currentlabelname: hyperref's nameref writes a heading's
+# title, marks and all, to the .aux): the .aux is then the unmarked build's, and an edit
+# that renumbers marks changes no .aux line (no extra pass, no part-build difference).
 LABEL_MACRO_FILE = "rdlabels.tex"
 LABEL_MACROS = r"""% review desk: exact label positions (reviewdesk/bundle.py, labels); build copy only
 \csname newwrite\endcsname\rdlab@out
@@ -674,6 +708,25 @@ LABEL_MACROS = r"""% review desk: exact label positions (reviewdesk/bundle.py, l
     \noexpand\rdlab@annot{/Subtype/Link/Border[0 0 0]/NM(rdlb-\the\rdlab@n)}%
     \write\rdlab@out{\the\rdlab@n\space\noexpand\the\noexpand\ReadonlyShipoutCounter
       \space\the\inputlineno\space\detokenize{#1}}}\x}
+% each mark `\rd<kind> {<number>}` taken out of the label's name, as nameref's sanitizing left
+% it (a string; this top-level hook code runs after the packages'): \rdlab@cut@<kind> splits
+% the name at each mark, the mark \rdlab@end@<kind> put last stops it
+\def\rdlab@mk#1{%
+  \expandafter\edef\csname rdlab@end@#1\endcsname{\detokenize\expandafter{\csname rd#1\endcsname}\string{\string}}%
+  \begingroup\edef\x{\endgroup
+    \def\expandafter\noexpand\csname rdlab@cut@#1\endcsname####1\detokenize\expandafter{\csname rd#1\endcsname}\string{####2\string}####3\noexpand\rdlab@stop{%
+      \noexpand\rdlab@add{####1}\noexpand\rdlab@next{#1}{####3}}}\x}
+\def\rdlab@add#1{\expandafter\def\expandafter\rdlab@acc\expandafter{\rdlab@acc#1}}
+\def\rdlab@next#1#2{\ifx\relax#2\relax\expandafter\@gobble\else\expandafter\@firstofone\fi
+  {\csname rdlab@cut@#1\endcsname#2\rdlab@stop}}
+\def\rdlab@strip#1{\let\rdlab@acc\@empty
+  \edef\rdlab@tmp{\unexpanded\expandafter{\@currentlabelname}\csname rdlab@end@#1\endcsname}%
+  \expandafter\rdlab@go\expandafter{\rdlab@tmp}{#1}%
+  \let\@currentlabelname\rdlab@acc}
+\def\rdlab@go#1#2{\csname rdlab@cut@#2\endcsname#1\rdlab@stop}
+\rdlab@mk{w}\rdlab@mk{pm}\rdlab@mk{lm}\rdlab@mk{le}\rdlab@mk{cm}
+\AddToHook{label}{\ifdefined\@currentlabelname
+  \rdlab@strip{w}\rdlab@strip{pm}\rdlab@strip{lm}\rdlab@strip{le}\rdlab@strip{cm}\fi}
 \fi
 """
 LABEL = re.compile(r"\\label\s*(?:\[[^\]]*\]\s*)?\{([^{}]*)\}")
@@ -1042,8 +1095,8 @@ def build_bundle(project, out_base, do_build=True, comments=None, level="normal"
         manifest["build"] = ({"seconds": build_info["seconds"], "peak_rss_mb": build_info["peak_rss_mb"],
                               "commands": build_info["commands"], "passes": build_info["passes"],
                               "level": build_info["level"], "part": build_info["part"],
-                              "full_build": build_info["full_build"],
-                              "marks_dropped": build_info["marks_dropped"]}
+                              "full_build": build_info["full_build"], "part_build": build_info.get("part_build"),
+                              "marks_dropped": build_info["marks_dropped"], "engine": build_info.get("engine")}
                              if build_info else None)
         util.write_json(os.path.join(staging, "manifest.json"), manifest)
     return os.path.join(out_base, bundle_id), manifest
