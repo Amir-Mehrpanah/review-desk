@@ -1409,9 +1409,18 @@ async function refreshActivity() {
     if (!activity.open.has(id) || JSON.stringify(steps) === JSON.stringify(activity.lists.get(id))) continue;
     activity.lists.set(id, steps);
     for (const old of document.querySelectorAll(`.thread[data-thread="${id}"] > .request-chip > .request-activity`)) {
-      old.replaceWith(activityList(id));
+      swapKeepingScroll(old, activityList(id), (el) => old.replaceWith(el));
     }
   }
+}
+// `put(fresh)` puts fresh where old is; the Details list in old (old itself or inside it) keeps
+// its scroll in fresh's list: the steps the reader looks at stay in place as newer ones come on top
+function swapKeepingScroll(old, fresh, put) {
+  const list = (el) => el && (el.matches('.request-activity') ? el : el.querySelector('.request-activity'));
+  const from = list(old), top = from ? from.scrollTop : 0, height = from ? from.scrollHeight : 0;
+  put(fresh);
+  const to = list(fresh);
+  if (top && to) to.scrollTop = top + to.scrollHeight - height;
 }
 function askStop(chip, r, t) {
   if (chip.querySelector('.msg-confirm')) return;
@@ -1453,14 +1462,13 @@ function updateSteps() {
 function updateChips(t) {
   for (const chip of document.querySelectorAll(`.thread[data-thread="${t.id}"] > .request-chip`)) {
     const fresh = requestChip(t.request, t), asking = chip.querySelector('.request-confirm');
-    if (!asking) { chip.replaceWith(fresh); continue; }
+    if (!asking) { swapKeepingScroll(chip, fresh, (el) => chip.replaceWith(el)); continue; }
     // Stop being confirmed: only Details, the step and the activity change, the question stays (and its focus)
     const details = chip.querySelector('.request-details'), toggle = fresh.querySelector('.request-details');
     if (details && toggle) details.replaceWith(toggle);
     for (const part of ['.request-step', '.request-activity']) {
       const old = chip.querySelector(part), now = fresh.querySelector(part);
-      if (old) old.remove();
-      if (now) chip.insertBefore(now, asking);
+      swapKeepingScroll(old, now, (el) => { if (old) old.remove(); if (el) chip.insertBefore(el, asking); });
     }
   }
 }

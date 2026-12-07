@@ -592,6 +592,23 @@ st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.arg
       return li && li.textContent === 'Check the citation'; }, chipSel, { timeout: 15000 }).catch(() => {});
     const after = { list: await items(), top: await scrollOf(), stepLines: await page.locator(`${chipSel} .request-step`).count(),
       kept: await page.evaluate(() => (document.querySelector('#detail .thread') || { dataset: {} }).dataset.e2eKept === '1') };
+    // a scrolled Details list keeps the steps in view when a newer step comes on top (the redraw it causes)
+    for (let i = 1; i <= 12; i++) step(`Filler step ${i}`);
+    const firstIs = (text) => page.waitForFunction(([sel, t]) => { const li = document.querySelector(`${sel} .request-activity li span`);
+      return li && li.textContent === t; }, [chipSel, text], { timeout: 15000 }).catch(() => {});
+    await firstIs('Filler step 12');
+    const inView = () => page.evaluate((sel) => { const list = document.querySelector(`${sel} .request-activity`);
+      const top = list.getBoundingClientRect().top;
+      const li = [...list.querySelectorAll('li')].find((x) => x.getBoundingClientRect().top >= top - 1);
+      return { scroll: list.scrollTop, text: li ? li.querySelector('span').textContent : null, at: li ? Math.round(li.getBoundingClientRect().top - top) : null }; }, chipSel);
+    await page.evaluate((sel) => { const list = document.querySelector(`${sel} .request-activity`); list.scrollTop = Math.min(60, list.scrollHeight - list.clientHeight); }, chipSel);
+    const scrolled = await inView();
+    step('Newest step');
+    await firstIs('Newest step');
+    const later = await inView();
+    check('a scrolled Details list stays on the steps in view when a newer step arrives and the list is redrawn',
+      scrolled.scroll > 0 && later.scroll > scrolled.scroll && later.text === scrolled.text && Math.abs(later.at - scrolled.at) <= 1,
+      JSON.stringify({ scrolled, later }));
     await page.click(`${chipSel} .request-details`);
     const closed = { lists: await page.locator(`${chipSel} .request-activity`).count(),
       expanded: await page.getAttribute(`${chipSel} .request-details`, 'aria-expanded').catch(() => null),
@@ -618,7 +635,7 @@ st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.arg
       expanded === 'true' && JSON.stringify(opened.map((x) => x[0])) === JSON.stringify(want) && opened.every((x) => x[1]) &&
       JSON.stringify(after.list.map((x) => x[0])) === JSON.stringify(['Check the citation', ...want]) &&
       top > 0 && after.top === top && after.kept && after.stepLines === 0 &&
-      closed.lists === 0 && closed.expanded === 'false' && closed.label === 'Details' && closed.step === 'Check the citation' &&
+      closed.lists === 0 && closed.expanded === 'false' && closed.label === 'Details' && closed.step === 'Newest step' &&
       !after.list.some((x) => /Invalid Date/.test(x[0])) &&
       odd.items === 2 && odd.times === 0 && !/Invalid Date/.test(odd.text) && odd.text.includes('Odd step'),
       JSON.stringify({ expanded, opened, top, after, closed, odd }));
