@@ -10,8 +10,6 @@ from reviewdesk import onlypart
 from tests import helpers
 
 TEX_BIN = helpers.tex_bin()
-LUALATEX = TEX_BIN and os.path.isfile(os.path.join(TEX_BIN, "lualatex"))
-NO_LUA = "no LuaLaTeX: set REVIEW_DESK_TEX to a TeX bin directory with lualatex"
 
 WORDS = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt. "
 FILL = "\n\n".join(WORDS * 6 for _ in range(7))
@@ -63,6 +61,21 @@ def digest(d):
             with open(os.path.join(top, f), "rb") as h:
                 out[os.path.relpath(os.path.join(top, f), d)] = hashlib.sha1(h.read()).hexdigest()
     return out
+
+
+def build_key(d, inputs):
+    """The exact key of a build of directory `d`: every file's path and bytes (the probe and the
+    instrumented main file included) and the build's other inputs (TeX bin, passes, command)."""
+    h = hashlib.sha256(repr(inputs).encode())
+    for top, dirs, files in os.walk(d):
+        dirs.sort()
+        h.update(b"\0dir\0%s\0" % os.path.relpath(top, d).encode())
+        for f in sorted(files):
+            path = os.path.join(top, f)
+            with open(path, "rb") as handle:
+                data = handle.read()
+            h.update(b"\0%s\0%d\0" % (os.path.relpath(path, d).encode(), len(data)) + data)
+    return h.hexdigest()
 
 
 class Parsing(unittest.TestCase):
@@ -117,9 +130,18 @@ class Parsing(unittest.TestCase):
                 self.assertIn(why, p.reason)
 
 
-@unittest.skipUnless(LUALATEX, NO_LUA)
+@helpers.needs_tex("lualatex")
 class Builds(unittest.TestCase):
     """Full build (instrumented) vs the edited-part build of the same edited source."""
+
+    FULL = ["lualatex", "-interaction=nonstopmode", "main.tex"]   # run 3 times: a full build
+    PASSES = 3
+
+    @classmethod
+    def setUpClass(cls):
+        # the full builds made so far, by build_key: many tests build the same source in full
+        cls.cache = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.cache)
 
     def setUp(self):
         self.d = tempfile.mkdtemp()
@@ -130,11 +152,19 @@ class Builds(unittest.TestCase):
         subprocess.run(command, cwd=cwd, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
 
     def full_build(self, src, name):
+        """The instrumented full build of `src` in self.d/name: a copy of the cached build of the
+        same instrumented tree when there is one."""
         d = os.path.join(self.d, name)
         shutil.copytree(src, d, ignore=shutil.ignore_patterns(onlypart.OUTPUT_DIR, "*-onlypart.tex"))
         self.assertIsNone(onlypart.instrument(d, "main.tex"))
-        for _ in range(3):
-            self.tex(d, ["lualatex", "-interaction=nonstopmode", "main.tex"])
+        cached = os.path.join(self.cache, build_key(d, [TEX_BIN, self.PASSES] + self.FULL))
+        if os.path.isdir(cached):
+            shutil.rmtree(d)
+            shutil.copytree(cached, d)
+            return d
+        for _ in range(self.PASSES):
+            self.tex(d, self.FULL)
+        shutil.copytree(d, cached)
         return d
 
     def source(self, inc, files=FILES, main=MAIN):

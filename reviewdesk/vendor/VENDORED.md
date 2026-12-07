@@ -12,3 +12,11 @@ mark annotations of the built PDF (a normally compressed PDF: object streams).
 
 Files taken: the wheel's `pypdf/` package with its licence; `typing_extensions.py`
 (pypdf imports it on Python before 3.11) with its licence.
+
+## The plans tool
+
+`plans.py` is `plantree.py` of the plaude tools (https://github.com/Amir-Mehrpanah/plaude,
+commit `396553a`), copied unmodified: standard library only. `reviewdesk/statusedit.py`
+runs it as `python3 plans.py status <status> <id> --plans-dir DIR` to change a plan
+node's status (it writes the roll-up of the node's ancestors). `$REVIEW_DESK_PLANS`
+names another `plans` executable to use instead.

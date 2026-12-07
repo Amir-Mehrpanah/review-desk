@@ -4,10 +4,9 @@ files on disk, and the one-click Add node (marker line + plan file) and Remove n
 import contextlib
 import io
 import os
-import tempfile
 import unittest
 
-from reviewdesk import bundle, cli, planmarks, server, util
+from reviewdesk import bundle, cli, planmarks, util
 from tests import helpers
 from tests.helpers import Client
 
@@ -20,9 +19,9 @@ def plan_md(plan, parent, extra=""):
         plan, parent, plan, extra)
 
 
-class PlanNodeTest(unittest.TestCase):
+class PlanNodeTest(helpers.ServerMixin, unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = self.case_dir()
         tmp = self.tmp.name
         self.project, self.data, self.top = helpers.make_project(tmp)
         self.plans = self.project["plan_dir"]
@@ -37,14 +36,7 @@ class PlanNodeTest(unittest.TestCase):
         helpers.publish(self.project, self.data)
         cfg = helpers.make_config(tmp, {"demo": {k: v for k, v in self.project.items() if k != "id"}}, data_dir=self.data)
         self.config = os.path.join(tmp, "review-desk.json")
-        self.server, self.base = server.start_in_thread(self.data, config=cfg)
-        self.client = Client(self.base)
-        self.assertEqual(self.client.login("Ann Lee")[0], 200)
-
-    def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.tmp.cleanup()
+        self.serve(self.data, cfg)
 
     def check(self):
         status, body, _ = self.client.call("/api/p/demo/plancheck")

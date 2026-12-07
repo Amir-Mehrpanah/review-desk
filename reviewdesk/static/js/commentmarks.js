@@ -18,10 +18,11 @@ const SHOWN = 3;       // messages in the popover
 const DELAY = 2000;    // ms of hover before the popover shows (as citehover.js, grounding.js)
 
 // Resolved threads keep their grey glyph whatever the comments tab's "open only" filter.
-// app: {cm, S, open(id), pdf}
+// app: {cm, S, open(id), pdf, delay}: delay, when given, replaces DELAY (the browser tests)
 export class CommentMarks {
   constructor(app) {
     this.app = app;
+    this.delay = app.delay || DELAY;
     this.marks = [];
     this.pop = h('div', { id: 'cmt-pop', class: 'cmt-pop', role: 'tooltip', hidden: true });
     this.pop.addEventListener('mouseenter', () => clearTimeout(this.hideTimer));
@@ -99,7 +100,7 @@ export class CommentMarks {
       let at = this.el;   // a redraw may have replaced the hovered element
       if (at && !at.isConnected) at = document.querySelector(`.pin[data-thread="${at.dataset.thread}"]:hover`);
       if (at && at.matches(':hover')) this.show(at);
-    }, DELAY);
+    }, this.delay);
   }
 
   leave() { clearTimeout(this.timer); this.timer = 0; this.hideSoon(); }

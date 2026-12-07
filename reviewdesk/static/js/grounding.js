@@ -65,10 +65,11 @@ const PATHS = {
 const ASK = 100;       // ms after the last edit before its unsaved text goes to the server
 const svg = (kind) => `<svg viewBox="0 0 24 24" width="100%" height="100%" aria-hidden="true" focusable="false">${PATHS[kind]}</svg>`;
 
-// app: {cm, pdf, S, api, redo(record) -> promise, openThread(id)}
+// app: {cm, pdf, S, api, redo(record) -> promise, openThread(id), delay}: delay, when given, replaces DELAY (the browser tests)
 export class Grounding {
   constructor(app) {
     this.app = app;
+    this.delay = app.delay || DELAY;
     this.cites = [];
     this.unchecked = { pdf: [], editor: [] };
     this.marks = new WeakMap(); // per CodeMirror doc, its icons: [{item, shows, bm (bookmark), cite, claims (text marks), ...}]
@@ -134,7 +135,7 @@ export class Grounding {
       clearTimeout(this.hideTimer);
       if (this.popFor === el && !this.pop.hidden) return;
       clearTimeout(this.showTimer);
-      this.showTimer = setTimeout(() => { if (el.isConnected && el.matches(':hover')) this.showPop(c, el); }, DELAY);
+      this.showTimer = setTimeout(() => { if (el.isConnected && el.matches(':hover')) this.showPop(c, el); }, this.delay);
     });
     el.addEventListener('mouseleave', () => { clearTimeout(this.showTimer); this.hideSoon(); });
     el.addEventListener('focus', () => this.showPop(c, el));

@@ -1,7 +1,6 @@
 import os
 import sys
 import tempfile
-import time
 import unittest
 
 from reviewdesk import bundle, compile, repo, source
@@ -13,6 +12,7 @@ class WorkingTreeSaveTest(unittest.TestCase):
     """A desk save writes the project's working-tree file: no commit, no branch."""
 
     def setUp(self):
+        helpers.bundle_clock(self)   # publishes again at once
         self.tmp = tempfile.TemporaryDirectory()
         self.project, self.data, self.top = helpers.make_project(self.tmp.name)
         self.manifest = helpers.publish(self.project, self.data)
@@ -76,6 +76,7 @@ class SnapshotRepoTest(unittest.TestCase):
     """The app's own repository holds refs/desk/published only, never a branch."""
 
     def setUp(self):
+        helpers.bundle_clock(self)   # publishes again at once
         self.tmp = tempfile.TemporaryDirectory()
         self.project, self.data, self.top = helpers.make_project(self.tmp.name)
         self.before = snapshot(self.top)
@@ -99,7 +100,6 @@ class SnapshotRepoTest(unittest.TestCase):
 
     def test_uncommitted_sources_become_one_commit_on_top(self):
         helpers.write(os.path.join(self.top, "tex", "sec", "intro.tex"), helpers.INTRO + "not committed yet\n")
-        time.sleep(1.1)
         manifest = helpers.publish(self.project, self.data)
         self.assertTrue(manifest["source"]["dirty"])
         head = git(self.top, "rev-parse", "HEAD")
@@ -110,6 +110,9 @@ class SnapshotRepoTest(unittest.TestCase):
 class LegacyReviewBranchTest(unittest.TestCase):
     """A repository from before: non-bare, on branch review with an unpulled save.
     A publish leaves both branches as they were and counts the save."""
+
+    def setUp(self):
+        helpers.bundle_clock(self)   # publishes again at once
 
     def test_old_repository_keeps_its_saves(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -138,6 +141,9 @@ class LegacyReviewBranchTest(unittest.TestCase):
 class SnapshotModeTest(unittest.TestCase):
     """A project that is not in git: published is a chain of snapshot commits."""
 
+    def setUp(self):
+        helpers.bundle_clock(self)   # publishes again at once
+
     def test_publish_and_republish(self):
         with tempfile.TemporaryDirectory() as tmp:
             project, data, top = helpers.make_project(tmp, in_git=False)
@@ -147,7 +153,6 @@ class SnapshotModeTest(unittest.TestCase):
             self.assertFalse(work.state()["shared_history"])
             self.assertEqual(sorted(f["path"] for f in manifest["source"]["files"]), ["main.tex", "sec/intro.tex"])
             helpers.write(os.path.join(top, "tex", "main.tex"), "% v2\n")
-            time.sleep(1.1)
             helpers.publish(project, data)
             self.assertEqual(work.show(work.resolve("HEAD"), "main.tex"), "% v2\n")
             self.assertEqual(int(git(work.dir, "rev-list", "--count", repo.PUBLISHED)), 2)
@@ -155,6 +160,9 @@ class SnapshotModeTest(unittest.TestCase):
 
 
 class BecomesGitTest(unittest.TestCase):
+    def setUp(self):
+        helpers.bundle_clock(self)   # publishes again at once
+
     def test_project_put_in_git_after_the_first_publish(self):
         with tempfile.TemporaryDirectory() as tmp:
             project, data, top = helpers.make_project(tmp, in_git=False)
@@ -162,7 +170,6 @@ class BecomesGitTest(unittest.TestCase):
             git(tmp, "init", "-q", top)
             git(top, "add", "-A")
             git(top, "commit", "-q", "-m", "now in git")
-            time.sleep(1.1)
             helpers.publish(project, data)
             work = repo.Repo(data, "demo")
             self.assertTrue(work.state()["shared_history"])
@@ -184,11 +191,11 @@ class BundleTest(unittest.TestCase):
             self.assertEqual([m["project"] for m in bundle.list_projects(data)], ["demo"])
 
     def test_plan_only_refresh_keeps_pdf_and_sources(self):
+        helpers.bundle_clock(self)   # refreshes at once
         with tempfile.TemporaryDirectory() as tmp:
             project, data, top = helpers.make_project(tmp)
             first = helpers.publish(project, data)
             helpers.write(os.path.join(project["plan_dir"], "02-new.md"), "---\nplan: 02-new\nparent: 00-root\nstatus: backlog\ntitle: New\n---\n")
-            time.sleep(1.1)
             directory, manifest = bundle.refresh_bundle(project, data)
             bundle.activate(data, "demo", manifest["bundle_id"])
             self.assertEqual(manifest["plan"]["nodes"], 3)
@@ -212,6 +219,7 @@ class BundleTest(unittest.TestCase):
                 self.assertEqual(handle.read(), plan)
 
     def test_publish_to_another_data_directory_prunes_the_outgoing_copies(self):
+        helpers.bundle_clock(self)   # publishes again at once
         with tempfile.TemporaryDirectory() as tmp:
             project, data, top = helpers.make_project(tmp)
             remote = os.path.join(tmp, "remote")

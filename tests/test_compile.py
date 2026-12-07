@@ -4,7 +4,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 import time
 import unittest
 
@@ -12,23 +11,34 @@ from reviewdesk import bundle, server, source
 from tests import helpers
 from tests.helpers import Client, snapshot
 
-# Writes main.pdf in the build copy, after a pause, so the build is still running
-# while the test looks; prints the edited line so the test can see what was built.
-GOOD = ("import shutil, time; time.sleep({pause}); shutil.copyfile({pdf!r}, 'main.pdf'); "
-        "print(open('sec/intro.tex').read())")
+# Writes main.pdf in the build copy; prints the edited line so the test can see what was built.
+GOOD = "import shutil; shutil.copyfile({pdf!r}, 'main.pdf'); print(open('sec/intro.tex').read())"
+# GOOD once the test has released it (release(), or the temp dir's removal): the build is
+# still running while the test looks.
+HELD = "import os, time\nwhile os.path.exists({hold!r}): time.sleep(0.01)\n" + GOOD.replace("; ", "\n")
 BAD = ("import sys; print('! Undefined control sequence.'); "
        "print('sec/intro.tex:3: Undefined control sequence.'); sys.exit(1)")
 
 
-def make(tmp, script, pause=0.0):
+def make(tmp, script):
     """A git project published once, plus a config whose build runs `script`. -> (cfg, project, data, top)"""
     project, data, top = helpers.make_project(tmp)
     helpers.publish(project, data)
+    helpers.write(hold(tmp), "")
     entry = dict(project)
     entry.pop("id")
     entry["build"] = {"work_dir": os.path.join(tmp, "build"),
-                      "commands": [[sys.executable, "-c", script.format(pause=pause, pdf=project["pdf"])]]}
+                      "commands": [[sys.executable, "-c", script.format(hold=hold(tmp), pdf=project["pdf"])]]}
     return helpers.make_config(tmp, {"demo": entry}, data), project, data, top
+
+
+def hold(tmp):
+    """The file that holds a HELD build while it exists."""
+    return os.path.join(tmp, "hold-build")
+
+
+def release(tmp):
+    os.remove(hold(tmp))
 
 
 def edit(top, text="\\section{Intro}\n\\label{sec:intro}\nEdited in the page.\n\nSecond paragraph.\n"):
@@ -37,17 +47,11 @@ def edit(top, text="\\section{Intro}\n\\label{sec:intro}\nEdited in the page.\n\
     return src.save("sec/intro.tex", text, src.read("sec/intro.tex")[1])
 
 
-class CompileServerTest(unittest.TestCase):
-    def start(self, script, pause=0.0):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.cfg, self.project, self.data, self.top = make(self.tmp.name, script, pause)
-        self.server, self.base = server.start_in_thread(self.data, config=self.cfg)
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-        client = Client(self.base)
-        client.login("Ann Lee")
-        return client
+class CompileServerTest(helpers.ServerMixin, unittest.TestCase):
+    def start(self, script):
+        self.tmp = self.case_dir()
+        self.cfg, self.project, self.data, self.top = make(self.tmp.name, script)
+        return self.serve(self.data, self.cfg)
 
     def wait(self, client, timeout=30):
         deadline = time.time() + timeout
@@ -59,7 +63,7 @@ class CompileServerTest(unittest.TestCase):
         self.fail("the build did not finish")
 
     def test_compile_runs_in_the_background_once_and_clears_the_stale_notice(self):
-        client = self.start(GOOD, pause=1.5)
+        client = self.start(HELD)
         edit(self.top)
         before = snapshot(self.top)
         old = client.call("/api/p/demo/status")[1]
@@ -67,8 +71,9 @@ class CompileServerTest(unittest.TestCase):
         self.assertTrue(old["compile"]["can_build"])
         t0 = time.time()
         status, out, _ = client.call("/api/p/demo/compile", {})
+        started = time.time()
         self.assertEqual(status, 200)
-        self.assertLess(time.time() - t0, 1.0, "starting a build must not wait for it")
+        self.assertLess(started - t0, 1.0, "starting a build must not wait for it")
         self.assertTrue(out["started"])
         self.assertEqual((out["build"]["state"], out["build"]["user"]), ("running", "Ann Lee"))
         # a second click (another reviewer) shows the running build instead of starting one
@@ -85,10 +90,12 @@ class CompileServerTest(unittest.TestCase):
         running = client.call("/api/p/demo/compile")[1]["build"]
         self.assertEqual(running["state"], "running")
         self.assertGreaterEqual(running["elapsed"], 0)
+        release(self.tmp.name)
+        held = time.time() - started
         done = self.wait(client)
         self.assertEqual(done["state"], "ok", done)
         self.assertNotEqual(done["bundle"], old["bundle"])
-        self.assertGreaterEqual(done["seconds"], 1.0)
+        self.assertGreaterEqual(done["seconds"], held)   # the build's time, held until release
         self.assertTrue(any(line.startswith("bundle ") for line in done["log_tail"]), done["log_tail"])
         with open(done["build_log"]) as handle:
             # the build saw the saved edit (its copy carries word marks, commentmarks.py)

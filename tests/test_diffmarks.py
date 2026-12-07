@@ -5,8 +5,7 @@ import unittest
 
 from reviewdesk import anchor, commentmarks, diff, diffmarks
 from tests import helpers
-from tests import test_commentmarks
-from tests.test_commentmarks import FIXTURE, TEX, TexCase
+from tests.test_commentmarks import FIXTURE, TexCase
 
 TEXT = "Intro line.\nThe new words here, \\emph{fine}.\nEnd $x$ text.\n"
 
@@ -86,7 +85,7 @@ class Places(unittest.TestCase):
         self.assertEqual([(m["x0"], m["x1"]) for m in got[0]], [(10, 30), (33, 50)])
 
 
-@unittest.skipUnless(TEX, helpers.NO_TEX)
+@helpers.needs_tex()
 class Build(TexCase):
     """In a real build an added word's underline runs exactly under its typeset box."""
 
@@ -101,7 +100,7 @@ class Build(TexCase):
         words = commentmarks.Words(commentmarks.read_words(os.path.join(marked, "main.rdword"), pins))
         old = FIXTURE.replace("Unindented words", "Unindented")
         got = run(old, FIXTURE, words, name="main.tex")
-        box = test_commentmarks.Build.boxes(self, pdf)["words,"]
+        box = self.boxes(pdf)["words,"]
         [mark] = [m for marks in got for m in marks]
         self.assertEqual(mark["kind"], "added")
         self.assertAlmostEqual(mark["x0"], box[0], delta=0.1)
@@ -110,7 +109,7 @@ class Build(TexCase):
         [mark] = [m for marks in run(FIXTURE.replace("Unindented words", "Unindented old words"), FIXTURE, words,
                                      name="main.tex") for m in marks]
         self.assertEqual((mark["kind"], mark["text"]), ("removed", "old"))
-        self.assertAlmostEqual(mark["x"], test_commentmarks.Build.boxes(self, pdf)["Unindented"][2], delta=0.1)
+        self.assertAlmostEqual(mark["x"], self.boxes(pdf)["Unindented"][2], delta=0.1)
 
 
 if __name__ == "__main__":

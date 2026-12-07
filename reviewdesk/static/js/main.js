@@ -16,6 +16,17 @@ import { findBar } from './findbar.js';   // editor search box
 const $ = (id) => document.getElementById(id);
 const CM = window.CodeMirror;
 
+// The page's timings in ms: the live poll (every `poll`; the comments every 5th poll while no
+// @claude request is pending), the build poll while a build runs, and the hover delay of the
+// popovers (null: each module's own). URL parameters ?poll=, ?buildPoll= and ?hover= set them
+// (the browser tests, tests/e2e/run.mjs); without them the page runs at these defaults.
+const TIMING = (() => {
+  const q = new URLSearchParams(location.search);
+  const ms = (name, fallback) => { const v = Number(q.get(name)); return q.has(name) && v > 0 ? v : fallback; };
+  return { poll: ms('poll', 4000), buildPoll: ms('buildPoll', 1500), hover: ms('hover', null) };
+})();
+let polls = 0;   // live polls done (pollLive and the comments' refresh, when due, both settled)
+
 // the status icons (stale PDF in the PDF bar; clean build, full compile in the header): one 24-unit viewBox at 14 px, stroked in currentColor
 const statusSvg = (d) => '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path fill="none" ' +
   `stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="${d}"/></svg>`;
@@ -1266,10 +1277,13 @@ function composer(label, anchor, opts = {}) {
       if (!text.value.trim()) return;
       clearTimeout(w.timer); w.timer = 0;
       await draftChain;
-      const out = await act(`angles/${encodeURIComponent(opts.angle)}/propose`, { statement: text.value, outline: '' }, async () => {
-        text.value = '';
-        if (w.id) { await api(`/api/p/${S.project}/comments/${w.id}/discard`, {}); forgetDraft(w.id); w.id = null; w.last = ''; }
-      });
+      // the draft of this text (if saved) is deleted by the same request that adds the angle (store.propose_angle):
+      // no refresh in between can show the angle added and the box filled again from the draft
+      const out = await act(`angles/${encodeURIComponent(opts.angle)}/propose`,
+        { statement: text.value, outline: '', ...(w.id ? { draft: w.id } : {}) }, async () => {
+          text.value = '';
+          if (w.id) { forgetDraft(w.id); w.id = null; w.last = ''; }
+        });
       if (out) say('Angle added');
     } }, 'Add as angle'), discard)
     : h('div', { class: 'buttons' }, h('button', { type: 'submit' }, label), discard));
@@ -1863,7 +1877,7 @@ function showBuild(info) {
   const run = runningBuild();
   if (run && run.project === S.project) B.watch = run.id;
   if (run) {
-    if (!B.poll) B.poll = setInterval(pollBuild, 1500);
+    if (!B.poll) B.poll = setInterval(pollBuild, TIMING.buildPoll);
     if (!B.tick) B.tick = setInterval(drawBuild, 1000);
   } else {
     clearInterval(B.poll); clearInterval(B.tick); B.poll = B.tick = null;
@@ -2099,16 +2113,16 @@ function wire() {
   $('detail').addEventListener('focusout', (ev) => {
     if (detailBehind && !$('detail').contains(ev.relatedTarget)) setTimeout(() => { if (detailBehind) drawDetail(); }, 0);
   });
-  // every 20 s; every 4 s while an @claude request is queued or being worked on
+  // the comments every 20 s; every 4 s while an @claude request is queued or being worked on (TIMING)
   let lastRefresh = Date.now();
   setInterval(() => {
     if (document.hidden || !S.project || !S.user) return;
-    pollLive().catch(() => {});
+    const live = pollLive().catch(() => {});
     const pending = (S.threads || []).some((t) => t.request);
-    if (!pending && Date.now() - lastRefresh < 20000) return;
+    if (!pending && Date.now() - lastRefresh < 5 * TIMING.poll) { live.then(() => { polls++; }); return; }
     lastRefresh = Date.now();
-    refreshReview().catch(() => {});
-  }, 4000);
+    Promise.all([live, refreshReview().catch(() => {})]).then(() => { polls++; });
+  }, TIMING.poll);
 
   // the age of each step shown (requestChip) goes on between the polls
   setInterval(() => {
@@ -2175,7 +2189,8 @@ async function boot() {
   placeDetail();
   wire();
   // hitlBase(path): the selected hitl item's base revision when `path` is one of its places, else null
-  window.reviewDesk = { S, pdf, cm, layout, openFile, save, refreshPlanCheck, hitlBase: hitl.baseFor };          // for the browser tests and for debugging
+  window.reviewDesk = { S, pdf, cm, layout, openFile, save, refreshPlanCheck, hitlBase: hitl.baseFor,          // for the browser tests and for debugging
+                        timing: TIMING, get polls() { return polls; } };
   // diff gutter: changes against the hitl item's base or HEAD, in the editor and the PDF (diff.js)
   // restored: a Discard rewrote the file on disk; the desk shows it as after a save (the
   // repo state, grounding) and a change on disk (the editor's text, comments, plan markers)
@@ -2201,16 +2216,17 @@ async function boot() {
   // redo: a Claude chat on exactly one \cite (a record's, or an unchecked one's: ground it, or
   // for a placeholder suggest citations), or the pending one, opened in the comments pane
   const openThread = (id) => { ensureDetail(); select({ kind: 'thread', id }, { stay: true }); };
-  groundingMarks = new Grounding({ cm, pdf, S, api, curLineOf, openThread, bib: () => citeHover.entries(),
+  groundingMarks = new Grounding({ cm, pdf, S, api, curLineOf, openThread, bib: () => citeHover.entries(), delay: TIMING.hover,
     redo: async (body, what) => {
       const out = await act('grounding/redo', body);
       if (out) { openThread(out.thread.id); say(out.created ? `Asked Claude: ${what}` : `Already asked Claude: ${what}`); }
       return out;
     } });
-  citeHover = new CiteHover({ pdf, S, api });   // the citation hover card
+  citeHover = new CiteHover({ pdf, S, api, delay: TIMING.hover });   // the citation hover card
   window.reviewDesk.citeHover = citeHover;
   // comment highlights: a source comment's text highlighted; hover shows the thread, a click opens it
-  commentMarks = new CommentMarks({ cm, S, pdf, open: (id) => select({ kind: 'thread', id }, { stay: true }) });
+  commentMarks = new CommentMarks({ cm, S, pdf, open: (id) => select({ kind: 'thread', id }, { stay: true }), delay: TIMING.hover });
+  window.reviewDesk.commentMarks = commentMarks;
   window.reviewDesk.grounding = groundingMarks;
   const session = await api('/api/session');
   if (!session.user) { showLogin(); return; }

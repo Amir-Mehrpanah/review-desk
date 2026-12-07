@@ -7,7 +7,7 @@ import unittest
 
 from reviewdesk import anchor, commentmarks, linemarks
 from tests import helpers
-from tests.test_commentmarks import FIXTURE, ROOT, TEX, TexCase
+from tests.test_commentmarks import FIXTURE, ROOT, TexCase
 
 
 def marked_at(text, main=False):
@@ -136,11 +136,12 @@ class Bars(unittest.TestCase):
             [{"page": 21, "left": 72.0, "top": 650, "bottom": 638, "tick": False}]])
 
 
-@unittest.skipUnless(TEX, helpers.NO_TEX)
+@helpers.needs_tex("lualatex")
 class Build(TexCase):
     """Line marks on every line, together with a comment mark at every word's end and
-    the word marks, all in the same original text, change nothing typeset; each sits
-    at a word's start or end, and a bar covers its lines."""
+    the word marks, all in the same original text (as bundle.py builds), change nothing
+    typeset; each sits at a word's start or end, a bar covers its lines, and a selection
+    in the PDF maps back to its source words."""
 
     def same_with_and_without(self, source, names, engine, texbuild=False):
         tmp = tempfile.mkdtemp()
@@ -152,6 +153,8 @@ class Build(TexCase):
         pins = commentmarks.instrument(marked, source, "main.tex", threads, blob, files=names)
         made = linemarks.instrument(marked, source, "main.tex", names, pins)
         self.assertGreater(len(made["ids"]), 20)
+        self.assertGreater(len(pins["ids"]), 20)
+        self.assertGreater(len(pins["words"]["words"]), 20)
         a, b = self.compile(plain, engine, texbuild), self.compile(marked, engine, texbuild)
         self.assertEqual(self.text(a), self.text(b), engine)
         self.assertEqual(self.text(a, "-bbox").replace(a.encode(), b""), self.text(b, "-bbox").replace(b.encode(), b""), engine)
@@ -162,11 +165,12 @@ class Build(TexCase):
         self.assertEqual((check["checked"], check["off"]), (len(made["ids"]), []), engine)
         # the comment and word marks sharing places with the line marks: each still typeset once, exact
         pinned = commentmarks.read(os.path.join(marked, "main.rdpin"), pins, b)
-        self.assertEqual(len(pinned["marks"]), len(pins["ids"]), engine)
-        self.assertEqual(commentmarks.verify(b, pinned)["off"], [], engine)
+        self.assertEqual(sorted(pinned["marks"]), sorted(pins["ids"].values()), engine)   # every comment mark placed
+        check = commentmarks.verify(b, pinned)
+        self.assertEqual((check["checked"], check["off"]), (len(pins["ids"]), []), engine)
         words = commentmarks.read_words(os.path.join(marked, "main.rdword"), pins)
         self.assertEqual(len([m for m in words["marks"] if m[0] % 2 == 0]), len(pins["words"]["words"]), engine)
-        return made, data, b
+        return made, data, b, pinned, words
 
     def test_fixture_unchanged_and_marks_at_word_starts_and_ends(self):
         source = tempfile.mkdtemp()
@@ -177,7 +181,8 @@ class Build(TexCase):
                                "next {group end}%\n\n\\begin{thebibliography}")
         helpers.write(os.path.join(source, "main.tex"), text)
         for engine in ("pdflatex", "lualatex"):
-            _made, data, pdf = self.same_with_and_without(source, ["main.tex"], engine)
+            _made, data, pdf, pinned, wordmarks = self.same_with_and_without(source, ["main.tex"], engine)
+            self.word_positions_and_selection(text, pdf, pinned, wordmarks, engine)
             lines = data["files"]["main.tex"]
             for words in ("label.", "bold words", "emphasis}.", "a comment%", "group end"):
                 n = text[:text.index(words)].count("\n") + 1
@@ -194,6 +199,33 @@ class Build(TexCase):
             self.assertEqual((bar["page"], bar["tick"]), (1, False), engine)
             inside = [bar["bottom"] < middle(w) < bar["top"] for w in ("heading", "The", "middle.", "Run-in.")]
             self.assertEqual(inside, [False, True, True, False], (engine, bar))
+
+    def word_positions_and_selection(self, text, pdf, pinned, words, engine):
+        """The word and comment marks read back at the word's start and end, on its baseline; a
+        click on a word, and a selection, in the PDF -> the source words."""
+        starts = {m[0] // 2: m for m in words["marks"] if m[0] % 2 == 0}
+        ends = {m[0] // 2: m for m in words["marks"] if m[0] % 2}
+        self.assertEqual(len(starts), len(words["words"]), engine)   # every word typeset once
+        box = self.boxes(pdf)
+        quoted = next(i for i, (_, s, _e) in enumerate(words["words"]) if text.startswith("Unindented", s))
+        x0, y0, x1, y1 = box["Unindented"]
+        self.assertAlmostEqual(starts[quoted][2], x0, delta=0.1)
+        self.assertAlmostEqual(ends[quoted][2], x1, delta=0.1)
+        b, page, x, y, up, down = starts[quoted]
+        self.assertLess(abs(y - y0), 4)
+        self.assertTrue(y0 <= y + (up - down) / 2 <= y1, (y, up, down, y0, y1))
+        tid = next(t for t, m in pinned["marks"].items() if text.startswith("Unindented", m["start"]))
+        self.assertAlmostEqual(pinned["marks"][tid]["x"], x1, delta=0.1)
+        index = commentmarks.Words(words)
+        mid = lambda w: {"page": 1, "x": (box[w][0] + box[w][2]) / 2, "y": (box[w][1] + box[w][3]) / 2}
+        pick = lambda a, b: index.select(mid(a), mid(b), {"main.tex": text}.get)
+        got = lambda a, b: text[pick(a, b)["start"]:pick(a, b)["end"]]
+        self.assertEqual(got("Unindented", "Unindented"), "Unindented", engine)
+        self.assertEqual(got("Unindented", "words,"), "Unindented words,", engine)
+        self.assertEqual(got("emphasised", "emphasised"), "emphasised", engine)
+        self.assertEqual(got("+", "+"), "$a+b$", engine)   # math has no word mark: what lies between the words around it
+        self.assertEqual(got("italic.", "italic."), "italic", engine)   # `\emph{italic}.`: just the word, no `}.`
+        self.assertEqual(got("final", "final"), "final", engine)       # before a % comment that ends the paragraph
 
     def test_example_paper_unchanged(self):
         self.same_with_and_without(os.path.join(ROOT, "examples", "paper"),

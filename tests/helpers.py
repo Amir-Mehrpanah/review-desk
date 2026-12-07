@@ -1,13 +1,18 @@
 """Shared set-up for the tests: a throwaway project in git, published without
 a TeX run; a config file; an HTTP client with a cookie; a project snapshot."""
+import itertools
 import json
 import os
 import shutil
 import subprocess
+import tempfile
+import time
+import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
-from reviewdesk import bundle, config
+from reviewdesk import bundle, config, server
 
 ENV = dict(os.environ, GIT_AUTHOR_NAME="Owner", GIT_AUTHOR_EMAIL="owner@example.org",
            GIT_COMMITTER_NAME="Owner", GIT_COMMITTER_EMAIL="owner@example.org")
@@ -16,15 +21,77 @@ INTRO = "\\section{Intro}\n\\label{sec:intro}\nFirst paragraph.\n\nSecond paragr
 
 def tex_bin():
     """The TeX bin directory for the tests that run TeX: $REVIEW_DESK_TEX when set, else
-    the directory of the pdflatex on PATH, else None (those tests skip)."""
+    the directory of the pdflatex on PATH, else None (those tests skip). REVIEW_DESK_TEX=none:
+    None, a run without TeX (tests/run.py quick)."""
     chosen = os.environ.get("REVIEW_DESK_TEX")
+    if chosen == "none":
+        return None
     if chosen:
         return chosen if os.path.isfile(os.path.join(chosen, "pdflatex")) else None
     found = shutil.which("pdflatex")
     return os.path.dirname(found) if found else None
 
 
-NO_TEX = "no TeX: set REVIEW_DESK_TEX to a TeX bin directory or put pdflatex on PATH"
+NO_TEX = "no TeX: REVIEW_DESK_TEX is none, or names no TeX bin directory, or no pdflatex is on PATH"
+
+
+def latex_defines(macro):
+    """Whether the LaTeX format of the chosen TeX bin (tex_bin) defines \\`macro`: asked of its
+    pdflatex, once per macro."""
+    if macro not in _DEFINES:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = subprocess.run([os.path.join(tex_bin(), "pdflatex"), "-interaction=nonstopmode", "-output-directory", tmp,
+                                  "\\ifdefined\\%s\\typeout{RD:yes}\\else\\typeout{RD:no}\\fi\\stop" % macro],
+                                 cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+        _DEFINES[macro] = b"\nRD:yes" in out
+    return _DEFINES[macro]
+
+
+_DEFINES = {}
+# what bundle.py's label places and plain nameref titles need: LaTeX's label hook (2023-06 on)
+LABEL_HOOK = "AddToHookWithArguments"
+
+
+def needs_tex(*tools, macro=None):
+    """Skip decorator for a test that runs TeX: the chosen TeX bin (tex_bin) must exist, hold
+    every one of `tools` (such as "lualatex", "latexmk") and, given `macro`, have a LaTeX that
+    defines it (what the code under test needs of the kernel); else the test skips and says
+    what is missing."""
+    found = tex_bin()
+    if not found:
+        return unittest.skip(NO_TEX)
+    missing = [t for t in tools if not os.path.isfile(os.path.join(found, t))]
+    if missing:
+        return unittest.skip("no {} in the TeX bin {}: set REVIEW_DESK_TEX to a TeX bin directory "
+                             "that has it".format(" or ".join(missing), found))
+    if macro and not latex_defines(macro):
+        return unittest.skip("the LaTeX in {} has no \\{}: set REVIEW_DESK_TEX to a newer TeX bin directory".format(found, macro))
+    return lambda test: test
+
+
+class _BundleClock:
+    """The time module as bundle.py sees it under bundle_clock: gmtime() is the next second of
+    an explicit count; everything else is the time module's."""
+
+    def __init__(self, start):
+        self.seconds = itertools.count(start)
+
+    def gmtime(self, secs=None):
+        return time.gmtime(next(self.seconds) if secs is None else secs)
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def bundle_clock(case):
+    """Explicit bundle times for the TestCase `case` until its cleanup: a new bundle's id (its
+    UTC second, bundle._stage) is one second after the previous one, so the test publishes
+    again at once instead of waiting for the wall clock's next second. The count starts at the
+    second before now: a publish by another process (a Compile build, on the wall clock) never
+    shares the first bundle's second; bundle._stage still waits on any id that exists."""
+    patcher = mock.patch.object(bundle, "time", _BundleClock(int(time.time()) - 1))
+    patcher.start()
+    case.addCleanup(patcher.stop)
 
 
 def git(directory, *args):
@@ -121,3 +188,25 @@ class Client:
 
     def login(self, name):
         return self.call("/api/session", {"name": name})
+
+
+class ServerMixin:
+    """For a unittest.TestCase that serves a data dir in setUp: case_dir() and serve() register
+    their own cleanups, so the case needs no tearDown."""
+
+    def case_dir(self):
+        """The test's temporary directory, removed at cleanup; its bundles get explicit times
+        (bundle_clock), as the server republishes after each change. -> tempfile.TemporaryDirectory"""
+        bundle_clock(self)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return tmp
+
+    def serve(self, data, config=None, name="Ann Lee"):
+        """Serve `data` (self.server, self.base) and log self.client in as `name`; stopped at cleanup."""
+        self.server, self.base = server.start_in_thread(data, config=config)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.client = Client(self.base)
+        self.assertEqual(self.client.login(name)[0], 200)
+        return self.client

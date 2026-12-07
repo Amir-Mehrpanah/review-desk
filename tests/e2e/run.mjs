@@ -1,6 +1,14 @@
-// End-to-end check in a real headless browser (Playwright). See tests/e2e/README.md.
-//   node run.mjs --base http://127.0.0.1:PORT --data DIR --project paper --browser chromium \
-//        --exe /path/to/browser --shots DIR --user NAME --playwright /path/to/node_modules/playwright-core
+// End-to-end check in a real headless browser (Playwright), in sections. See tests/e2e/run.sh.
+//   node run.mjs --data DIR --source CLONE --prefix DIR --config FILE --pristine DIR --project paper \
+//        --browser chromium --exe /path/to/browser --shots DIR --user NAME --plan JSON \
+//        --playwright /path/to/node_modules/playwright-core [--only SECTION,...] [--shard I/N]
+// (run.sh prepares those and runs this; --shard I/N: every Nth chosen section from the Ith)
+//   node run.mjs --list          the sections, one per line: name, then what it checks
+// Each section starts from the published state (fresh.mjs: run.sh's snapshot put back, a server of
+// its own, a new browser context, logged in) and makes what it needs itself (comments, edits, plan
+// files, through the page, the CLI or the files on disk), so it runs alone and in any company.
+// The page runs with short timings (TIMING, the page's URL parameters: live poll, build poll, hover
+// delay); the section "defaults" checks the page without them, at its real timings.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -9,14 +17,18 @@ import { fileURLToPath } from 'node:url';
 import { checkPlacement } from './grounding_place.mjs';
 import { checkEditKeepsIcons, checkLocalCites, checkUnsavedKeepsOthers } from './grounding_edit.mjs';
 import { checkDiffUnderline } from './diff_underline.mjs';
+import { FreshDesk } from './fresh.mjs';
 
 const args = {};
-for (let i = 2; i < process.argv.length; i += 2) args[process.argv[i].replace(/^--/, '')] = process.argv[i + 1];
-const require = createRequire(import.meta.url);
-const pw = require(args.playwright || 'playwright-core');
+for (let i = 2; i < process.argv.length; i++) {
+  const key = process.argv[i].replace(/^--/, '');
+  if (key === 'list') args.list = true; else args[key] = process.argv[++i];
+}
 const here = path.dirname(fileURLToPath(import.meta.url));
 const cli = path.resolve(here, '..', '..', 'review-desk');
 const plan = JSON.parse(args.plan || '{}');   // per-project expectations, see run.sh
+// the page's timings in the browser tests (ms; main.js TIMING): the live poll, the build poll, the hover delay
+const TIMING = 'poll=300&buildPoll=300&hover=300';
 
 const results = [];
 let failed = 0;
@@ -25,21 +37,48 @@ function check(name, ok, detail) {
   if (!ok) failed++;
 }
 
-const browser = await pw[args.browser || 'chromium'].launch({ headless: true, executablePath: args.exe || undefined });
-const context = await browser.newContext({ viewport: { width: 1680, height: 1000 } });
-const page = await context.newPage();
+// ---- sections ------------------------------------------------------------------
+// section(name, what it checks, run); each in a fresh desk (see the top)
+const SECTIONS = [];
+const section = (name, what, run) => SECTIONS.push({ name, what, run });
+
+let browser = null, context = null, page = null;
 const errors = [];
 let expect401 = false;
 let expect409 = false;
-page.on('console', (m) => {
-  if (m.type() !== 'error') return;
-  const url = (m.location() || {}).url || '';
-  if (url.endsWith('/api/session') && /403/.test(m.text())) return;   // the deliberate reserved name
-  if (expect401 && /401/.test(m.text())) return;                       // the deliberately ended session
-  if (expect409 && /409/.test(m.text())) return;                       // the deliberately conflicting save
-  errors.push(m.text() + (url ? ' ' + url : ''));
-});
-page.on('pageerror', (e) => errors.push(String(e)));
+const inflight = new Set();   // the page's requests not answered yet (idle())
+// a new browser context and page (no cookies, no localStorage), its console errors collected
+async function newPage() {
+  context = await browser.newContext({ viewport: { width: 1680, height: 1000 } });
+  page = await context.newPage();
+  inflight.clear();
+  page.on('request', (r) => { inflight.add(r); });
+  page.on('response', (r) => { inflight.delete(r.request()); });   // answered (a body nobody reads may never finish)
+  page.on('requestfinished', (r) => { inflight.delete(r); });
+  page.on('requestfailed', (r) => { inflight.delete(r); });
+  page.on('console', (m) => {
+    if (m.type() !== 'error') return;
+    const url = (m.location() || {}).url || '';
+    if (url.endsWith('/api/session') && /403/.test(m.text())) return;   // the deliberate reserved name
+    if (expect401 && /401/.test(m.text())) return;                       // the deliberately ended session
+    if (expect409 && /409/.test(m.text())) return;                       // the deliberately conflicting save
+    errors.push(m.text() + (url ? ' ' + url : ''));
+  });
+  page.on('pageerror', (e) => errors.push(String(e)));
+}
+// the desk's address for this project, with the test timings unless timing is false
+const deskUrl = (timing = true) => `${args.base}/?project=${args.project}${timing ? '&' + TIMING : ''}`;
+// log in as the reviewer; the plan tree and the PDF's first page shown
+async function login({ timing = true } = {}) {
+  await page.goto(deskUrl(timing));
+  await page.waitForSelector('#login:not([hidden])');
+  await page.fill('#login-name', args.user);
+  await page.click('#login-form button[type=submit]');
+  await page.waitForSelector('.plan-row');
+  await page.waitForSelector('.page[data-loaded]', { timeout: 60000 });
+}
+
+// ---- helpers --------------------------------------------------------------------
 const shot = (name) => page.screenshot({ path: path.join(args.shots, `${args.tag || args.browser}-${name}.png`) });
 const state = () => page.evaluate(() => {
   const { S, cm, pdf } = window.reviewDesk;
@@ -78,10 +117,112 @@ const hlVisible = async () => {
   const b = await page.evaluate(() => { const r = document.getElementById('pdf').getBoundingClientRect(); return { top: r.top, bottom: r.bottom }; });
   return a.top >= b.top && a.top + a.height <= b.bottom;
 };
+// the colour a CSS token resolves to
+const tokenColor = (name) => page.evaluate((n) => { const p = document.createElement('span'); p.style.color = `var(${n})`;
+  document.body.append(p); const c = getComputedStyle(p).color; p.remove(); return c; }, name);
+const cmtPopShown = () => page.evaluate(() => !document.getElementById('cmt-pop').hidden);
+// WCAG contrast of two CSS colours
+const contrast = (a, b) => {
+  const lum = (c) => { const v = c.match(/\d+(\.\d+)?/g).slice(0, 3).map((x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; });
+    return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; };
+  const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05);
+};
+// show exactly the panes `want` with the toolbar toggles
+const setPanes = async (pg, want) => {
+  for (const k of ['files', 'plan', 'editor', 'pdf', 'side']) {
+    const on = (await pg.getAttribute(`.pane-toggle[data-pane="${k}"]`, 'aria-pressed')) === 'true';
+    if (on !== want.includes(k)) await pg.click(`.pane-toggle[data-pane="${k}"]`);
+  }
+};
+// the input given has been handled: two frames drawn and no request of the page in flight
+// (for the checks that nothing happens: what would happen starts from the input's handler)
+async function idle() {
+  for (let i = 0; i < 500; i++) {
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    if (!inflight.size) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error(`the page did not go idle: in flight ${[...inflight].map((r) => r.method() + ' ' + r.url()).join(', ')}`);
+}
+// the PDF held still: its scale and scroll the same for 3 frames (a resize fitted, a zoom done)
+function steady() {
+  return page.evaluate(() => new Promise((resolve) => {
+    const v = window.reviewDesk.pdf.viewer, box = document.querySelector('.pdf-scroll');
+    let last = '', same = 0;
+    const tick = () => {
+      const now = [v.currentScale, box.scrollLeft, box.scrollTop].join();
+      same = now === last ? same + 1 : 0; last = now;
+      if (same >= 3) resolve(); else requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }));
+}
+// the PDF's zoom moved from `scale` and then held still
+async function zoomed(scale) {
+  await page.waitForFunction((x) => window.reviewDesk.pdf.viewer.currentScale !== x, scale, { timeout: 5000 }).catch(() => {});
+  await steady();
+}
+// `n` more live polls done (main.js: window.reviewDesk.polls): one started after now has ended
+async function livePolls(n = 2) {
+  const at = await page.evaluate(() => window.reviewDesk.polls);
+  await page.waitForFunction((x) => window.reviewDesk.polls >= x, at + n, { timeout: 15000 });
+}
+// the session's latest step of a thread's request, as an agent records it (store.step)
+const stepOf = (id, text) => execFileSync('python3', ['-c', `import sys; sys.path.insert(0, sys.argv[1])
+from reviewdesk import store
+st = store.Store(sys.argv[2], sys.argv[3])
+st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.argv[4]], sys.argv[5])`,
+  path.resolve(here, '..', '..'), args.data, args.project, id, text]);
+const threadsListed = () => JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString());
 
-try {
+// ---- setups: what a section needs before its checks ---------------------------------
+const MINE = 'Is this sentence needed here? @claude what does the plan say?';
+const ANSWER = 'Test answer posted by the CLI as Claude.';
+const QUEUED = '@claude is this the right place for it?';
+async function openFile(file) {
+  await page.evaluate((f) => window.reviewDesk.openFile(f), file);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, file);
+}
+// the hitl item selected (its file open at its lines), as in the section "navigate"
+async function openHitl() {
+  await page.click('.tabs button[data-tab=hitl]');
+  await page.click(`.hitl-row[data-id="${plan.hitl}"]`);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.hitlFile);
+  await page.waitForFunction((p) => window.reviewDesk.pdf.currentPage() === p, plan.hitlPage);
+}
+// a source comment on the whole of line `line` of the open file, posted from its composer
+// (the selection comment icon), shown in the detail panel; the stored thread
+async function addComment(line, text) {
+  await page.evaluate((l) => { const { cm } = window.reviewDesk; cm.focus();
+    cm.setSelection({ line: l - 1, ch: 0 }, { line: l - 1, ch: cm.getLine(l - 1).length }); }, line);
+  await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 });
+  await page.click('.sel-comment');
+  await page.fill('#detail textarea', text);
+  await page.click('#detail form.composer button[type=submit]');
+  const t = await page.waitForFunction((x) => (window.reviewDesk.S.threads || []).find((t) => t.messages[0].text === x), text, { timeout: 10000 })
+    .then((h) => h.jsonValue());
+  await page.waitForSelector(`#detail .thread[data-thread="${t.id}"]`);
+  return threadsListed().find((x) => x.id === t.id);
+}
+// Claude's answer to a thread's request from the CLI, shown in the page
+async function answer(id, text) {
+  execFileSync(cli, ['--data', args.data, 'queue', 'answer', args.project, id, text]);
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));   // the page refreshes the comments
+  await page.waitForFunction(([i, x]) => { const t = window.reviewDesk.S.threads.find((y) => y.id === i);
+    return t && !t.request && t.messages.some((m) => m.text === x); }, [id, text], { timeout: 15000 });
+  await page.waitForSelector(`#detail .msg.claude`, { timeout: 15000 });
+}
+// a saved edit of the hitl item's file: a comment line put first (every line moves down by one)
+async function saveEdit() {
+  await page.evaluate(() => { const { cm } = window.reviewDesk; document.getElementById('message').textContent = '';
+    cm.replaceRange('% review desk e2e edit\n', { line: 0, ch: 0 }); cm.focus(); });
+  await page.keyboard.press('Control+s');
+  await page.waitForFunction(() => /Saved .* to the working tree/.test(document.getElementById('message').textContent));
+}
+
+section('navigate', 'login, plan nodes and hitl items to their source and PDF places', async () => {
   // -- login --------------------------------------------------------------
-  await page.goto(args.base + '/?project=' + args.project);
+  await page.goto(deskUrl());
   await page.waitForSelector('#login:not([hidden])');
   await page.fill('#login-name', 'Claude');
   await page.click('#login-form button[type=submit]');
@@ -108,7 +249,7 @@ try {
   await page.waitForSelector(`.page[data-page-number="${plan.nodePage}"][data-loaded]`, { timeout: 60000 });
   await page.fill('#filter', '');
   await shot('2-plan-node');
-  await page.waitForTimeout(1600);
+  await page.waitForFunction(() => !document.querySelector('.hl'), null, { timeout: 3000 }).catch(() => {});
   check('the SyncTeX highlight flashes and is gone after ~1.5 s', (await page.locator('.hl').count()) === 0 && (await state()).hl.length > 0);
   await page.fill('#filter', plan.nodeFilter);
   await page.click(`.plan-row[data-id="${plan.node}"]`);
@@ -125,7 +266,7 @@ try {
     await page.waitForFunction(([f, l]) => window.reviewDesk.S.current === f &&
       window.reviewDesk.cm.getCursor('from').line + 1 === l, [p.file, p.line], { timeout: 5000 }).catch(() => {});
     if (p.page) await page.waitForFunction(() => (window.reviewDesk.pdf.rects || []).length > 0, null, { timeout: 5000 }).catch(() => {});
-    else await page.waitForTimeout(500);
+    else await page.waitForFunction(() => /typesets nothing/.test(document.getElementById('message').textContent), null, { timeout: 5000 }).catch(() => {});
     s = await state();
     const notice = await page.locator('#detail .place-notice').count() ? await page.textContent('#detail .place-notice') : '';
     const how = await page.evaluate((id) => window.reviewDesk.S.plan.nodes[id].source.how, p.node);
@@ -203,7 +344,46 @@ try {
       panel.buttons.join() === 'Approve this item,Ask Claude to revise this item', JSON.stringify(panel));
   }
   await shot('3-hitl-item');
+});
 
+section('defaults', 'the page without the test timings: its real live poll and hover delays', async () => {
+  await login({ timing: false });
+  const t = await page.evaluate(() => { const r = window.reviewDesk;
+    return { timing: r.timing, comment: r.commentMarks.delay, cite: r.citeHover.delay, grounding: r.grounding.delay }; });
+  check('defaults: without URL parameters the live poll is 4 s, the build poll 1.5 s, the hover delay 2 s on comments and citations and 1 s on grounding icons',
+    t.timing.poll === 4000 && t.timing.buildPoll === 1500 && t.timing.hover === null && t.comment === 2000 && t.cite === 2000 && t.grounding === 1000,
+    JSON.stringify(t));
+  // the real live poll: a change made on disk to the open file shows at the next poll, 4 s after the one before
+  await openHitl();
+  const srcPath = path.join(args.source, args.prefix || '', plan.hitlFile), text = fs.readFileSync(srcPath, 'utf8');
+  const was = await page.evaluate(() => window.reviewDesk.polls);
+  await page.waitForFunction((n) => window.reviewDesk.polls > n, was, { timeout: 10000 });
+  const t0 = Date.now(), n0 = await page.evaluate(() => window.reviewDesk.polls);
+  fs.writeFileSync(srcPath, text + '% written on disk between two polls\n');
+  const shown = await page.waitForFunction(() => /% written on disk between two polls\n?$/.test(window.reviewDesk.cm.getValue()),
+    null, { timeout: 10000 }).then(() => Date.now() - t0, () => null);
+  const n1 = await page.evaluate(() => window.reviewDesk.polls);
+  check('defaults: the 4 s live poll shows a change made on disk in the open editor at the next poll, without a reload',
+    shown !== null && shown >= 3000 && shown <= 5000 && n1 - n0 <= 1, JSON.stringify({ shown, polls: n1 - n0 }));
+  fs.writeFileSync(srcPath, text);
+  await page.waitForFunction((x) => window.reviewDesk.cm.getValue() === x, text, { timeout: 10000 });
+  // the real hover delay (the other sections run with the test's): the comment's popover after 2 s, not at 1 s
+  const mine = await addComment(plan.clickLine, MINE);
+  await answer(mine.id, ANSWER);
+  const cmtSel = `.CodeMirror .rd-cmt[data-thread="${mine.id}"]`;
+  await page.hover(cmtSel);
+  const cmtEarly = await page.waitForTimeout(1000).then(cmtPopShown);
+  await page.waitForTimeout(1300);
+  const cmtLate = await cmtPopShown();
+  const cpop = await page.textContent('#cmt-pop').catch(() => '');
+  check('comment marks: holding the pointer on the highlight shows the thread\'s messages after 2 s, not at 1 s',
+    !cmtEarly && cmtLate && cpop.includes('Is this sentence needed here?') && cpop.includes('Test answer posted by the CLI'),
+    JSON.stringify({ cmtEarly, cmtLate, text: cpop.slice(0, 160) }));
+});
+
+section('diff', 'the diff gutter, change bars and their popovers, the Diff bars and Diff underline toggles', async () => {
+  await login();
+  await openHitl();
   // diff gutter: the hitl item's base (an older commit of the example) -> a modified line
   // marked in the editor gutter and in the PDF margin; each opens the old text
   if (plan.hitlBase) {
@@ -279,7 +459,7 @@ try {
       const where = item.where;
       item.where = where.map((p) => ({ ...p, lines: [2, 3] }));
       diff.reset();
-      await new Promise((r) => setTimeout(r, 1500));
+      await diff.refresh();   // what the reset scheduled, done now: the marks and bars of the new comparison drawn
       const mark = !!(window.reviewDesk.cm.lineInfo(5).gutterMarkers || {})['rd-diff'];
       const bars = document.querySelectorAll('.change-bar').length;
       item.where = where;
@@ -291,7 +471,12 @@ try {
     // the Show toggles Diff bars and Diff underline (tests/e2e/diff_underline.mjs)
     if (args.project === 'paper') await checkDiffUnderline({ page, context, args, plan, check, settingClick, errors });
   }
+});
 
+section('search', 'forward and inverse search, PDF links and the citation card, the PDF text layer', async () => {
+  await login();
+  await openHitl();
+  let s;
   // -- forward search: click a source line -----------------------------------
   const at = await page.evaluate(async (line) => {
     const { cm } = window.reviewDesk;
@@ -319,7 +504,8 @@ try {
     return { x: c.left + 2, y: (c.top + c.bottom) / 2 };
   }, plan.clickLine);
   await page.mouse.click(fresh.x, fresh.y);
-  await page.waitForTimeout(300);
+  await page.waitForFunction(() => /is not in the last build/.test(document.getElementById('message').textContent), null, { timeout: 5000 }).catch(() => {});
+  await idle();
   const freshState = await page.evaluate((line) => {
     const { cm, pdf } = window.reviewDesk, out = { message: document.getElementById('message').textContent, rects: (pdf.rects || []).length };
     cm.replaceRange('', { line: line - 1, ch: cm.getLine(line - 1).length }, { line, ch: cm.getLine(line).length });
@@ -362,16 +548,17 @@ try {
       const now = await page.evaluate(() => window.reviewDesk.pdf.currentPage());
       check(`clicking a ${kind} link in the PDF scrolls to its target page`, now === plan.links.page, `${dest} -> p${now}`);
     }
-    // the citation hover card: 2 s on a \cite link shows the cited work from the bibliography
+    // the citation hover card: the pointer held on a \cite link for the hover delay (2 s; here the
+    // test's, the section "defaults" has the real one) shows the cited work from the bibliography
     await page.evaluate(() => window.reviewDesk.pdf.scrollTo(1));
     const cite = `.page[data-page-number="1"] .linkAnnotation > a[href="#${plan.links.cite}"]`;
     await page.waitForSelector(cite, { timeout: 30000 });
     await page.hover(cite);
-    const early = await page.waitForTimeout(800).then(() => page.evaluate(() => !document.getElementById('cite-card').hidden));
+    const early = await page.evaluate(() => !document.getElementById('cite-card').hidden);
     const card = await page.waitForFunction(() => { const c = document.getElementById('cite-card'); return !c.hidden && c.textContent; },
       null, { timeout: 4000 }).then((x) => x.jsonValue(), () => null);
     const title = await page.$eval(cite, (a) => a.getAttribute('title'));
-    check('holding the pointer on a citation for 2 s shows the cited work (not before), without the PDF pane\'s hint',
+    check('holding the pointer on a citation for the hover delay shows the cited work (not at once), without the PDF pane\'s hint',
       !early && typeof card === 'string' && card.includes('Literate programming') && title === '', JSON.stringify({ early, card, title }));
     await page.mouse.move(5, 5);
   }
@@ -429,7 +616,7 @@ try {
     await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.otherFile);
     const sp = await spanBox(plan.select.page, plan.select.word);
     await page.mouse.click(sp.left + 2, sp.y);
-    await page.waitForTimeout(700);
+    await idle();
     check('a single click on PDF text does not jump to the source', (await state()).file === plan.otherFile);
     await page.mouse.dblclick(sp.left + 2, sp.y);
     await page.waitForFunction((f) => window.reviewDesk.S.current !== f, plan.otherFile, { timeout: 5000 }).catch(() => {});
@@ -455,7 +642,11 @@ try {
     await page.click('#pdf-dim');
     await page.evaluate(() => window.getSelection().removeAllRanges());
   }
+});
 
+section('requests', 'a source comment with @claude: its request chip queued, claimed, its steps and Details, answered; the reply box', async () => {
+  await login();
+  await openHitl();
   // -- comment on a source range, with @claude ---------------------------------
   await page.evaluate((line) => {
     const { cm } = window.reviewDesk;
@@ -522,11 +713,7 @@ try {
     (await page.locator('#detail .request-chip.working .spinner').count()) === 1);
   // the session's latest step (what the agent records as it streams, store.step) shows under the line,
   // with its age ticking, and a later step replaces it without reload
-  const step = (text) => execFileSync('python3', ['-c', `import sys; sys.path.insert(0, sys.argv[1])
-from reviewdesk import store
-st = store.Store(sys.argv[2], sys.argv[3])
-st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.argv[4]], sys.argv[5])`,
-    path.resolve(here, '..', '..'), args.data, args.project, mine.id, text]);
+  const step = (text) => stepOf(mine.id, text);
   const stepText = () => page.textContent('#detail .request-chip.working .request-step-text').catch(() => '');
   step('List the chapter files');
   await page.waitForFunction(() => (document.querySelector('#detail .request-step-text') || {}).textContent === 'List the chapter files',
@@ -556,9 +743,12 @@ st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.arg
     const moved = [];
     for (const [i, text] of ['Search the related work', 'Edit sections/related.tex'].entries()) {
       step(text);
-      if (planText && /^note: .*$/m.test(planText)) fs.writeFileSync(planFile, planText.replace(/^note: .*$/m, `note: e2e scroll check ${i}`));
+      const rewritten = !!planText && /^note: .*$/m.test(planText);
+      if (rewritten) fs.writeFileSync(planFile, planText.replace(/^note: .*$/m, `note: e2e scroll check ${i}`));
       await page.waitForFunction((x) => (document.querySelector('#detail .request-step-text') || {}).textContent === x, text, { timeout: 15000 }).catch(() => {});
-      await page.waitForTimeout(4500);   // a further poll, and the plan read again
+      if (rewritten) await page.waitForFunction(([id, n]) => ((window.reviewDesk.S.plan.nodes[id] || {}).note || '').includes(n),   // the plan read again
+        [plan.node, `e2e scroll check ${i}`], { timeout: 15000 }).catch(() => {});
+      await livePolls();   // a further poll
       moved.push(await scrollOf());
     }
     const planReread = await page.evaluate((id) => /e2e scroll check 1/.test((window.reviewDesk.S.plan.nodes[id] || {}).note || ''), plan.node);
@@ -672,10 +862,14 @@ st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.arg
     JSON.stringify([before, typed, sent]));
   await page.evaluate(() => document.activeElement.blur());
   await shot('4-source-comment-claude');
+});
 
+section('marks', 'comment highlights, resolved glyphs and PDF pins, their popovers and the Comments toggle', async () => {
+  await login();
+  await openHitl();
+  const mine = await addComment(plan.clickLine, MINE);
+  await answer(mine.id, ANSWER);
   // -- comment marks in the editor: light blue highlight, hover popover, click opens; resolved: grey comment glyph --
-  const tokenColor = (name) => page.evaluate((n) => { const p = document.createElement('span'); p.style.color = `var(${n})`;
-    document.body.append(p); const c = getComputedStyle(p).color; p.remove(); return c; }, name);
   const cmtSel = `.CodeMirror .rd-cmt[data-thread="${mine.id}"]`;
   const hl = await page.evaluate(([sel, quote]) => {
     const els = [...document.querySelectorAll(sel)];
@@ -683,16 +877,15 @@ st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.arg
     const want = getComputedStyle(probe).backgroundColor; probe.remove();
     return { n: els.length, text: els.map((e) => e.textContent).join(''), blue: !!els.length && getComputedStyle(els[0]).backgroundColor === want,
              want, dots: document.querySelectorAll('.rd-dot, .CodeMirror-gutter.rd-comments').length, quote };
-  }, [cmtSel, quoted.trim()]);
+  }, [cmtSel, mine.anchor.quote]);
   check('comment marks: the commented text has a light blue highlight (no gutter circle)',
     hl.n >= 1 && hl.blue && hl.text.trim() === hl.quote && hl.dots === 0, JSON.stringify(hl));
-  const cmtPopShown = () => page.evaluate(() => !document.getElementById('cmt-pop').hidden);
+  // the hover delay is the test's here; the section "defaults" checks the real 2 s
   await page.hover(cmtSel);
-  const cmtEarly = await page.waitForTimeout(1000).then(cmtPopShown);
-  await page.waitForTimeout(1300);
-  const cmtLate = await cmtPopShown();
+  const cmtEarly = await cmtPopShown();
+  const cmtLate = await page.waitForSelector('#cmt-pop:not([hidden])', { timeout: 4000 }).then(() => true, () => false);
   const cpop = await page.textContent('#cmt-pop').catch(() => '');
-  check('comment marks: holding the pointer on the highlight shows the thread\'s messages after 2 s, not at 1 s',
+  check('comment marks: holding the pointer on the highlight shows the thread\'s messages after the hover delay, not at once',
     !cmtEarly && cmtLate && cpop.includes('Is this sentence needed here?') && cpop.includes('Test answer posted by the CLI'),
     JSON.stringify({ cmtEarly, cmtLate, text: cpop.slice(0, 160) }));
   await page.evaluate(() => { window.reviewDesk.S.selected = null; window.reviewDesk.cm.setCursor({ line: 0, ch: 0 }); });
@@ -714,7 +907,7 @@ st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.arg
     res && res.hl === 0 && res.color === greyWant && res.shown && res.sameGlyph && !res.statusIcon, JSON.stringify([res, greyWant]));
   await page.evaluate(() => { window.reviewDesk.S.selected = null; window.reviewDesk.cm.setCursor({ line: 0, ch: 0 }); });
   await page.hover(iconSel);
-  await page.waitForSelector('#cmt-pop:not([hidden])', { timeout: 4000 }).catch(() => {});   // after the 2 s hover delay
+  await page.waitForSelector('#cmt-pop:not([hidden])', { timeout: 4000 }).catch(() => {});   // after the hover delay
   const rpop = await page.textContent('#cmt-pop').catch(() => '');
   await page.click(iconSel);
   await page.waitForFunction((id) => (window.reviewDesk.S.selected || {}).id === id, mine.id, { timeout: 3000 }).catch(() => {});
@@ -764,31 +957,37 @@ st.step(sys.argv[4], [e["message"] for e in st.queue() if e["thread"] == sys.arg
   const off = await page.$eval(pinSel, (el) => !el.classList.contains('active') && getComputedStyle(el).color).catch(() => null);
   check('a click on a comment pin selects it (accent); a click elsewhere on the PDF turns it back to grey',
     on === true && off === greyWant, JSON.stringify({ on, off, greyWant }));
-  // a comment pin shows its comment in the popover after 2 s of hover (no native title), at once on keyboard focus
+  // a comment pin shows its comment in the popover after the hover delay (no native title), at once on keyboard focus
   await page.mouse.move(2, 2);
-  await page.waitForTimeout(400);
+  await page.waitForFunction(() => document.getElementById('cmt-pop').hidden, null, { timeout: 2000 }).catch(() => {});
   await page.hover(pinSel);
-  const pinEarly = await page.waitForTimeout(1000).then(cmtPopShown);
-  await page.waitForTimeout(1300);
-  const pinLate = await cmtPopShown();
+  const pinEarly = await cmtPopShown();
+  const pinLate = await page.waitForSelector('#cmt-pop:not([hidden])', { timeout: 4000 }).then(() => true, () => false);
   const onLineAfter = await pinOnLine(mine.id);   // with the hover popover open
   const pinPop = await page.textContent('#cmt-pop').catch(() => '');
   const pinTitle = await page.$eval(pinSel, (el) => el.title).catch(() => null);
   await page.mouse.move(2, 2);
   await page.waitForFunction(() => document.getElementById('cmt-pop').hidden, null, { timeout: 2000 }).catch(() => {});
-  check('a comment pin shows its comment after 2 s of hover, not at 1 s, without a native title',
+  check('a comment pin shows its comment after the hover delay, not at once, without a native title',
     !pinEarly && pinLate && pinPop.includes('Is this sentence needed here?') && pinTitle === '', JSON.stringify({ pinEarly, pinLate, pinTitle, text: pinPop.slice(0, 120) }));
   check('the source comment pin is still on its line after the hover popover', !!onLineAfter && onLineAfter.ok, JSON.stringify(onLineAfter));
   await page.$eval(pinSel, (el) => el.blur());
   await page.keyboard.press('Shift');   // after a key press a programmatic focus is keyboard focus (:focus-visible)
   await page.focus(pinSel);
-  const focusShown = await page.waitForTimeout(150).then(cmtPopShown);
+  const focusShown = await cmtPopShown();
   await page.$eval(pinSel, (el) => el.blur());
   check('keyboard focus on a comment pin shows its comment at once', focusShown, JSON.stringify({ focusShown }));
   await page.click(`#detail .thread[data-thread="${mine.id}"] button:has-text("Reopen")`);
   await page.waitForSelector(cmtSel, { timeout: 5000 }).catch(() => {});
   await page.mouse.move(2, 2);
+});
 
+section('stop', 'Stop on a working request chip', async () => {
+  await login();
+  await openHitl();
+  const mine = await addComment(plan.clickLine, MINE);
+  await answer(mine.id, ANSWER);
+  const step = (text) => stepOf(mine.id, text);
   // -- Stop on the chip: a new request on the thread, claimed with a step; Stop asks first, in the chip
   // (Cancel keeps the request; a new step keeps the question open); Stop takes the request out of the
   // queue, the chip goes and the thread says so; stopping it again is a 409 --
@@ -839,7 +1038,11 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
       chips === 0 && note.startsWith(`Stopped by ${args.user}.`) && again === 409 && pending.length === 0,
       JSON.stringify({ question, kept, askingAfterStep, chips, note, again, pending: pending.length }));
   }
+});
 
+section('pdfcomments', 'comments from the PDF (Alt+click, a selection), Ctrl+wheel zoom, ask Claude, deleting messages', async () => {
+  await login();
+  await openHitl();
   // -- Alt+click on a word in the PDF: a comment on that source word; none away from the text --
   if (plan.select) {
     await page.evaluate((n) => window.reviewDesk.pdf.scrollTo(n), plan.select.page);
@@ -857,7 +1060,8 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     await page.keyboard.down('Alt');
     await page.mouse.click(wordAt.margin.x, wordAt.margin.y);
     await page.keyboard.up('Alt');
-    await page.waitForTimeout(300);
+    await page.waitForFunction(() => /No word there/.test(document.getElementById('message').textContent), null, { timeout: 5000 }).catch(() => {});
+    await idle();
     const offText = await page.evaluate(() => ({ message: document.getElementById('message').textContent,
       composer: !!document.querySelector('#detail form.composer textarea[aria-label="Comment on these lines"]') }));
     check('Alt+click in the PDF away from the text (a margin) makes no comment',
@@ -915,10 +1119,10 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     await page.keyboard.down('Control');
     await page.mouse.wheel(0, -100);
     await page.mouse.wheel(0, -100);
-    await page.waitForTimeout(200);
+    await zoomed(before.scale);
     const zin = await look();
     await page.mouse.wheel(0, 100);   // one notch back: zoomed in, so no scroll edge clamps the anchor
-    await page.waitForTimeout(200);
+    await zoomed(zin.scale);
     const zout = await look();
     await page.keyboard.up('Control');
     const kept = (a, b) => !!a.at && !!b.at && a.at[0] === b.at[0] && Math.abs(a.at[1] - b.at[1]) < 0.01 && Math.abs(a.at[2] - b.at[2]) < 0.01;
@@ -1118,7 +1322,10 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
         /^\S+:\d+/.test(document.querySelector('#detail h2').textContent)));
     await page.keyboard.press('Escape');
   }
+});
 
+section('grounding', 'citation grounding icons, popovers, live updates and requests', async () => {
+  await login();
   // -- grounding: citation icons in the PDF and the editor, popover, stale greyed, toggle --
   if (plan.grounding) {
     const g = plan.grounding;
@@ -1126,6 +1333,13 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
       await page.evaluate((n) => window.reviewDesk.pdf.scrollTo(n, 0), n);
       await page.waitForFunction((n) => { const v = window.reviewDesk.pdf.viewer.getPageView(n - 1);
         return v.renderingState === 3 && v.textLayer && v.textLayer.renderingDone; }, n, { timeout: 30000 });
+    };
+    // a click that asks Claude (grounding/redo), its answer back and the comments refreshed
+    const asked = async (click) => {
+      const answered = page.waitForResponse((r) => r.url().endsWith('/grounding/redo'), { timeout: 10000 }).catch(() => null);
+      await click();
+      await answered;
+      await idle();
     };
     const pdfIconSel = (n, extra) => `.page[data-page-number="${n}"] .gr-pdf${extra}`;
     await toPageG(g.page);
@@ -1295,7 +1509,8 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
         !!inPdf && inPdf.svg && inPdf.stale === 'false' && /grounded/.test(inPdf.label) && inEd.length === 1 &&
         inEd[0].verdict === 'grounded' && inEd[0].stale === 'false' && inEd[0].svg, JSON.stringify([inPdf, inEd]));
     }
-    // a deliberate hover: the popover opens only after the pointer stayed 1 s on the icon; focus opens it at once
+    // a deliberate hover: the popover opens only after the pointer stayed on the icon for the hover delay (1 s;
+    // here the test's, the section "defaults" has the real ones); focus opens it at once
     const grSel = pdfIconSel(g.page, '[data-verdict="grounded"]');
     await toPageG(g.page);
     await page.waitForSelector(grSel, { timeout: 5000 }).catch(() => {});
@@ -1303,11 +1518,9 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     await page.mouse.move(2, 2);
     await page.waitForSelector('#gr-pop', { state: 'hidden', timeout: 3000 }).catch(() => {});
     await page.hover(grSel);
-    await page.waitForTimeout(500);
     const atHalf = await page.isVisible('#gr-pop');
-    await page.waitForTimeout(800);
-    const atLater = await page.isVisible('#gr-pop');
-    check('grounding: hovering an icon shows no popover at 0.5 s, the popover after 1.3 s', !atHalf && atLater, JSON.stringify([atHalf, atLater]));
+    const atLater = await page.waitForSelector('#gr-pop', { state: 'visible', timeout: 4000 }).then(() => true, () => false);
+    check('grounding: hovering an icon shows no popover at once, the popover after the hover delay', !atHalf && atLater, JSON.stringify([atHalf, atLater]));
     await page.mouse.move(2, 2);
     await page.waitForSelector('#gr-pop', { state: 'hidden', timeout: 3000 }).catch(() => {});
     const focused = await page.evaluate((sel) => { document.querySelector(sel).focus(); return !document.getElementById('gr-pop').hidden; }, grSel);
@@ -1316,7 +1529,7 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     check('grounding: keyboard focus opens the popover at once, with an enabled "Redo check" button (icon and text)',
       focused && redoBtn && redoBtn.text === 'Redo check' && !redoBtn.disabled && redoBtn.svg, JSON.stringify([focused, redoBtn]));
     // Redo: a Claude chat on exactly the record's \cite, its request in the queue, opened in the comments pane
-    await page.click('#gr-pop button.gr-redo');
+    await asked(() => page.click('#gr-pop button.gr-redo'));
     await page.waitForSelector('#detail .thread', { timeout: 5000 }).catch(() => {});
     const rq = JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString())
       .filter((q) => /^Redo the grounding check of \\cite\{knuth84\} here \(record /.test(q.text || ''));
@@ -1366,15 +1579,13 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
         await page.mouse.move(2, 2);
         await page.waitForSelector('#gr-pop', { state: 'hidden', timeout: 3000 }).catch(() => {});
         await page.hover(uSel);
-        await page.waitForTimeout(500);
         const early = await page.isVisible('#gr-pop');
-        await page.waitForTimeout(800);
-        const late = await page.isVisible('#gr-pop');
+        const late = await page.waitForSelector('#gr-pop', { state: 'visible', timeout: 4000 }).then(() => true, () => false);
         const upop = await page.textContent('#gr-pop');
-        check('grounding: a not-checked icon\'s popover appears only after 1 s of hover, with "Ground this citation"',
+        check('grounding: a not-checked icon\'s popover appears only after the hover delay, with "Ground this citation"',
           !early && late && /^Not checked/.test(upop) && /has not been grounded yet/.test(upop) &&
           (await page.textContent('#gr-pop button.gr-ask')).trim() === 'Ground this citation', JSON.stringify([early, late, upop]));
-        await page.click('#gr-pop button.gr-ask');
+        await asked(() => page.click('#gr-pop button.gr-ask'));
         await page.waitForSelector('#detail .thread', { timeout: 5000 }).catch(() => {});
         const gq = queue().filter((q) => q.text === `Ground \\cite{${u.key}} here: check it against the sentence as it reads now, with the citation-grounding skill.`);
         const gThread = gq.length === 1 && gq[0].thread;
@@ -1391,8 +1602,7 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
           await page.evaluate((sel) => document.querySelector(sel).focus(), tSel);
           const tpop = await page.textContent('#gr-pop');
           const tBtn = await page.textContent('#gr-pop button.gr-ask').catch(() => '');
-          await page.click('#gr-pop button.gr-ask');
-          await page.waitForTimeout(300);
+          await asked(() => page.click('#gr-pop button.gr-ask'));
           const sq = queue().filter((q) => /^Suggest citations for this sentence \(citation-grounding skill/.test(q.text || ''));
           check('grounding: a placeholder\'s popover offers "Suggest citations", which queues a Claude chat on its \\cite asking for candidates first',
             /^Placeholder/.test(tpop) && tBtn.trim() === 'Suggest citations' && sq.length === 1 && sq[0].anchor.quote === `\\cite{${u.todo}}`,
@@ -1438,7 +1648,15 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
       }
     }
   }
+});
 
+section('threads', 'the comments tab, drafts, the list row actions, hitl item comments, comment clicks keeping the layout', async () => {
+  await login();
+  await openHitl();
+  const mine = await addComment(plan.clickLine, MINE);
+  await answer(mine.id, ANSWER);
+  await addComment(plan.hitlLine, QUEUED);
+  let s;
   // -- comments tab: selecting a comment goes to its anchor ----------------------
   await page.click('.tabs button[data-tab=plan]');
   await page.fill('#filter', plan.nodeFilter);
@@ -1529,7 +1747,7 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     await page.keyboard.type('x');
     await page.keyboard.press('Backspace');
     await selectLine(draftLine);
-    await page.waitForTimeout(1500);
+    await idle();
     check('drafts: a composer left empty makes no draft',
       await page.evaluate(() => !window.reviewDesk.S.threads.some((x) => x.status === 'draft') && !document.querySelector('.thread-row.draft')));
     // -- comments list: Resolve, Reopen and Delete on the row, without opening the thread --
@@ -1598,21 +1816,23 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
   // -- clicking a comment never changes the layout: a hidden pane stays hidden, a shown one goes to the comment --
   {
     const shownPanes = () => page.$$eval('#panes > .pane', (els) => els.filter((e) => !e.hidden).map((e) => e.dataset.pane).join());
-    const showOnly = (want) => page.evaluate((w) => window.reviewDesk.layout.set(w), want);
+    // the panes `want` shown, and a PDF shown again back at its place and width (ResizeObserver) before what follows
+    const showOnly = async (want) => { await page.evaluate((w) => window.reviewDesk.layout.set(w), want); await steady(); };
     const layout0 = await page.evaluate(() => [...window.reviewDesk.layout.visible]);
     const openOnly0 = await page.isChecked('#open-only');
     const ids = await page.evaluate(() => { const T = window.reviewDesk.S.threads, f = (k) => (T.find((t) => t.anchor.type === k) || {}).id;
       return { plan: f('plan'), hitl: f('hitl') }; });
     const want = await page.evaluate((id) => { const { S } = window.reviewDesk, t = S.threads.find((x) => x.id === id);
       return S.sync.forward(t.anchor.file, t.at.line)[0].page; }, mine.id);
-    const away = () => page.evaluate((w) => { const { pdf } = window.reviewDesk; pdf.scrollTo(w === 1 ? pdf.count : 1, 0); }, want);
+    // the PDF scrolled to its far end from the comment's page, so that the place is off screen (a quiet go scrolls only then)
+    const away = () => page.evaluate((w) => { const box = document.querySelector('.pdf-scroll'); box.scrollTop = w === 1 ? box.scrollHeight : 0; }, want);
     const atWant = () => page.waitForFunction((w) => window.reviewDesk.pdf.currentPage() === w, want, { timeout: 3000 }).then(() => true, () => false);
     // click with nothing selected, then wait for the selection and any going there
     const pick = async (id, sel) => {
       await page.evaluate(() => { window.reviewDesk.S.selected = null; window.reviewDesk.cm.setCursor({ line: 0, ch: 0 }); });
       await page.click(sel);
       await page.waitForFunction((i) => (window.reviewDesk.S.selected || {}).id === i, id, { timeout: 3000 }).catch(() => {});
-      await page.waitForTimeout(400);
+      await idle();
     };
     const cursorLine = () => page.evaluate(() => window.reviewDesk.cm.getCursor().line + 1);
     await page.click('.tabs button[data-tab=comments]');
@@ -1653,15 +1873,22 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     const markAlone = await shownPanes();
     await showOnly(['editor', 'pdf']);
     await away();
+    await page.waitForTimeout(450);   // a click of its own, not a double click with the one before on the same mark (CodeMirror: 400 ms)
     await pick(mine.id, markSel);
-    const markPdf = [await shownPanes(), await atWant()];
+    const markPdf = [await shownPanes(), await atWant(), await page.evaluate(() => { const { pdf, cm } = window.reviewDesk;
+      return { page: pdf.currentPage(), top: document.querySelector('.pdf-scroll').scrollTop, rects: (pdf.rects || []).map((r) => [r.page, Math.round(r.y)]),
+        line: cm.getCursor().line + 1, sel: cm.somethingSelected(), msg: document.getElementById('message').textContent }; })];
     check('layout: clicking an editor comment mark with the comment list and detail hidden leaves them hidden; a shown PDF scrolls to its place',
       markAlone === 'editor' && markPdf[0] === 'editor,pdf' && markPdf[1], JSON.stringify([markAlone, markPdf]));
     await showOnly(layout0);
     if (openOnly0) await page.click('#open-only');
     await page.click('.tabs button[data-tab=hitl]');
   }
+});
 
+section('verdicts', 'hitl verdicts: approve, revise, withdraw', async () => {
+  await login();
+  await page.click('.tabs button[data-tab=hitl]');
   // -- hitl verdicts: approve, revise with feedback, withdraw ------------------------
   if (plan.approve) {
     const rows = () => page.$$eval('.hitl-row', (els) => els.map((e) => e.dataset.id));
@@ -1702,7 +1929,10 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     check('a withdrawn verdict puts the item back in the list and takes it out of the queue',
       back.includes(plan.approve) && !back.includes(plan.revise) && left.length === 1 && left[0].verdict === 'revise', back.join());
   }
+});
 
+section('goals', 'angles and a plan node\'s goal data', async () => {
+  await login();
   // -- angles -------------------------------------------------------------------
   execFileSync(cli, ['--data', args.data, 'angles', 'add', args.project, plan.node,
     'Group the methods by mechanism, not by date', '--outline', '1. gradient\n2. perturbation\n3. surrogates']);
@@ -1793,7 +2023,10 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     await page.click('.tabs button[data-tab=comments]');
     check('the comment on the node is listed with its plan node', new RegExp(`Plan: ${G.title}`).test(await page.textContent(`.thread-row[data-id="${back.comments[0].id}"]`)));
   }
+});
 
+section('status', 'status marks, exact label places, the status menu', async () => {
+  await login();
   // status marks: the plan pane's status icons in the editor gutter and the PDF margin (statusmarks.js)
   if (plan.goal) {
     await page.evaluate((f) => window.reviewDesk.openFile(f), plan.nodeFile);
@@ -1843,7 +2076,7 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     const noPdf = await panes();
     await page.click(`.CodeMirror .rd-status-mark[data-kind="plan"][data-id="${plan.goal.gutterNode}"]`);
     await page.waitForFunction((id) => { const s = window.reviewDesk.S.selected; return s && s.kind === 'plan' && s.id === id; }, plan.goal.gutterNode);
-    await page.waitForTimeout(200);
+    await idle();
     const afterGutter = await panes();
     const focusable = await page.evaluate(() => { const b = document.querySelector('#pdf .status-mark'); return !!b && b.tagName === 'BUTTON' && b.tabIndex === 0; });
     await page.click('.pane-toggle[data-pane="pdf"]');
@@ -1905,7 +2138,7 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
       return { x: c.left + 2, y: (c.top + c.bottom) / 2 };
     }, L.commentLine);
     await page.mouse.click(comment.x, comment.y);
-    await page.waitForTimeout(300);
+    await idle();
     const commentState = await page.evaluate(() => ({ line: window.reviewDesk.cm.getCursor().line + 1,
                                                       rects: (window.reviewDesk.pdf.rects || []).length }));
     check('a click on a line that typesets nothing highlights nothing in the PDF (no later or earlier line stands in)',
@@ -1916,7 +2149,8 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     const margin = await page.evaluate((n) => { const p = window.reviewDesk.pdf.pageEl(n).getBoundingClientRect();
       return { x: p.left + 6, y: p.top + 40 }; }, L.page);
     await page.mouse.dblclick(margin.x, margin.y);
-    await page.waitForTimeout(300);
+    await page.waitForFunction(() => /No source place here/.test(document.getElementById('message').textContent), null, { timeout: 5000 }).catch(() => {});
+    await idle();
     const inv = await page.evaluate(() => ({ file: window.reviewDesk.S.current, message: document.getElementById('message').textContent }));
     check('a double-click in the PDF outside every typeset box says there is no source place (no nearest box)',
       inv.file === before && /No source place here/.test(inv.message), JSON.stringify(inv));
@@ -1975,11 +2209,13 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     check('status edit: the plan pane\'s status icon opens the menu without selecting the row',
       fromPane && !(selected && selected.id === node && selected.kind === 'plan'), JSON.stringify(selected));
   }
+});
 
+section('edit', 'edit and save, changes on disk, 409 refusals; the top bar and settings panel', async () => {
+  await login();
+  await openFile(plan.hitlFile);
+  let s;
   // -- edit and save ------------------------------------------------------------
-  await page.click('.tabs button[data-tab=comments]');
-  await page.click(`.thread-row[data-id="${mine.id}"]`);
-  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.hitlFile);
   await page.evaluate(() => { const { cm } = window.reviewDesk; cm.setCursor({ line: 0, ch: 0 }); cm.focus(); });
   await page.keyboard.type('% review desk e2e edit');
   await page.keyboard.press('Enter');
@@ -2081,7 +2317,15 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
       !/PDF built/.test(info), JSON.stringify(opened));
     check('settings: Esc closes the panel and focus returns to the gear', !shut.open && shut.gear && shut.expanded === 'false', JSON.stringify(shut));
   }
+});
 
+section('compile', 'Compile and the compile levels, the LaTeX engine', async () => {
+  if (!plan.compile) return;
+  await login();
+  await openHitl();
+  const mine = await addComment(plan.clickLine, MINE);
+  await saveEdit();
+  let s;
   // -- compile: rebuild from the saved edits, in the background, keeping the place --
   if (plan.compile) {
     const before = await page.evaluate(() => ({ bundle: window.reviewDesk.S.manifest.bundle_id, page: window.reviewDesk.pdf.currentPage() }));
@@ -2114,7 +2358,7 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     await page.waitForFunction(() => /Full compile/.test(document.getElementById('build-status').textContent), null, { timeout: 5000 }).catch(() => {});
     const full = await page.evaluate(() => { const st = document.getElementById('build-status');
       return { text: st.textContent, title: st.title, icon: !!st.querySelector('.full-icon svg') }; });
-    await page.unroute('**/api/p/*/status');
+    await page.unrouteAll({ behavior: 'wait' });   // a stub still running finishes before its page moves on
     await page.waitForFunction(() => !/Full compile/.test(document.getElementById('build-status').textContent), null, { timeout: 8000 }).catch(() => {});
     check('a part compile running as a full one shows an hourglass, "Full compile instead" and the reason on hover',
       full.icon && full.text.startsWith('Full compile instead') && full.text.includes(args.user) &&
@@ -2143,7 +2387,7 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
       }));
     const warnColor = await page.evaluate(() => { const p = document.createElement('span'); p.style.color = 'var(--warn)';
       document.body.append(p); const c = getComputedStyle(p).color; p.remove(); return c; });
-    await page.unroute('**/api/p/*/status');
+    await page.unrouteAll({ behavior: 'wait' });   // a stub still running finishes before its page moves on
     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     await page.waitForFunction(() => document.getElementById('stale').hidden, null, { timeout: 5000 }).catch(() => {});
     check('the stale-PDF and clean-build icons: square SVGs as tall as their bar\'s content, no text, underline or box; the bars no taller; stale in --warn',
@@ -2300,7 +2544,10 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
       (await engineShown()).hidden === 'part,alone' && /compiled with pdfLaTeX in/.test(await page.textContent('#bundle-facts')),
       JSON.stringify({ stored: back.stored, shown: back.shown, file: fileEngine() }));
   }
+});
 
+section('commit', 'commit and discard from the change view, per-paragraph hunks, a saved edit against HEAD, commits refused or made outside the desk', async () => {
+  await login();
   // commit: a hunk committed from the editor's change view into the source repository
   // (a throwaway clone made by run.sh, with one uncommitted line) -> its mark goes, no publish
   if (args.source && args.project === 'paper') {
@@ -2382,7 +2629,7 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     const ctxq = await browser.newContext({ viewport: { width: 1680, height: 1000 } });
     const q = await ctxq.newPage();
     q.on('pageerror', (e) => errors.push(String(e)));
-    await q.goto(args.base.replace('//127.0.0.1:', '//localhost:') + '/?project=' + args.project);
+    await q.goto(deskUrl().replace('//127.0.0.1:', '//localhost:'));
     await q.waitForSelector('#login:not([hidden])');
     await q.fill('#login-name', args.user);
     await q.click('#login-form button[type=submit]');
@@ -2399,7 +2646,9 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     await q.keyboard.press('Control+s');
     await q.waitForFunction(() => /Saved .* to the working tree/.test(document.getElementById('message').textContent));
     srcGit('commit', '-q', '-m', 'E2E: two paragraphs', '--', `examples/paper/${plan.otherFile}`);
-    await q.waitForFunction(() => !document.querySelector('.CodeMirror .rd-diff-mark'), null, { timeout: 10000 }).catch(() => {});
+    // the page has seen the new HEAD (its live poll: the change marks against it, none now); none of that comes later
+    await q.waitForFunction((h) => window.reviewDesk.S.head === h && !document.querySelector('.CodeMirror .rd-diff-mark'),
+      srcGit('rev-parse', 'HEAD'), { timeout: 10000 }).catch(() => {});
     await q.evaluate(() => { document.getElementById('message').textContent = ''; const { cm } = window.reviewDesk;
       const at = cm.getValue().indexOf('\nSecond e2e paragraph, its first line,') + 1;
       const from = cm.posFromIndex(at), to = cm.posFromIndex(at + 'Second e2e paragraph, its first line,'.length);
@@ -2498,7 +2747,11 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
       null, { timeout: 12000 }).then(() => true, () => false);
     check('a commit made outside the desk clears its change marks within seconds, without a reload', gone);
   }
+});
 
+section('theme', 'a reload restoring the place, the dark theme', async () => {
+  await login();
+  let s;
   // -- a reload comes back where the reader was: PDF page, open file and line --------
   await page.click('.tabs button[data-tab=plan]');    // the tabs come back too; the checks below use the plan tab
   const placeBefore = await page.evaluate(async (f) => {
@@ -2525,11 +2778,6 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
              canvas: css(document.getElementById('pdf'), 'backgroundColor'),
              page: css(document.querySelector('.page') || document.body, 'backgroundColor') };
   });
-  const contrast = (a, b) => {
-    const lum = (c) => { const v = c.match(/\d+(\.\d+)?/g).slice(0, 3).map((x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; });
-      return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; };
-    const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05);
-  };
   await page.waitForSelector('.page[data-loaded]', { timeout: 60000 });
   const light = await look();
   check('light theme by default is the original look', light.theme === 'system' && light.bg === 'rgb(246, 246, 244)' && light.editor === 'rgb(255, 255, 255)', light.bg);
@@ -2560,13 +2808,24 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
   const sysLight = await look();
   check('"system" follows prefers-color-scheme', sysDark.theme === 'system' && sysDark.bg === dark.bg && sysLight.bg === light.bg,
     `${sysDark.bg} / ${sysLight.bg}`);
-  // show exactly the panes `want` with the toolbar toggles
-  const setPanes = async (pg, want) => {
-    for (const k of ['files', 'plan', 'editor', 'pdf', 'side']) {
-      const on = (await pg.getAttribute(`.pane-toggle[data-pane="${k}"]`, 'aria-pressed')) === 'true';
-      if (on !== want.includes(k)) await pg.click(`.pane-toggle[data-pane="${k}"]`);
-    }
-  };
+  // dark theme: the toolbar takes the dark tokens and stays readable
+  await page.emulateMedia({ colorScheme: 'dark' });
+  const tb = await page.evaluate(() => {
+    const c = (el) => ({ fg: getComputedStyle(el).color, bg: getComputedStyle(el).backgroundColor });
+    return { on: c(document.querySelector('.pane-toggle[aria-pressed="true"]')), off: c(document.querySelector('.pane-toggle[aria-pressed="false"]')),
+             bar: getComputedStyle(document.getElementById('layoutbar')).backgroundColor,
+             panel: getComputedStyle(document.getElementById('mid')).backgroundColor };
+  });
+  await page.emulateMedia({ colorScheme: 'light' });
+  check('dark theme: the layout toolbar uses the dark colours; pressed and unpressed toggles meet 4.5:1',
+    tb.bar === tb.panel && tb.bar === dark.panel && contrast(tb.on.fg, tb.on.bg) >= 4.5 && contrast(tb.off.fg, tb.off.bg) >= 4.5,
+    `${contrast(tb.on.fg, tb.on.bg).toFixed(2)}, ${contrast(tb.off.fg, tb.off.bg).toFixed(2)}`);
+});
+
+section('layout', 'pane toggles, the file explorer, close buttons, dividers, layout memory, linked panes, narrow screens, blocked localStorage', async () => {
+  await login();
+  await openFile(plan.nodeFile);
+  let s;
   // -- layout: pane toggles, close buttons, dividers, memory, linked panes --
   const lay = () => page.evaluate(() => {
     const ids = { files: 'files-pane', plan: 'left', editor: 'mid', pdf: 'right', side: 'side' };
@@ -2597,12 +2856,12 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     if (!(ok1 && ok2)) toggleNotes.push(`${k}: ${JSON.stringify(hid.w)} / ${JSON.stringify(back.w)}`);
   }
   check('each pane hides and shows from the toolbar; the others take the freed space and give it back', !toggleNotes.length, toggleNotes.join(' | '));
-  await page.waitForTimeout(300);     // the PDF fits its width again after the last toggle
+  await steady();     // the PDF fits its width again after the last toggle
   const pdfAt = await page.evaluate(() => { const { pdf } = window.reviewDesk; pdf.scrollTo(pdf.count, 20); return pdf.place(); });
   await page.click('.pane-toggle[data-pane="pdf"]');
   const pdfHidden = await page.evaluate(() => window.reviewDesk.pdf.place());
   await page.click('.pane-toggle[data-pane="pdf"]');
-  await page.waitForTimeout(300);
+  await steady();
   const pdfBack = await page.evaluate(() => window.reviewDesk.pdf.place());
   check('the PDF keeps its place while its pane is hidden', pdfAt.page > 1 && pdfHidden.page === pdfAt.page &&
     pdfBack.page === pdfAt.page && Math.abs(pdfBack.offset - pdfAt.offset) < 2 && pdfBack.zoom === pdfAt.zoom, `${JSON.stringify(pdfAt)} -> ${JSON.stringify(pdfBack)}`);
@@ -2698,7 +2957,7 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
   check('going to a plan node leaves a hidden editor hidden (the layout is the reviewer\'s)', !L.shown.includes('editor'), L.shown.join());
   await page.fill('#filter', '');
   await setPanes(page, ['pdf']);
-  await page.waitForTimeout(300);     // the wider PDF pane fits its width first (ResizeObserver)
+  await steady();     // the wider PDF pane fits its width first (ResizeObserver)
   const spot = await page.evaluate(({ file, line }) => {
     const { S, pdf } = window.reviewDesk;
     const r = S.sync.forward(file, line)[0];
@@ -2732,19 +2991,6 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     JSON.stringify(narrow));
   await page.setViewportSize({ width: 1680, height: 1000 });
 
-  // dark theme: the toolbar takes the dark tokens and stays readable
-  await page.emulateMedia({ colorScheme: 'dark' });
-  const tb = await page.evaluate(() => {
-    const c = (el) => ({ fg: getComputedStyle(el).color, bg: getComputedStyle(el).backgroundColor });
-    return { on: c(document.querySelector('.pane-toggle[aria-pressed="true"]')), off: c(document.querySelector('.pane-toggle[aria-pressed="false"]')),
-             bar: getComputedStyle(document.getElementById('layoutbar')).backgroundColor,
-             panel: getComputedStyle(document.getElementById('mid')).backgroundColor };
-  });
-  await page.emulateMedia({ colorScheme: 'light' });
-  check('dark theme: the layout toolbar uses the dark colours; pressed and unpressed toggles meet 4.5:1',
-    tb.bar === tb.panel && tb.bar === dark.panel && contrast(tb.on.fg, tb.on.bg) >= 4.5 && contrast(tb.off.fg, tb.off.bg) >= 4.5,
-    `${contrast(tb.on.fg, tb.on.bg).toFixed(2)}, ${contrast(tb.off.fg, tb.off.bg).toFixed(2)}`);
-
   // without localStorage (blocked site data): default layout, everything still works
   const ctx2 = await browser.newContext({ viewport: { width: 1400, height: 900 } });
   await ctx2.addCookies(await context.cookies());
@@ -2754,7 +3000,7 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
   const p2 = await ctx2.newPage();
   const errors2 = [];
   p2.on('pageerror', (e) => errors2.push(String(e)));
-  await p2.goto(args.base + '/?project=' + args.project);
+  await p2.goto(deskUrl());
   await p2.waitForSelector('.plan-row');
   await p2.waitForSelector('.page[data-loaded]', { timeout: 60000 });
   const shown2 = await p2.$$eval('#panes > .pane', (els) => els.filter((e) => !e.hidden).map((e) => e.dataset.pane).join());
@@ -2765,7 +3011,20 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     shown2 === 'plan,editor,pdf,side' && start2.page === 1 && !start2.file && only2 && !errors2.length,
     `${shown2}; p${start2.page} ${start2.file}; ${errors2.join(' | ')}`);
   await ctx2.close();
+  // screenshot: the file explorer beside the review layout
+  await setPanes(page, ['plan', 'editor', 'pdf']);
+  await page.click('.pane-toggle[data-pane="files"]');
+  await page.click('.pane-toggle[data-pane="side"]');
+  await page.fill('#filter', plan.nodeFilter);
+  await page.click(`.plan-row[data-id="${plan.node}"]`);
+  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.nodeFile);
+  await page.waitForSelector(`.page[data-page-number="${plan.nodePage}"][data-loaded]`, { timeout: 60000 });
+  await page.fill('#filter', '');
+  await shot('10-layout');
+});
 
+section('anchors', 'a comment through edits on disk; a comment on unsaved edits refused', async () => {
+  await login();
   // -- a comment stays on its text through an edit on disk (the same words elsewhere never attract it) and goes when it is deleted --
   {
     const file = plan.hitlFile, srcPath = path.join(args.source, args.prefix || '', file);
@@ -2837,7 +3096,10 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     fs.writeFileSync(srcPath, original);
     await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, original, { timeout: 15000 });
   }
+});
 
+section('markers', 'plan markers: unplanned paragraphs, Add, Remove and Create node, the Goal tab', async () => {
+  await login();
   // -- plan markers: the paragraph changes on disk, one click each; two nodes on one paragraph is only shown --
   if (plan.markers) {
     const M = plan.markers;
@@ -2874,9 +3136,10 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
       removedView.notice === 'No place: marker removed.' && removedView.button && removedView.chip === 'marker removed', JSON.stringify(removedView));
     // Remove node asks first: dismissed, nothing is deleted; accepted, the plan file goes
     let asked = '';
-    page.once('dialog', (d) => { asked = d.message(); d.dismiss(); });
+    const dismissed = new Promise((resolve) => page.once('dialog', (d) => { asked = d.message(); d.dismiss().then(resolve); }));
     await page.click('#detail button.remove-node');
-    await page.waitForTimeout(500);
+    await dismissed;
+    await idle();
     const kept = fs.existsSync(planFile(M.removed));
     page.once('dialog', (d) => d.accept());
     await page.click('#detail button.remove-node');
@@ -3119,7 +3382,11 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
       await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, after, { timeout: 15000 }).catch(() => {});
     }
   }
+});
 
+section('editor', 'editor search; logging in again after the session ended', async () => {
+  await login();
+  await openFile(plan.hitlFile);
   // editor search: whitespace-run matching, Enter steps and keeps the box, the "k of n" count, Esc closes
   {
     const before = await page.evaluate(async () => {
@@ -3172,7 +3439,7 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
   await page.fill('#login-name', args.user);
   await page.click('#login-form button[type=submit]');
   await page.waitForSelector('#login', { state: 'hidden' });
-  await page.waitForTimeout(500);
+  await idle();   // the comments fetched again after the login
   expect401 = false;
   const kept = await page.evaluate(() => { const { S, cm } = window.reviewDesk; const e = S.docs.get(S.current);
     const out = { file: S.current, first: cm.getLine(0), dirty: !!(e && e.dirty) };
@@ -3180,23 +3447,45 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     return out; });
   check('logging in again after the session ended keeps the open file and its unsaved edit', kept.file === dirtyFile && kept.first === '% unsaved' && kept.dirty,
     JSON.stringify(kept));
+});
 
-  // screenshot: the file explorer beside the review layout
-  await setPanes(page, ['plan', 'editor', 'pdf']);
-  await page.click('.pane-toggle[data-pane="files"]');
-  await page.click('.pane-toggle[data-pane="side"]');
-  await page.fill('#filter', plan.nodeFilter);
-  await page.click(`.plan-row[data-id="${plan.node}"]`);
-  await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.nodeFile);
-  await page.waitForSelector(`.page[data-page-number="${plan.nodePage}"][data-loaded]`, { timeout: 60000 });
-  await page.fill('#filter', '');
-  await shot('10-layout');
-  check('no errors in the browser console', errors.length === 0, errors.slice(0, 3).join(' | '));
-} catch (e) {
-  check('run completed', false, String(e.stack || e).split('\n').filter((l) => /Error|run.mjs/.test(l)).join(' @ '));
-  try { await shot('failure'); } catch (e2) { /* no page */ }
-  if (errors.length) results.push('console: ' + errors.slice(0, 5).join(' | '));
+// ---- run ------------------------------------------------------------------------
+if (args.list) {
+  for (const s of SECTIONS) console.log(`${s.name.padEnd(12)} ${s.what}`);
+  process.exit(0);
 }
+const names = SECTIONS.map((s) => s.name);
+const wanted = args.only ? args.only.split(',').map((x) => x.trim()).filter(Boolean) : names;
+const unknown = wanted.filter((x) => !names.includes(x));
+if (unknown.length) {
+  console.error(`run.mjs: no section ${unknown.join(', ')}; the sections: ${names.join(', ')}`);
+  process.exit(2);
+}
+// --shard I/N: every Nth of the chosen sections, from the Ith (1-based), in their order
+let chosen = SECTIONS.filter((s) => wanted.includes(s.name));
+if (args.shard) {
+  const [i, n] = args.shard.split('/').map(Number);
+  chosen = chosen.filter((_, k) => k % n === i - 1);
+}
+const require = createRequire(import.meta.url);
+const pw = require(args.playwright || 'playwright-core');
+const desk = new FreshDesk({ cli, pristine: args.pristine, data: args.data, source: args.source, config: args.config });
+browser = await pw[args.browser || 'chromium'].launch({ headless: true, executablePath: args.exe || undefined });
+for (const s of chosen) {
+  const t0 = Date.now();
+  try {
+    args.base = await desk.start();
+    await newPage();
+    await s.run();
+  } catch (e) {
+    check(`section ${s.name} completed`, false, String(e.stack || e).split('\n').filter((l) => /Error|run.mjs/.test(l)).join(' @ '));
+    try { await shot('failure'); } catch (e2) { /* no page */ }
+  }
+  if (context) { await context.close(); context = null; }   // before its server goes: no request of the page left to fail
+  console.error(`section ${s.name}: ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+}
+await desk.stop();
+check('no errors in the browser console', errors.length === 0, errors.slice(0, 3).join(' | '));
 await browser.close();
 console.log(results.join('\n'));
 console.log(failed ? `${failed} check(s) FAILED` : `all ${results.length} checks passed (${args.browser})`);

@@ -15,7 +15,6 @@ from tests import helpers
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEX_BIN = helpers.tex_bin()
-LUALATEX = bool(TEX_BIN) and os.path.isfile(os.path.join(TEX_BIN, "lualatex"))
 
 
 def tex_path():
@@ -99,7 +98,7 @@ class BuildEnvironTest(unittest.TestCase):
         self.assertNotEqual(bundle.build_env(build, dict(base, LANG="sv_SE.UTF-8"))[bundle.BUILD_ENV_TAG], tag)
 
 
-@unittest.skipUnless(TEX_BIN, helpers.NO_TEX)
+@helpers.needs_tex()
 class BuildTest(unittest.TestCase):
     """The example paper, built without latexmk (texbuild.py) and indexed."""
 
@@ -181,6 +180,7 @@ class BuildTest(unittest.TestCase):
                 with open(os.path.join(directory, "source", "main.tex")) as handle:
                     self.assertNotIn("rdpins", handle.read())
 
+    @helpers.needs_tex(macro=helpers.LABEL_HOOK)
     def test_label_places(self):
         """labels.json: a lone \\label line gets the label's exact place from the build,
         between its heading and the text after it."""
@@ -204,6 +204,7 @@ class BuildTest(unittest.TestCase):
                 with open(os.path.join(directory, "source", "main.tex")) as handle:
                     self.assertNotIn("rdlabels", handle.read())   # the bundle's sources carry no marks
 
+    @helpers.needs_tex("lualatex", macro=helpers.LABEL_HOOK)
     def test_label_places_with_lualatex_only_where_exact(self):
         text = ("\\documentclass{article}\n\\usepackage{amsmath}\n\\usepackage{hyperref}\n"
                 "\\newcommand\\sect[1]{\\section{#1}\\label{sec:#1}}\n\\begin{document}\n"
@@ -231,6 +232,7 @@ class BuildTest(unittest.TestCase):
             self.assertIn("2 times", labels["dup"]["why"])
             self.assertEqual((labels["sec:one"]["line"], labels["sec:one"]["page"]), (7, 1))
 
+    @helpers.needs_tex("latexmk")
     def test_a_build_the_marks_break_is_built_again_without_them(self):
         from unittest import mock
         from reviewdesk import linemarks
@@ -256,7 +258,7 @@ class BuildTest(unittest.TestCase):
             with open(os.path.join(tmp, "build", "src", "main.tex")) as handle:
                 self.assertEqual(handle.read(), text)   # built from the file as it is
 
-    @unittest.skipUnless(LUALATEX, "no lualatex in REVIEW_DESK_TEX")
+    @helpers.needs_tex("lualatex", "latexmk")
     def test_part_level_builds_only_the_edited_part(self):
         """level part (LuaLaTeX): one pass of the top-level part holding the files edited
         since the last full build, its numbers, pages and references from that build, the
@@ -343,7 +345,7 @@ class BuildTest(unittest.TestCase):
             _, manifest, _, _ = build("part")
             self.assertIn("main.tex is in no top-level part", manifest["build"]["full_build"])
 
-    @unittest.skipUnless(LUALATEX, "no lualatex in REVIEW_DESK_TEX")
+    @helpers.needs_tex("lualatex")
     def test_alone_level(self):
         """level alone: a preview, the edited part's pages only, with the full build's numbers and
         references, the full build's outputs never written; the edited part only, with the
@@ -397,7 +399,7 @@ class BuildTest(unittest.TestCase):
             with open(full_sources) as handle:
                 self.assertEqual(handle.read(), sources)   # still the last full build's sources
 
-    @unittest.skipUnless(LUALATEX, "no lualatex in REVIEW_DESK_TEX")
+    @helpers.needs_tex("lualatex", "latexmk")
     def test_warm_has_the_next_builds_servers_ready(self):
         """bundle.warm (the desk, at its start and after each build): the full build's server
         started again from its latest pass, in latexmk's environment, and the part build's after
@@ -442,6 +444,7 @@ class BuildTest(unittest.TestCase):
                 bundle.warm(project, data)
             self.assertIsNone(texfork.status(part, part_job))
 
+    @helpers.needs_tex("latexmk")
     def test_an_unchanged_tree_reuses_the_last_pdf(self):
         """No forced latexmk run (no -g): a build of an unchanged tree runs no engine pass and its
         bundle is the last build's PDF and SyncTeX; an edit builds again."""
@@ -492,6 +495,7 @@ class BuildTest(unittest.TestCase):
             self.assertEqual(bundle.missing_outputs(tmp, "main.tex"), ["main.rdcite", tmp + "/main.rdlin"])
             self.assertEqual(bundle.missing_outputs(tmp, "other.tex"), [])   # no recorder file
 
+    @helpers.needs_tex("latexmk")
     def test_an_unchanged_tree_after_a_tex_error_shows_the_error_again(self):
         """latexmk only repeats that its last run failed when no input changed: forced once
         (-g), so the build's log has the error and the PDF is this build's."""

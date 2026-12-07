@@ -3,14 +3,13 @@ the bundle is reread. A node's writing-loop status: test_goaldata.py."""
 import contextlib
 import io
 import os
-import tempfile
 import unittest
 
-from reviewdesk import bundle, cli, server, statusedit, util
+from reviewdesk import bundle, cli, statusedit, util
 from tests import helpers
 from tests.helpers import Client
 
-TOOLS = os.path.isfile(statusedit.PLANS)
+TOOLS = os.path.isfile(statusedit.PLANS[-1])   # the plans tool: $REVIEW_DESK_PLANS or vendor/plans.py
 
 
 def plan_md(plan, status, parent=None):
@@ -18,10 +17,10 @@ def plan_md(plan, status, parent=None):
         plan, "parent: {}\n".format(parent) if parent else "", status, plan)
 
 
-@unittest.skipUnless(TOOLS, "needs ~/.local/bin/plans")
-class StatusEditTest(unittest.TestCase):
+@unittest.skipUnless(TOOLS, "no plans tool: statusedit.PLANS names no file")
+class StatusEditTest(helpers.ServerMixin, unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = self.case_dir()
         tmp = self.tmp.name
         self.project, self.data, _ = helpers.make_project(tmp)
         plans = self.project["plan_dir"]
@@ -36,14 +35,7 @@ class StatusEditTest(unittest.TestCase):
         projects = {"demo": {k: v for k, v in self.project.items() if k != "id"}}
         cfg = helpers.make_config(tmp, projects, data_dir=self.data)
         self.config = cfg.path
-        self.server, self.base = server.start_in_thread(self.data, config=cfg)
-        self.client = Client(self.base)
-        self.assertEqual(self.client.login("Ann Lee")[0], 200)
-
-    def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.tmp.cleanup()
+        self.serve(self.data, cfg)
 
     def served_plan(self):
         directory, _ = bundle.current_bundle(self.data, "demo")

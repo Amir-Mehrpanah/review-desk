@@ -57,7 +57,7 @@ class MarkNumbers(unittest.TestCase):
             self.assertEqual(before["main.tex"], after["main.tex"])
             self.assertEqual(before["b.tex"], after["b.tex"])
 
-    @unittest.skipUnless(TEX_BIN, helpers.NO_TEX)
+    @helpers.needs_tex(macro=helpers.LABEL_HOOK)
     def test_an_inserted_word_changes_no_aux_line(self):
         """The marks' numbers stay out of the .aux (nameref's heading titles), so a text edit
         that renumbers the marks of later headings needs no second pass."""

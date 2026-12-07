@@ -469,23 +469,16 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(client.call("/api/p/demo/synctex")[1]["pages"], [])
 
 
-class PageAsksTest(unittest.TestCase):
+class PageAsksTest(helpers.ServerMixin, unittest.TestCase):
     """The page applies no rule of its own: it asks the server (grounding/unsaved for the
     editor's unsaved text, synctex/lines and synctex/inverse for SyncTeX lookups)."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = self.case_dir()
         self.project, self.data, self.top = helpers.make_project(self.tmp.name)
         cfg = helpers.make_config(self.tmp.name, {"demo": {k: v for k, v in self.project.items() if k != "id"}}, self.data)
         helpers.publish(self.project, self.data)
-        self.server, self.base = server.start_in_thread(self.data, config=cfg)
-        self.client = Client(self.base)
-        self.client.login("Ann Lee")
-
-    def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.tmp.cleanup()
+        self.serve(self.data, cfg)
 
     def test_unsaved_text_gets_the_servers_icon_states(self):
         text = "First~\\cite{knuth84,todo-a} words.\n% \\cite{off}\nSecond \\citet{zz}.\n"
@@ -526,24 +519,17 @@ class PageAsksTest(unittest.TestCase):
         self.assertEqual(Client(self.base).call("/api/p/demo/synctex/lines")[0], 401)
 
 
-class LiveGroundingTest(unittest.TestCase):
+class LiveGroundingTest(helpers.ServerMixin, unittest.TestCase):
     """The grounding records are read live from <project root>/cited_papers/grounding.json:
     a grounding run shows without a republish; /live tells the page when to reload them."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = self.case_dir()
         self.project, self.data, self.top = helpers.make_project(self.tmp.name)
         cfg = helpers.make_config(self.tmp.name, {"demo": {k: v for k, v in self.project.items() if k != "id"}}, self.data)
         helpers.publish(self.project, self.data)
-        self.server, base = server.start_in_thread(self.data, config=cfg)
-        self.client = Client(base)
-        self.client.login("Ann Lee")
+        self.serve(self.data, cfg)
         self.path = os.path.join(self.top, "cited_papers", "grounding.json")
-
-    def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.tmp.cleanup()
 
     def write(self, verdict, size_pad=""):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)

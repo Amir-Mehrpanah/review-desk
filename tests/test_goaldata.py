@@ -31,9 +31,9 @@ def run_cli(*argv):
     return code, out.getvalue() + err.getvalue()
 
 
-class GoalDataTest(unittest.TestCase):
+class GoalDataTest(helpers.ServerMixin, unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = self.case_dir()
         self.project, self.data, _ = helpers.make_project(self.tmp.name)
         self.plans = self.project["plan_dir"]
         helpers.write(os.path.join(self.plans, "01-intro.goal.json"), json.dumps(GOAL))
@@ -41,14 +41,7 @@ class GoalDataTest(unittest.TestCase):
         helpers.publish(self.project, self.data)
         cfg = helpers.make_config(self.tmp.name, {"demo": {k: v for k, v in self.project.items() if k != "id"}},
                                   data_dir=self.data)
-        self.server, self.base = server.start_in_thread(self.data, config=cfg)
-        self.client = Client(self.base)
-        self.assertEqual(self.client.login("Ann Lee")[0], 200)
-
-    def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.tmp.cleanup()
+        self.serve(self.data, cfg)
 
     def served_plan(self):
         directory, _ = bundle.current_bundle(self.data, "demo")

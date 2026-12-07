@@ -1,6 +1,5 @@
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -328,7 +327,8 @@ cell five & cell six \\ \bottomrule
 
 
 class TexCase(unittest.TestCase):
-    """Compiling a document with and without marks (no tests of its own; test_linemarks.py uses it too)."""
+    """Compiling a document with and without marks (no tests of its own: test_linemarks.py's Build
+    compiles with the comment, word and line marks together, as bundle.py does)."""
 
     def every_word(self, d, names):
         threads, texts = [], {}
@@ -360,31 +360,6 @@ class TexCase(unittest.TestCase):
         out = subprocess.run(["pdfinfo", pdf], stdout=subprocess.PIPE, check=True).stdout.decode()
         return int(re.search(r"^Pages:\s+(\d+)", out, re.M).group(1))
 
-
-@unittest.skipUnless(TEX, helpers.NO_TEX)
-class Build(TexCase):
-    """Word marks at every word of a document and comment marks at every word's end
-    change nothing typeset; each sits where pdftotext's word starts or ends, and a
-    selection in the PDF maps back to its source words."""
-
-    def same_with_and_without(self, source, names, engine, texbuild=False):
-        tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, tmp)
-        plain, marked = os.path.join(tmp, "plain"), os.path.join(tmp, "marked")
-        shutil.copytree(source, plain)
-        shutil.copytree(source, marked)
-        threads, blob = self.every_word(marked, names)
-        made = commentmarks.instrument(marked, source, "main.tex", threads, blob, files=names)
-        self.assertGreater(len(made["ids"]), 20)
-        self.assertGreater(len(made["words"]["words"]), 20)
-        a, b = self.compile(plain, engine, texbuild), self.compile(marked, engine, texbuild)
-        self.assertEqual(self.text(a), self.text(b), engine)
-        self.assertEqual(self.text(a, "-bbox").replace(a.encode(), b""), self.text(b, "-bbox").replace(b.encode(), b""), engine)
-        self.assertEqual(self.pages(a), self.pages(b))
-        data = commentmarks.read(os.path.join(marked, "main.rdpin"), made, b)
-        words = commentmarks.read_words(os.path.join(marked, "main.rdword"), made)
-        return made, data, words, b
-
     def boxes(self, pdf):
         """pdftotext's words of page 1: {word: (x0, y0, x1, y1)} in PDF points from the bottom left."""
         bbox = self.text(pdf, "-bbox").decode()
@@ -392,48 +367,6 @@ class Build(TexCase):
         page = bbox.split("</page>")[0]
         return {m.group(5): (float(m.group(1)), height - float(m.group(4)), float(m.group(3)), height - float(m.group(2)))
                 for m in re.finditer(r'xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">([^<]*)<', page)}
-
-    def test_fixture_unchanged_and_marks_at_word_starts_and_ends(self):
-        source = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, source)
-        helpers.write(os.path.join(source, "main.tex"), FIXTURE)
-        for engine in ("pdflatex", "lualatex"):
-            made, data, words, pdf = self.same_with_and_without(source, ["main.tex"], engine)
-            self.assertEqual(sorted(data["marks"]), sorted(made["ids"].values()), engine)   # every mark typeset once, placed
-            check = commentmarks.verify(pdf, data)
-            self.assertEqual((check["checked"], check["off"]), (len(made["ids"]), []), engine)
-            starts = {m[0] // 2: m for m in words["marks"] if m[0] % 2 == 0}
-            ends = {m[0] // 2: m for m in words["marks"] if m[0] % 2}
-            self.assertEqual(len(starts), len(words["words"]), engine)   # every word typeset once
-            # the positions read back: the word's start and end, on its baseline; the line's middle in its box
-            box = self.boxes(pdf)
-            quoted = next(i for i, (_, s, _e) in enumerate(words["words"]) if FIXTURE.startswith("Unindented", s))
-            x0, y0, x1, y1 = box["Unindented"]
-            self.assertAlmostEqual(starts[quoted][2], x0, delta=0.1)
-            self.assertAlmostEqual(ends[quoted][2], x1, delta=0.1)
-            b, page, x, y, up, down = starts[quoted]
-            self.assertLess(abs(y - y0), 4)
-            self.assertTrue(y0 <= y + (up - down) / 2 <= y1, (y, up, down, y0, y1))
-            tid = next(t for t, m in data["marks"].items() if FIXTURE.startswith("Unindented", m["start"]))
-            self.assertAlmostEqual(data["marks"][tid]["x"], x1, delta=0.1)
-            # a click on a word, and a selection, in the PDF -> the source words
-            index = commentmarks.Words(words)
-            mid = lambda w: {"page": 1, "x": (box[w][0] + box[w][2]) / 2, "y": (box[w][1] + box[w][3]) / 2}
-            pick = lambda a, b: index.select(mid(a), mid(b), {"main.tex": FIXTURE}.get)
-            got = lambda a, b: FIXTURE[pick(a, b)["start"]:pick(a, b)["end"]]
-            self.assertEqual(got("Unindented", "Unindented"), "Unindented")
-            self.assertEqual(got("Unindented", "words,"), "Unindented words,")
-            self.assertEqual(got("emphasised", "emphasised"), "emphasised")
-            self.assertEqual(got("+", "+"), "$a+b$")   # math has no word mark: what lies between the words around it
-            self.assertEqual(got("italic.", "italic."), "italic")   # `\emph{italic}.`: just the word, no `}.`
-            self.assertEqual(got("final", "final"), "final")       # before a % comment that ends the paragraph
-
-    def test_example_paper_unchanged(self):
-        source = os.path.join(ROOT, "examples", "paper")
-        made, data, words, _ = self.same_with_and_without(
-            source, ["main.tex", "sections/intro.tex", "sections/method.tex", "sections/related.tex"], "pdflatex", texbuild=True)
-        self.assertEqual(len(data["marks"]), len(made["ids"]))
-        self.assertEqual(len([m for m in words["marks"] if m[0] % 2 == 0]), len(words["words"]))
 
 
 if __name__ == "__main__":

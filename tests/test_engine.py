@@ -8,9 +8,9 @@ import time
 import unittest
 from unittest import mock
 
-from reviewdesk import bundle, compile as compile_mod, config, server, util
-from tests.helpers import Client
-from tests.test_compile import GOOD, make
+from reviewdesk import bundle, compile as compile_mod, config, util
+from tests import helpers
+from tests.test_compile import HELD, make, release
 
 # mixed formatting, as hand-written configs have it: it must stay byte for byte
 TEXT = """{
@@ -82,16 +82,11 @@ class SetEngineTest(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.dir)), ["review-desk.local.json"])
 
 
-class EngineServerTest(unittest.TestCase):
+class EngineServerTest(helpers.ServerMixin, unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.cfg, self.project, self.data, self.top = make(tmp.name, GOOD, pause=1.5)
-        self.server, base = server.start_in_thread(self.data, config=self.cfg)
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-        self.client = Client(base)
-        self.client.login("Ann Lee")
+        self.tmp = self.case_dir()
+        self.cfg, self.project, self.data, self.top = make(self.tmp.name, HELD)
+        self.serve(self.data, self.cfg)
 
     def file_engine(self):
         return util.read_json(self.cfg.path)["projects"]["demo"]["build"].get("engine")
@@ -113,6 +108,7 @@ class EngineServerTest(unittest.TestCase):
         self.assertEqual(self.file_engine(), "xelatex")
         self.assertEqual(self.client.call("/api/p/demo/settings")[1]["engine"], "xelatex")
         self.assertEqual(self.client.call("/api/p/demo/compile", {})[0], 200)
+        release(self.tmp.name)
         self.assertEqual(self.wait()["state"], "ok")
         manifest = bundle.current_bundle(self.data, "demo")[1]
         self.assertEqual(manifest["build"]["engine"], "xelatex")
@@ -129,6 +125,7 @@ class EngineServerTest(unittest.TestCase):
         status, out, _ = self.client.call("/api/p/demo/engine", {"engine": "lualatex"})
         self.assertEqual(status, 409, out)
         self.assertIsNone(self.file_engine())
+        release(self.tmp.name)
         self.wait()
         with util.file_lock(bundle.build_lock_path(self.data)):   # a publish from a shell
             self.assertEqual(self.client.call("/api/p/demo/engine", {"engine": "lualatex"})[0], 409)

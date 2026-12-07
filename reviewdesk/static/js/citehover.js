@@ -6,7 +6,7 @@
 // link can be clicked) and goes on leaving, on scroll and on Esc; it shows only if
 // the pointer is still on the link when the time is up. A citation link
 // has an empty title, so the PDF pane's "Double-click ..." hint does not cover it.
-// app: {pdf, S, api}
+// app: {pdf, S, api, delay}: delay, when given, replaces DELAY (the browser tests)
 import { h } from './dom.js';
 
 const DELAY = 2000;
@@ -24,6 +24,7 @@ export function citeKey(href) {
 export class CiteHover {
   constructor(app) {
     this.app = app;
+    this.delay = app.delay || DELAY;
     this.bib = null;          // promise of {key: entry} for this.bundle
     this.bundle = null;
     this.timer = 0;
@@ -42,7 +43,7 @@ export class CiteHover {
       if (this.link === a && !this.card.hidden) return;
       clearTimeout(this.timer);
       this.link = a;
-      this.timer = setTimeout(() => this.show(key, a), DELAY);
+      this.timer = setTimeout(() => this.show(key, a), this.delay);
     });
     el.addEventListener('mouseout', (ev) => {
       const a = ev.target.closest && ev.target.closest('.linkAnnotation > a');

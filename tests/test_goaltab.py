@@ -6,12 +6,10 @@ write-paragraph script and its args from the project's config)."""
 import json
 import os
 import re
-import tempfile
 import unittest
 
 from reviewdesk import agent, bundle, goaldata, server, store, util
 from tests import helpers
-from tests.helpers import Client
 
 INTRO = "\\section{Intro}\n\\label{sec:intro}\n% plan: 01-intro-p1\nplaceholder\n\nNo marker here.\n"
 
@@ -21,9 +19,12 @@ def plan_md(plan, parent, status, extra=""):
         plan, parent, status, plan, extra)
 
 
-class GoalTabTest(unittest.TestCase):
-    def setUp(self, writing=True):
-        self.tmp = tempfile.TemporaryDirectory()
+class GoalTabSetup(helpers.ServerMixin):
+    """The served project with two marker nodes; `writing` says whether its config has a writing entry."""
+    writing = True
+
+    def setUp(self):
+        self.tmp = self.case_dir()
         tmp = self.tmp.name
         self.project, self.data, self.top = helpers.make_project(tmp)
         self.plans = self.project["plan_dir"]
@@ -37,17 +38,10 @@ class GoalTabTest(unittest.TestCase):
         helpers.git(self.top, "commit", "-qm", "markers")
         helpers.publish(self.project, self.data)
         entry = {k: v for k, v in self.project.items() if k != "id"}
-        if writing:
+        if self.writing:
             entry.update(writing_root=self.top, writing={"scripts": os.path.join(tmp, "wf"), "genre": "thesis"})
         self.cfg = helpers.make_config(tmp, {"demo": entry}, data_dir=self.data)
-        self.server, self.base = server.start_in_thread(self.data, config=self.cfg)
-        self.client = Client(self.base)
-        self.assertEqual(self.client.login("Ann Lee")[0], 200)
-
-    def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.tmp.cleanup()
+        self.serve(self.data, self.cfg)
 
     def goal_file(self, node="01-intro-p1"):
         return util.read_json(goaldata.path(self.plans, node))
@@ -59,6 +53,8 @@ class GoalTabTest(unittest.TestCase):
     def set_goal(self, goal="Attribution maps disagree with the features a model uses."):
         return self.client.call("/api/p/demo/goal/01-intro-p1", {"goal": goal})
 
+
+class GoalTabTest(GoalTabSetup, unittest.TestCase):
     def test_set_goal_makes_the_goal_file_in_format_v1(self):
         self.assertIsNone(self.goal_file())
         status, out, _ = self.set_goal()
@@ -176,11 +172,9 @@ class GoalTabTest(unittest.TestCase):
         self.assertIn("Workflow", agent.DEFAULT_ARGS)
 
 
-class GoalTabWithoutWritingTest(GoalTabTest):
+class GoalTabWithoutWritingTest(GoalTabSetup, unittest.TestCase):
     """A project whose config has no writing entry: Write paragraph says what is missing."""
-
-    def setUp(self):
-        GoalTabTest.setUp(self, writing=False)
+    writing = False
 
     def test_write_paragraph_posts_the_loop_with_the_args_of_the_config(self):
         self.set_goal()

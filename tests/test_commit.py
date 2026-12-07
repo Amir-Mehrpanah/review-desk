@@ -129,11 +129,11 @@ class QueueCommitTest(unittest.TestCase):
         self.assert_untouched()
 
 
-class SourceCase(unittest.TestCase):
+class SourceCase(helpers.ServerMixin, unittest.TestCase):
     """A server whose config names a temp repository with two uncommitted hunks."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = self.case_dir()
         tmp = self.tmp.name
         self.project, self.data, self.top = helpers.make_project(tmp)
         git(self.top, "config", "user.name", "Owner")
@@ -145,14 +145,7 @@ class SourceCase(unittest.TestCase):
         self.edited = helpers.INTRO.replace("First paragraph.", "First paragraph, edited.") + "Third.\n"
         helpers.write(self.file, self.edited)
         helpers.publish(self.cfg.project("demo"), self.data)
-        self.server, base = server.start_in_thread(self.data, config=self.cfg)
-        self.client = Client(base)
-        self.client.login("Ann Lee")
-
-    def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.tmp.cleanup()
+        self.serve(self.data, self.cfg)
 
     def hunks(self):
         status, body, _ = self.client.call("/api/p/demo/diff?path=" + PATH)

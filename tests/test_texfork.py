@@ -13,7 +13,6 @@ from reviewdesk import texfork
 from tests import helpers
 
 TEX_BIN = helpers.tex_bin()
-HAS_LUALATEX = bool(TEX_BIN) and os.path.isfile(os.path.join(TEX_BIN, "lualatex"))
 CLIENT = os.path.abspath(texfork.__file__)
 ROOT = os.path.dirname(os.path.dirname(CLIENT))
 
@@ -43,7 +42,7 @@ def alive(pid):
         return False
 
 
-@unittest.skipUnless(HAS_LUALATEX, "no lualatex: set REVIEW_DESK_TEX to a TeX bin directory with lualatex")
+@helpers.needs_tex("lualatex")
 class TexFork(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -428,7 +427,7 @@ class TexFork(unittest.TestCase):
 
     # -- latexmk: only its default $lualatex is replaced -------------------------------
 
-    @unittest.skipUnless(TEX_BIN and os.path.isfile(os.path.join(TEX_BIN, "latexmk")), "no latexmk")
+    @helpers.needs_tex("lualatex", "latexmk")
     def test_latexmk_keeps_a_projects_own_lualatex(self):
         def value(d):
             out = subprocess.run(["latexmk", "-lualatex"] + texfork.latexmk_args("python3") +

@@ -689,9 +689,11 @@ class Store:
                         out[record["unit"]] = record
         return out
 
-    def propose_angle(self, unit, author, statement, outline="", round=None, rank=None, ref=None):
+    def propose_angle(self, unit, author, statement, outline="", round=None, rank=None, ref=None, draft=None):
         """`round`, `rank` and `ref` come from a writing workflow: the angle
-        round it belongs to, its rank in that round, and its id in the node's goal data."""
+        round it belongs to, its rank in that round, and its id in the node's goal data.
+        `draft`: the id of `author`'s draft the statement was written in ("Add as angle"),
+        deleted under the same lock as the angle is added, so no reader sees both."""
         statement = _one_line(statement)
         meta = {}
         for key, value in (("round", round), ("rank", rank)):
@@ -705,6 +707,8 @@ class Store:
         if ref is not None and str(ref).strip():
             meta["ref"] = str(ref).strip()[:60]
         with self._locked():
+            if draft is not None:
+                self._draft(draft, author)   # theirs and a draft, or refused before anything is written
             record = self.angles(unit)
             proposal = {"id": util.new_id("a"), "statement": statement,
                         "outline": _clean_text(outline, allow_empty=True),
@@ -714,6 +718,8 @@ class Store:
             record["history"].append({"event": "propose", "proposal": proposal["id"],
                                       "author": author, "time": proposal["created"]})
             util.write_json(self._angle_path(unit), record)
+            if draft is not None:
+                os.unlink(self._thread_path(draft))
         return record
 
     def edit_angle(self, unit, author, proposal_id, statement, outline=""):

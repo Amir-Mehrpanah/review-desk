@@ -370,6 +370,17 @@ class DraftsTest(unittest.TestCase):
         self.assertEqual(self.store.drafts("Ann"), [])
         self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "review", "demo", "comments", d["id"] + ".json")))
 
+    def test_a_draft_added_as_an_angle_goes_with_the_same_call(self):
+        d = self.store.add_draft("Ann", {"type": "plan", "node": "01-intro"}, "Open on the gap")
+        other = self.store.add_draft("Bob", {"type": "plan", "node": "01-intro"}, "Bob's")
+        with self.assertRaises(store.NotYours):   # someone else's draft: refused, nothing added
+            self.store.propose_angle("plan:01-intro", "Ann", "Open on the gap", draft=other["id"])
+        self.assertEqual(self.store.angles("plan:01-intro")["proposals"], [])
+        record = self.store.propose_angle("plan:01-intro", "Ann", "Open on the gap", draft=d["id"])
+        self.assertEqual([p["statement"] for p in record["proposals"]], ["Open on the gap"])
+        self.assertEqual(self.store.drafts("Ann"), [])
+        self.assertEqual([x["id"] for x in self.store.drafts("Bob")], [other["id"]])
+
     def test_a_drafts_anchor_follows_edits_and_goes_with_its_text(self):
         old = "a\nkeep \\cite{x} here\nb\n"
         self.store.put_blob(old)

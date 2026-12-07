@@ -1113,7 +1113,8 @@ class Handler(BaseHTTPRequestHandler):
         unit, action = rest
         body = self.read_json()
         if action == "propose":
-            return self.send_json(st.propose_angle(unit, user.name, body.get("statement"), body.get("outline") or ""))
+            return self.send_json(st.propose_angle(unit, user.name, body.get("statement"), body.get("outline") or "",
+                                                   draft=body.get("draft")))
         if action == "edit":
             record = st.edit_angle(unit, user.name, body.get("id"), body.get("statement"), body.get("outline") or "")
             if (record.get("choice") or {}).get("proposal") == body.get("id"):   # the chosen angle, as it now reads
@@ -1235,5 +1236,6 @@ def serve(data_dir, port, quiet=False, secure_cookies=False, config=None):
 def start_in_thread(data_dir, port=0, config=None):
     """For tests: -> (server, base url)."""
     server = make_server(data_dir, port, quiet=True, config=config)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # A short poll interval so that shutdown() returns at once instead of after up to 0.5 s.
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     return server, "http://127.0.0.1:{}".format(server.server_address[1])

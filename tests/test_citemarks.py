@@ -45,7 +45,7 @@ class MarkText(unittest.TestCase):
         self.assertEqual(citemarks.mark_text(text, "f.tex", {}).count("\n"), text.count("\n"))
 
 
-@unittest.skipUnless(TEX, helpers.NO_TEX)
+@helpers.needs_tex("lualatex")
 class Build(unittest.TestCase):
     def build(self, body, engine="pdflatex"):
         d = tempfile.mkdtemp()
