@@ -1196,7 +1196,7 @@ class Handler(BaseHTTPRequestHandler):
     @staticmethod
     def write_request(project, entry, node_id, goal, config_path):
         """WRITE_REQUEST for the node: the script and its args from the project's config
-        (writing.scripts, writing.genre, writing.bib; writing_root, plan_dir, latex_root),
+        (writing.scripts, writing.genre, writing.bib, writing.terms; writing_root, plan_dir, latex_root),
         each path with its links resolved, and a new nonce."""
         writing = entry.get("writing") or {}
         if not writing.get("scripts") or not writing.get("genre") or not entry.get("writing_root"):
@@ -1207,6 +1207,8 @@ class Handler(BaseHTTPRequestHandler):
                 "desk": {"project": project, "config": config_path}, "genre": writing["genre"]}
         if writing.get("bib"):
             args["bib"] = writing["bib"]
+        if writing.get("terms"):
+            args["termsFile"] = os.path.realpath(os.path.expanduser(writing["terms"]))
         args["nonce"] = util.new_id("n")
         return WRITE_REQUEST.format(node=node_id, script=os.path.join(writing["scripts"], "write-paragraph.js"),
                                     args=json.dumps(args, ensure_ascii=False))

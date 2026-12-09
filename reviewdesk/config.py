@@ -39,7 +39,9 @@ example paper.
             "scripts": "/path/to/wf",              the folder of the built writing-loop scripts
                                                    (write-paragraph.js)
             "genre": "thesis",                     the loops' genre arg
-            "bib": ["/path/to/refs.bib"]           optional: the loops' bib arg
+            "bib": ["/path/to/refs.bib"],          optional: the loops' bib arg
+            "terms": "/path/to/terms.md"           optional: the loops' termsFile arg (the
+                                                   names every object must keep)
           },                                       (its root is writing_root, plansDir plan_dir,
                                                    texRoot latex_root, each with links resolved)
           "agent": {                                 optional: Claude answers @claude requests

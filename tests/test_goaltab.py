@@ -39,7 +39,8 @@ class GoalTabSetup(helpers.ServerMixin):
         helpers.publish(self.project, self.data)
         entry = {k: v for k, v in self.project.items() if k != "id"}
         if self.writing:
-            entry.update(writing_root=self.top, writing={"scripts": os.path.join(tmp, "wf"), "genre": "thesis"})
+            entry.update(writing_root=self.top, writing={"scripts": os.path.join(tmp, "wf"), "genre": "thesis",
+                                                                 "terms": os.path.join(tmp, "terms.md")})
         self.cfg = helpers.make_config(tmp, {"demo": entry}, data_dir=self.data)
         self.serve(self.data, self.cfg)
 
@@ -157,7 +158,8 @@ class GoalTabTest(GoalTabSetup, unittest.TestCase):
         self.assertEqual(args, {"root": os.path.realpath(self.top), "plansDir": os.path.realpath(self.plans),
                                 "texRoot": os.path.realpath(self.project["latex_root"]), "unit": "01-intro-p1",
                                 "goal": "Attribution maps disagree with the features a model uses.",
-                                "desk": {"project": "demo", "config": self.cfg.path}, "genre": "thesis"})
+                                "desk": {"project": "demo", "config": self.cfg.path}, "genre": "thesis",
+                                "termsFile": os.path.realpath(os.path.join(self.tmp.name, "terms.md"))})
         self.assertTrue(text.startswith("Write the paragraph of plan node 01-intro-p1 with the writing loop: call the Workflow tool once"))
         self.assertIn("sets the node's plan status to trial", text)
         self.assertEqual([e["thread"] for e in store.Store(self.data, "demo").queue()], [thread["id"]])
