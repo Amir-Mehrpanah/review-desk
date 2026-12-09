@@ -170,17 +170,42 @@ function setPubLines(doc, lineMap) {
   doc.eachLine((handle) => { n++; handle.pubLine = lineMap ? lineMap[n] || 0 : n; });
 }
 
+// Replace the text of `doc` by `text`, changing only the span between their common start
+// and end: the cursor, marks, icons and undo history outside it stay where they are.
+function replaceText(doc, text) {
+  const old = doc.getValue();
+  if (old === text) return;
+  let a = 0;
+  while (a < old.length && a < text.length && old[a] === text[a]) a++;
+  let b = 0;
+  while (b < old.length - a && b < text.length - a && old[old.length - 1 - b] === text[text.length - 1 - b]) b++;
+  doc.replaceRange(text.slice(a, text.length - b), doc.posFromIndex(a), doc.posFromIndex(old.length - b), '+disk');
+}
+
 // The file changed on disk (an agent, another editor; /live tells): the editor shows
-// the disk's text, never a second, older version. Unsaved edits are not overwritten:
-// a notice, and saving them is refused (409, base_sha) so the disk's version is kept.
+// the disk's text, never a second, older version. Unsaved edits are kept: they are merged
+// into the disk's text (the server's git merge-file) and the editor shows the result, still
+// unsaved, its base now the disk's version. Only edits overlapping the change on disk
+// cannot be merged: a notice, and saving them is refused (409) so the disk's version is kept.
 async function syncFromDisk(path, diskSha) {
   const entry = S.docs.get(path);
   if (!entry || !diskSha || diskSha === entry.sha || entry.saving) return;   // saving: the desk's own write
   if (entry.dirty) {
-    if (entry.diskNotice !== diskSha) {
-      entry.diskNotice = diskSha;
-      say(`${path} changed on disk while you have unsaved edits here; they are kept, but saving will be refused. Copy your text, reload the page, and apply it again.`, true);
+    const mine = entry.doc.getValue();
+    const out = await api(`/api/p/${S.project}/file`, { path, text: mine, base: entry.saved, merge: true });
+    if (S.docs.get(path) !== entry || entry.saving || entry.doc.getValue() !== mine) return;   // typed meanwhile: the next poll merges
+    if (out.text == null) {
+      if (entry.diskNotice !== out.sha) {
+        entry.diskNotice = out.sha;
+        say(`${path} changed on disk where you have unsaved edits too; they are kept, but saving will be refused. Copy your text, reload the page, and apply it again.`, true);
+      }
+      return;
     }
+    entry.sha = out.sha; entry.saved = out.disk;
+    replaceText(entry.doc, out.text);
+    entry.dirty = entry.doc.getValue() !== entry.saved;
+    if (S.current === path) { drawCommentMarks(); if (statusMarks) statusMarks.drawGutter(); updateFileState(); }
+    if (diffDesk) diffDesk.update();
     return;
   }
   const data = await api(`/api/p/${S.project}/file?path=${encodeURIComponent(path)}`);
@@ -335,15 +360,22 @@ function updateStale() {
 }
 
 // Save (Ctrl+S / Cmd+S in the editor; there is no button): the text goes into the project's working tree on disk (no commit, no branch);
-// refused (409) when the file changed on disk since it was opened.
+// when the file changed on disk since it was loaded, the edits are merged into it (the editor
+// then shows the merged text); refused (409) only where they overlap the change on disk.
 async function save() {
   const path = S.current, entry = path && S.docs.get(path);
   if (!entry || !entry.dirty) { if (entry) say('No unsaved changes'); return; }
   const text = entry.doc.getValue();
   entry.saving = true;
   try {
-    const out = await api(`/api/p/${S.project}/file`, { path, text, base_sha: entry.sha });
-    entry.sha = out.sha; entry.saved = text; entry.dirty = entry.doc.getValue() !== text; entry.saving = false;
+    const out = await api(`/api/p/${S.project}/file`, { path, text, base_sha: entry.sha, base: entry.saved });
+    if (out.text !== text) {   // merged with a change on disk: the editor shows it, with what was typed since the save began
+      const now = entry.doc.getValue();
+      const shown = now === text ? out : await api(`/api/p/${S.project}/file`, { path, text: now, base: text, merge: true });
+      if (shown.text != null && entry.doc.getValue() === now) replaceText(entry.doc, shown.text);
+      else say(`${path}: saved merged with a change on disk; reload the page to see it`, true);
+    }
+    entry.sha = out.sha; entry.saved = out.text; entry.dirty = entry.doc.getValue() !== out.text; entry.saving = false;
     S.repo = out.repo;
     if (diffDesk) diffDesk.update();   // diff gutter
     updateStale();
@@ -353,7 +385,7 @@ async function save() {
     await refreshReview();
   } catch (e) {
     entry.saving = false;
-    say(e.status === 409 ? `${path} changed on the server since you opened it. Copy your text, reload the page, and apply it again.`
+    say(e.status === 409 ? `${e.message}. Copy your text, reload the page, and apply it again.`
       : `Save failed: ${e.message}`, true);
   }
 }

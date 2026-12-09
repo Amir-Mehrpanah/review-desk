@@ -582,8 +582,13 @@ class Handler(BaseHTTPRequestHandler):
             if not source:
                 raise HttpError(400, "the project's sources are not in a git repository the server knows "
                                      "(config), so the desk cannot save")
+            base = body.get("base") if isinstance(body.get("base"), str) else None
+            if body.get("merge"):   # the editor's unsaved edits onto the file on disk now; nothing written
+                if base is None:
+                    raise HttpError(400, "base is required to merge")
+                return self.send_json(source.merge(path, base, text))
             with self.app.lock(project):
-                saved = source.save(path, text, str(body.get("base_sha", "")))
+                saved = source.save(path, text, str(body.get("base_sha", "")), base)
             saved["repo"] = self.app.disk_status(project, manifest)
             return self.send_json(saved)
         path = (query.get("path") or [""])[0]

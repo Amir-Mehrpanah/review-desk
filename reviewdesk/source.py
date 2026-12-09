@@ -5,9 +5,11 @@ Three uses, all from the server:
 
 - The editor's text is the working-tree file as it is on disk now, and a
   save (Ctrl+S) writes it back there: no commit, no branch. The save names
-  the blob id the editor loaded; if the file changed on disk since (VS Code,
-  Claude), it is refused and nothing is written. The write is atomic (a
-  temporary file in the same directory, renamed over it, mode kept).
+  the blob id the editor loaded, and its text; if the file changed on disk
+  since (VS Code, Claude), the editor's edits of that text are merged into
+  the file on disk (git merge-file), and only edits that overlap a change on
+  disk are refused, nothing written. The write is atomic (a temporary file in
+  the same directory, renamed over it, mode kept).
 - HEAD for the diff gutter is this repository's HEAD as it is now, so a saved
   edit shows as an uncommitted change at once, and a line committed after the
   last build (in VS Code, by Claude, or with Commit below) stops showing as
@@ -86,22 +88,52 @@ class Source:
             data = handle.read()
         return data, repo.blob_sha(data)
 
-    def save(self, path, text, base_sha):
+    def merge(self, path, base, text):
+        """The edits that turned `base` into `text` (the editor's), applied to the
+        working-tree file as it is now (git merge-file).
+        -> {"text": the merged text, or None when an edit overlaps a change on disk,
+            "disk": the file's text now, "sha": its blob id}; Conflict when it is gone."""
+        current, current_sha = self.read(path)
+        if current is None:
+            raise repo.Conflict("{} is not in the working tree any more; nothing was written".format(path))
+        disk = current.decode("utf-8")
+        if base == disk:
+            return {"text": text, "disk": disk, "sha": current_sha}
+        with tempfile.TemporaryDirectory(prefix="review-desk-merge-") as tmp:
+            names = []
+            for name, value in (("mine", text), ("base", base), ("disk", disk)):
+                names.append(os.path.join(tmp, name))
+                with open(names[-1], "w", encoding="utf-8", newline="") as handle:
+                    handle.write(value)
+            proc = subprocess.run(["git", "merge-file", "-p"] + names, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if proc.returncode < 0 or proc.returncode > 127:
+            raise repo.RepoError("git merge-file failed: {}".format(proc.stderr.decode("utf-8", "replace").strip()))
+        merged = proc.stdout.decode("utf-8") if proc.returncode == 0 else None
+        return {"text": merged, "disk": disk, "sha": current_sha}
+
+    def save(self, path, text, base_sha, base=None):
         """Write `text` into the working-tree file; nothing is committed or staged.
 
-        `base_sha` is the blob id the editor loaded: if the file on disk is not
-        that any more, Conflict and nothing is written. -> {"sha", "changed"}"""
-        data = text.encode("utf-8")
+        `base_sha` is the blob id the editor loaded and `base` its text: if the file
+        on disk is not that any more, the editor's edits of `base` are merged into
+        it (merge); an edit overlapping a change on disk, or no `base` of that
+        blob id: Conflict and nothing is written.
+        -> {"sha", "changed", "text": the text written (the merged one when merged)}"""
         full = self.path_of(path)
         current, current_sha = self.read(path)
         if current is None:
             raise repo.Conflict("{} is not in the working tree any more; nothing was written".format(path))
         if base_sha != current_sha:
-            raise repo.Conflict("{} changed on disk since you opened it; nothing was written".format(path))
+            if base is None or repo.blob_sha(base.encode("utf-8")) != base_sha:
+                raise repo.Conflict("{} changed on disk since you opened it; nothing was written".format(path))
+            text = self.merge(path, base, text)["text"]
+            if text is None:
+                raise repo.Conflict("{} changed on disk where you edited it too; nothing was written".format(path))
+        data = text.encode("utf-8")
         if data == current:
-            return {"sha": current_sha, "changed": False}
+            return {"sha": current_sha, "changed": False, "text": text}
         self._write(full, data)
-        return {"sha": repo.blob_sha(data), "changed": True}
+        return {"sha": repo.blob_sha(data), "changed": True, "text": text}
 
     @staticmethod
     def _write(full, data):

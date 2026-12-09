@@ -59,6 +59,30 @@ class WorkingTreeSaveTest(unittest.TestCase):
             self.save("x", sha=loaded)
         self.assertFalse(os.path.exists(self.file))
 
+    def test_edits_apart_from_a_change_on_disk_are_merged_into_it(self):
+        base, loaded = helpers.INTRO, self.src.read("sec/intro.tex")[1]
+        helpers.write(self.file, base.replace("Intro", "Introduction"))   # an agent's edit
+        mine = base.replace("Second", "The second")
+        both = base.replace("Intro", "Introduction").replace("Second", "The second")
+        self.assertEqual(self.src.merge("sec/intro.tex", base, mine)["text"], both)
+        out = self.src.save("sec/intro.tex", mine, loaded, base)
+        self.assertEqual((out["text"], out["changed"]), (both, True))
+        with open(self.file) as handle:
+            self.assertEqual(handle.read(), both)
+
+    def test_edits_overlapping_a_change_on_disk_are_refused(self):
+        base, loaded = helpers.INTRO, self.src.read("sec/intro.tex")[1]
+        theirs = base.replace("Second", "Other")
+        helpers.write(self.file, theirs)
+        mine = base.replace("Second", "The second")
+        self.assertIsNone(self.src.merge("sec/intro.tex", base, mine)["text"])
+        with self.assertRaises(repo.Conflict):
+            self.src.save("sec/intro.tex", mine, loaded, base)
+        with self.assertRaises(repo.Conflict):   # a base that is not the blob loaded: no merge
+            self.src.save("sec/intro.tex", mine, loaded, base + "x")
+        with open(self.file) as handle:
+            self.assertEqual(handle.read(), theirs)
+
     def test_unchanged_text_writes_nothing(self):
         before = os.stat(self.file).st_mtime_ns
         self.assertFalse(self.save(helpers.INTRO)["changed"])

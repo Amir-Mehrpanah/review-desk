@@ -2255,24 +2255,39 @@ section('edit', 'edit and save, changes on disk, 409 refusals; the top bar and s
   const diskBack = await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, onDisk, { timeout: 15000 }).then(() => true, () => false);
   check('a change made on disk shows in the open editor without a reload, not as unsaved edits, and back again',
     shown && diskBack && afterDisk.cur.line === 1 && afterDisk.cur.ch === 2 && !/unsaved/.test(afterDisk.state), JSON.stringify([shown, diskBack, afterDisk]));
-  // a change made on disk over unsaved edits (VS Code, Claude) is never overwritten, in the editor or on disk: a notice, then 409
+  // a change made on disk over unsaved edits (VS Code, Claude) apart from them is merged into the editor at once,
+  // the edits kept unsaved; a save writes both
+  const line0 = onDisk.split('\n')[0];
   await page.evaluate(() => { const { cm } = window.reviewDesk; cm.replaceRange(' x', { line: 0, ch: cm.getLine(0).length }); });
-  fs.writeFileSync(srcFile, onDisk + '% changed on disk by another editor\n');
-  const notice = await page.waitForFunction(() => /changed on disk while you have unsaved edits/.test(document.getElementById('message').textContent),
+  fs.writeFileSync(srcFile, onDisk + '% appended on disk by an agent\n');
+  const merged = await page.waitForFunction(() => { const v = window.reviewDesk.cm.getValue();
+    return / x$/.test(v.split('\n')[0]) && /% appended on disk by an agent\n?$/.test(v); }, null, { timeout: 15000 }).then(() => true, () => false);
+  const mergedState = await page.textContent('#file-state');
+  await page.evaluate(() => { document.getElementById('message').textContent = ''; window.reviewDesk.cm.focus(); });
+  await page.keyboard.press('Control+s');
+  await page.waitForFunction(() => /Saved .* to the working tree/.test(document.getElementById('message').textContent), null, { timeout: 5000 }).catch(() => {});
+  const both = onDisk.replace(line0, line0 + ' x') + '% appended on disk by an agent\n';
+  check('a change made on disk apart from unsaved edits is merged into the editor at once, the edits still unsaved; the save writes both',
+    merged && /unsaved/.test(mergedState) && fs.readFileSync(srcFile, 'utf8') === both, JSON.stringify([merged, mergedState]));
+  // a change made on disk where there are unsaved edits too is never overwritten, in the editor or on disk: a notice, then 409
+  await page.evaluate(() => { const { cm } = window.reviewDesk; cm.replaceRange(' y', { line: 0, ch: cm.getLine(0).length }); });
+  const theirs = both.replace(line0 + ' x', '% line one changed by another editor');
+  fs.writeFileSync(srcFile, theirs);
+  const notice = await page.waitForFunction(() => /changed on disk where you have unsaved edits too/.test(document.getElementById('message').textContent),
     null, { timeout: 15000 }).then(() => true, () => false);
-  const keptEdit = await page.evaluate(() => / x$/.test(window.reviewDesk.cm.getLine(0)) && !/changed on disk by another editor/.test(window.reviewDesk.cm.getValue()));
-  check('a change made on disk over unsaved edits keeps the edits and says so', notice && keptEdit, JSON.stringify([notice, keptEdit]));
+  const keptEdit = await page.evaluate(() => / x y$/.test(window.reviewDesk.cm.getLine(0)) && !/line one changed by another editor/.test(window.reviewDesk.cm.getValue()));
+  check('a change made on disk where there are unsaved edits keeps the edits and says so', notice && keptEdit, JSON.stringify([notice, keptEdit]));
   expect409 = true;
   await page.evaluate(() => { document.getElementById('message').textContent = ''; window.reviewDesk.cm.focus(); });
   await page.keyboard.press('Control+s');
-  await page.waitForFunction(() => /changed on the server since you opened it/.test(document.getElementById('message').textContent), null, { timeout: 5000 }).catch(() => {});
+  await page.waitForFunction(() => /where you edited it too/.test(document.getElementById('message').textContent), null, { timeout: 5000 }).catch(() => {});
   expect409 = false;
-  const keptOnDisk = fs.readFileSync(srcFile, 'utf8');
-  check('a save over a change made on disk since opening is refused (409) and writes nothing',
-    /changed on the server since you opened it/.test(await page.textContent('#message')) &&
-    keptOnDisk === onDisk + '% changed on disk by another editor\n', await page.textContent('#message'));
-  fs.writeFileSync(srcFile, onDisk);                 // put the disk back and drop the edit: in step again
-  await page.evaluate(() => window.reviewDesk.cm.undo());
+  check('a save of edits overlapping a change made on disk is refused (409) and writes nothing',
+    /where you edited it too/.test(await page.textContent('#message')) && fs.readFileSync(srcFile, 'utf8') === theirs, await page.textContent('#message'));
+  // put the disk back and drop the edits: in step again
+  await page.evaluate(() => { const { cm, S } = window.reviewDesk; cm.setValue(S.docs.get(S.current).saved); });
+  fs.writeFileSync(srcFile, onDisk);
+  await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, onDisk, { timeout: 15000 }).catch(() => {});
   // forward search still lands on the same PDF place although every line moved down by one
   const at2 = await page.evaluate(async (line) => {
     const { cm } = window.reviewDesk;
