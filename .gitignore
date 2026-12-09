@@ -2,7 +2,10 @@ var/
 node_modules/
 __pycache__/
 *.pyc
-docs/screenshots/private/
+docs/screenshots/*
+!docs/screenshots/paper-chromium-13-grounding.png
+!docs/screenshots/paper-chromium-4-source-comment-claude.png
+!docs/screenshots/paper-chromium-11-diff.png
 review-desk.local.json
 tests/e2e/local/
 **/writing/grounding/
