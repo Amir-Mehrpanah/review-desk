@@ -335,9 +335,7 @@ export class Grounding {
         const cite = doc.markText({ line, ch: place.from }, { line, ch: place.ch });
         const claims = (spans || []).map(([a, b]) => doc.markText({ line: a.line - 1, ch: a.ch }, { line: b.line - 1, ch: b.ch }));
         const range = (x) => doc.getRange(x.find().from, x.find().to);   // the texts as drawn (the server compares)
-        const m = { item, keyIndex, cite, citeWas: range(cite), claims, claimWas: claims.map(range), shows: item };
-        m.bm = this.bookmark(doc, m);
-        marks.push(m);
+        marks.push({ item, keyIndex, cite, citeWas: range(cite), claims, claimWas: claims.map(range), shows: item });
       };
       for (const c of this.cites) {
         const e = c.editor;
@@ -345,11 +343,23 @@ export class Grounding {
         mark(c, e, e.key_index, e.claim_spans);
       }
       for (const u of this.unchecked.editor || []) if (u.file === S.current && u.sha === entry.sha) mark(u, u, u.cite.key_index, []);
+      for (const m of [...marks].sort((a, b) => a.keyIndex - b.keyIndex)) m.bm = this.bookmark(doc, m);
     });
   }
 
   bookmark(doc, m) {
     return doc.setBookmark(m.cite.find().to, { widget: this.icon(m.shows, 'span', { role: 'img' }) });
+  }
+
+  // (Re)draw the icon of `m` in the key order of its \cite. CodeMirror shows bookmarks at
+  // one place in the order they were set, so every icon of that \cite is set again, by key index.
+  restack(doc, marks, m) {
+    const at = m.cite.find();
+    const same = at ? marks.filter((x) => { const p = x.cite.find(); return p && p.to.line === at.to.line && p.to.ch === at.to.ch; }) : [m];
+    for (const x of same.sort((a, b) => a.keyIndex - b.keyIndex)) {
+      if (x.bm) x.bm.clear();
+      x.bm = this.bookmark(doc, x);
+    }
   }
 
   unmark(m) {
@@ -414,8 +424,7 @@ export class Grounding {
       const now = !r.state ? m.item : { state: r.state, key: r.key, file, unsaved: true, ...(r.previous ? { previous: m.item } : {}) };
       if (now.state !== m.shows.state || now.key !== m.shows.key) {
         m.shows = now;
-        m.bm.clear();
-        m.bm = this.bookmark(doc, m);
+        this.restack(doc, marks, m);
       }
     });
     const slot = (at, i) => (at.from.line === at.to.line ? `${at.from.line}:${at.from.ch}:${at.to.ch}:${i}` : null);
@@ -430,8 +439,8 @@ export class Grounding {
       if (!touched.has(line) || server.has(s) || local.delete(`${s}:${c.key}`)) continue;
       const item = { state: c.state, key: c.key, file, unsaved: true, local: true };
       const m = { item, keyIndex: c.key_index, cite: doc.markText({ line, ch: c.from }, { line, ch: c.ch }), claims: [], shows: item, local: true };
-      m.bm = this.bookmark(doc, m);
       marks.push(m);
+      this.restack(doc, marks, m);
     }
     for (const m of local.values()) { this.unmark(m); marks.splice(marks.indexOf(m), 1); }
   }

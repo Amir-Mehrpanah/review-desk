@@ -294,6 +294,23 @@ export async function checkLocalCites(page, file, key, real, check) {
     cOwn.length === 1 && cOwn[0].ch === where.ch + added.length &&
     c2.length === 0 && c2Own.length === 1 && c2Own[0].state === 'checked', JSON.stringify({ c, cOwn, c2, c2Own }));
 
+  // (c') a key added first in the record's \cite: its icon drawn before the record's (the icons
+  // of a \cite in its key order, whatever order they were drawn in); deleted again
+  const keysAt = (line, ch) => page.evaluate(([line, ch]) => window.reviewDesk.cm.getAllMarks()
+    .filter((m) => m.type === 'bookmark' && m.replacedWith && m.find() && m.find().line === line && m.find().ch === ch)
+    .map((m) => m.replacedWith).filter((el) => el.isConnected)
+    .sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1))
+    .map((el) => el.dataset.key), [line, ch]);
+  const open = await page.evaluate(([line, ch]) => window.reviewDesk.cm.getLine(line).lastIndexOf('{', ch) + 1, [where.line, where.ch]);
+  const first = real + ',';
+  await typeAt(where.line, open, first);
+  await answered(real);
+  const order = await keysAt(where.line, where.ch + first.length);
+  await removeAt(where.line, open, first.length);
+  await answered(real, 0);
+  check('grounding local (c\'): a key added first in a \\cite has its icon before the other key\'s',
+    order.indexOf(real) === 0 && order.indexOf(key) > 0, JSON.stringify(order));
+
   // (d) \cite{<real key>} typed: "not checked" at once; saved: the server's icon at the same place, well before the poll
   const cite = ` \\cite{${real}}`;
   await typeAt(where.away, where.end, cite);
