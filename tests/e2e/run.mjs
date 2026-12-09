@@ -2288,6 +2288,77 @@ section('edit', 'edit and save, changes on disk, 409 refusals; the top bar and s
   await page.evaluate(() => { const { cm, S } = window.reviewDesk; cm.setValue(S.docs.get(S.current).saved); });
   fs.writeFileSync(srcFile, onDisk);
   await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, onDisk, { timeout: 15000 }).catch(() => {});
+  // -- Ctrl+/ toggles a % line comment, Alt+Up/Down move lines; plain edits: unsaved, undoable, marks move along --
+  {
+    const ed = (fn, a) => page.evaluate(fn, a);
+    // three neighbouring non-blank, uncommented lines away from the file's ends
+    const L = await ed(() => { const { cm } = window.reviewDesk, ok = (i) => /\S/.test(cm.getLine(i)) && !/^\s*%/.test(cm.getLine(i));
+      for (let i = 1; i + 3 < cm.lineCount(); i++) if (ok(i) && ok(i + 1) && ok(i + 2)) return i;
+      return -1; });
+    const lines = (a, b) => ed(([a, b]) => { const { cm } = window.reviewDesk; return Array.from({ length: b - a + 1 }, (_, k) => cm.getLine(a + k)); }, [a, b]);
+    const orig = await lines(L - 1, L + 3);
+    const sel = (anchor, head) => ed(([a, h]) => { const { cm } = window.reviewDesk; cm.focus(); cm.setSelection(a, h); }, [anchor, head]);
+    const getSel = () => ed(() => { const r = window.reviewDesk.cm.listSelections()[0]; return [r.anchor.line, r.anchor.ch, r.head.line, r.head.ch].join(); });
+    const startValue = await ed(() => window.reviewDesk.cm.getValue());
+    // read-only: the keys do nothing
+    await ed(() => window.reviewDesk.cm.setOption('readOnly', true));
+    await sel({ line: L, ch: 1 }, { line: L, ch: 1 });
+    for (const k of ['Control+/', 'Alt+ArrowUp', 'Alt+ArrowDown']) await page.keyboard.press(k);
+    const roSame = await ed((v) => window.reviewDesk.cm.getValue() === v, startValue);
+    await ed(() => window.reviewDesk.cm.setOption('readOnly', false));
+    check('on a read-only editor Ctrl+/ and Alt+Up/Down change nothing', L > 0 && roSame, `line ${L}`);
+    // a bookmark inside line L (as the grounding icons and comment marks are, at a citation's or comment's end) moves with the line
+    await ed((l) => { window.__e2eMark = window.reviewDesk.cm.setBookmark({ line: l, ch: 3 }); }, L);
+    // Ctrl+/ on one line, then on a selection of three, and back
+    await sel({ line: L, ch: 1 }, { line: L, ch: 1 });
+    await page.keyboard.press('Control+/');
+    const one = await lines(L, L + 1);
+    const oneState = await page.textContent('#file-state');
+    await page.keyboard.press('Control+/');
+    const oneBack = await lines(L, L);
+    await sel({ line: L, ch: 1 }, { line: L + 2, ch: 2 });
+    await page.keyboard.press('Control+/');
+    const three = await lines(L - 1, L + 3);
+    await page.keyboard.press('Control+/');
+    const threeBack = await lines(L - 1, L + 3);
+    check('Ctrl+/ comments the line with "% " and marks the file unsaved; a second press uncomments it',
+      one[0] === '% ' + orig[1] && one[1] === orig[2] && /unsaved/.test(oneState) && oneBack[0] === orig[1], JSON.stringify([one, oneState, oneBack]));
+    check('Ctrl+/ on a selection comments every line it touches and no other; a second press uncomments them',
+      three[0] === orig[0] && three[4] === orig[4] && [1, 2, 3].every((k) => three[k] === '% ' + orig[k]) &&
+      JSON.stringify(threeBack) === JSON.stringify(orig), JSON.stringify([three, threeBack]));
+    // Alt+Up/Down on one line: the line, the cursor and the bookmark move
+    await sel({ line: L, ch: 1 }, { line: L, ch: 1 });
+    await page.keyboard.press('Alt+ArrowUp');
+    const up = await lines(L - 1, L);
+    const upSel = await getSel();
+    const upMark = await ed(() => window.__e2eMark.find().line);
+    await page.keyboard.press('Alt+ArrowDown');
+    const down = await lines(L - 1, L + 1);
+    const downSel = await getSel();
+    check('Alt+Up moves the line up with the cursor and its bookmark; Alt+Down moves it back',
+      up[0] === orig[1] && up[1] === orig[0] && upSel === `${L - 1},1,${L - 1},1` && upMark === L - 1 &&
+      JSON.stringify(down) === JSON.stringify(orig.slice(0, 3)) && downSel === `${L},1,${L},1`, JSON.stringify([up, upSel, upMark, down, downSel]));
+    // Alt+Down / Alt+Up on a selection of two lines: the lines and the selection move together
+    await sel({ line: L, ch: 1 }, { line: L + 1, ch: 2 });
+    await page.keyboard.press('Alt+ArrowDown');
+    const sDown = await lines(L, L + 2);
+    const sDownSel = await getSel();
+    const sMark = await ed(() => window.__e2eMark.find().line);
+    await page.keyboard.press('Alt+ArrowUp');
+    await page.keyboard.press('Alt+ArrowUp');
+    const sUp = await lines(L - 1, L + 1);
+    const sUpSel = await getSel();
+    check('Alt+Down / Alt+Up on a selection move every line it touches, the selection and bookmarks with them',
+      sDown[0] === orig[3] && sDown[1] === orig[1] && sDown[2] === orig[2] && sDownSel === `${L + 1},1,${L + 2},2` && sMark === L + 1 &&
+      sUp[0] === orig[1] && sUp[1] === orig[2] && sUp[2] === orig[0] && sUpSel === `${L - 1},1,${L},2`, JSON.stringify([sDown, sDownSel, sMark, sUp, sUpSel]));
+    // undo walks every one of these edits back to the file as it was, not unsaved any more
+    for (let i = 0; i < 20 && !(await ed((v) => window.reviewDesk.cm.getValue() === v, startValue)); i++) await page.keyboard.press('Control+z');
+    const undone = await ed((v) => window.reviewDesk.cm.getValue() === v, startValue);
+    const undoState = await page.textContent('#file-state');
+    const markBack = await ed(() => { const l = window.__e2eMark.find().line; window.__e2eMark.clear(); delete window.__e2eMark; return l; });
+    check('Ctrl+Z undoes the comment toggles and line moves back to the saved file, the bookmark back on its line',
+      undone && !/unsaved/.test(undoState) && markBack === L, JSON.stringify([undone, undoState, markBack]));
+  }
   // forward search still lands on the same PDF place although every line moved down by one
   const at2 = await page.evaluate(async (line) => {
     const { cm } = window.reviewDesk;

@@ -150,7 +150,8 @@ on the service's `PATH` (`~/.local/bin` is added).
   `\cite` links jump in the PDF.
 - **Layout**: plan tree, file explorer, editor and PDF panes; hide, show and
   resize each; the layout, page and open file survive a reload.
-- **Editor**: Ctrl+S saves into the working tree; Ctrl+F searches. A change
+- **Editor**: Ctrl+S saves into the working tree; Ctrl+F searches; Ctrl+/
+  toggles a `%` comment and Alt+Up/Down move lines. A change
   on disk (an agent, another editor) is merged into unsaved edits at once;
   only edits on the same lines as the change are refused.
 - **Live reload**: files, plan files and grounding records changed on disk

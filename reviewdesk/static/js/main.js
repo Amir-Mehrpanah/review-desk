@@ -135,11 +135,18 @@ $('logout').addEventListener('click', async () => {
 });
 
 // ---- editor ----------------------------------------------------------------
+const toggleLineComment = (ed) => ed.isReadOnly() ? CM.Pass : ed.toggleComment();
 function makeEditor() {
   cm = CM($('editor'), {
     mode: 'stex', lineNumbers: true, lineWrapping: true, styleActiveLine: true,
     gutters: ['CodeMirror-linenumbers'], readOnly: true,
-    extraKeys: { 'Ctrl-S': save, 'Cmd-S': save },
+    extraKeys: {
+      'Ctrl-S': save, 'Cmd-S': save,
+      // stock commands: toggleComment (addon/comment) uses the stex lineComment '%';
+      // swapLineUp/Down (keymap/sublime) return Pass on a read-only editor
+      'Ctrl-/': toggleLineComment, 'Cmd-/': toggleLineComment,
+      'Alt-Up': 'swapLineUp', 'Alt-Down': 'swapLineDown',
+    },
   });
   cm.addKeyMap(findBar(cm));   // search box: Ctrl+F, Enter next, Shift+Enter previous, Esc closes
   cm.on('change', () => {

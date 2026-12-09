@@ -14,6 +14,10 @@ Files taken:
 - `codemirror/`: `lib/codemirror.js`, `lib/codemirror.css`, `mode/stex/stex.js`,
   `addon/search/{searchcursor,search,jump-to-line}.js`, `addon/dialog/dialog.{js,css}`,
   `addon/selection/active-line.js`, `LICENSE`.
+  Added 2026-12-09 from the same tarball (integrity value checked again):
+  `addon/comment/comment.js` and `keymap/sublime.js`. Only the commands
+  `toggleComment`, `swapLineUp` and `swapLineDown` are bound; the sublime
+  keymap itself is never enabled.
 - `pdfjs/`: `build/pdf.min.js`, `build/pdf.worker.min.js`, `cmaps/`, `standard_fonts/`, `LICENSE`;
   and (added 2026-11-28, same tarball and integrity value) the viewer components
   `web/pdf_viewer.js`, `web/pdf_viewer.css` and `web/images/` (icons the CSS and
