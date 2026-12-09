@@ -76,6 +76,9 @@ class App:
         self.secure_cookies = secure_cookies
         self.builds = compile_mod.Builds(data_dir, config)
         self.config = config   # commit
+        # the page's code as this process serves it (the newest file under static/): an open page
+        # loaded before an update sees it change in /live and asks for a reload (main.js pollLive)
+        self.page_version = max(os.path.getmtime(os.path.join(d, f)) for d, _, fs in os.walk(STATIC) for f in fs)
         self.grounding_lock = threading.Lock()   # live grounding: per project, its roots and the last placed file
         self.grounding_roots = {}
         self.grounding_cache = {}
@@ -430,6 +433,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Content-Length", "0") != "0":   # a body perhaps unread: never parse it as the next request
                 self.close_connection = True
             self.send_json({"error": error.message}, error.status)
+        except store.Gone as error:   # deleted elsewhere: the page is told in its terms, and refreshes (main.js api)
+            self.send_json({"error": error.page, "gone": True}, 409)
         except (store.StoreError, auth_mod.AuthError) as error:
             self.send_json({"error": str(error)}, 400)
         except repo.Conflict as error:
@@ -498,7 +503,8 @@ class Handler(BaseHTTPRequestHandler):
                                        "grounding": self.app.grounding(project, directory, manifest)[0],
                                        "head": source.resolve("HEAD") if source else None,
                                        "files": files, "plan": self.plan_stamp(project),   # plan: the plan files on disk
-                                       "plan_sync": self.app.plan_sync_status(project)})   # the plan sync icon
+                                       "plan_sync": self.app.plan_sync_status(project),   # the plan sync icon
+                                       "page": self.app.page_version})   # the page's code: changed after an update
             if get and what == "bib" and not rest:   # the build's bibliography (bib.py); {} for an older bundle
                 path = os.path.join(directory, "bib.json")
                 if not os.path.isfile(path):
@@ -991,6 +997,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(change(rest[0], user.name, body.get("text")))
             except store.NotYours as error:
                 raise HttpError(403, str(error))
+            except store.NoDraft as error:   # posted or deleted already: a late save the page drops (main.js writeDraft)
+                raise HttpError(409, str(error))
         if len(rest) == 2 and rest[1] == "reply":
             return self.send_json(st.reply(rest[0], user.name, body.get("text")))
         if len(rest) == 2 and rest[1] == "status":

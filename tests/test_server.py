@@ -196,11 +196,14 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn(d["id"], [t["id"] for t in bob.call("/api/p/demo/comments")[1]])
         for path in ("draft", "submit", "discard"):
             self.assertEqual(bob.call("/api/p/demo/comments/{}/{}".format(d["id"], path), {"text": "x"})[0], 403)
-        self.assertEqual(bob.call("/api/p/demo/comments/{}/reply".format(d["id"]), {"text": "x"})[0], 400)
+        self.assertEqual(bob.call("/api/p/demo/comments/{}/reply".format(d["id"]), {"text": "x"})[0], 409)
         status, d, _ = client.call("/api/p/demo/comments/{}/draft".format(d["id"]), {"text": "@claude half more"})
         self.assertEqual((status, d["messages"][0]["text"]), (200, "@claude half more"))
         status, t, _ = client.call("/api/p/demo/comments/{}/submit".format(d["id"]), {"text": "@claude all of it"})
         self.assertEqual((status, t["status"], t["id"]), (200, "open", d["id"]))
+        late = client.call("/api/p/demo/comments/{}/draft".format(d["id"]), {"text": "@claude half more"})   # sent before the post
+        self.assertEqual((late[0], d["id"] in late[1]["error"]), (409, False), late)
+        self.assertEqual(client.call("/api/p/demo/comments/{}/discard".format(d["id"]), {})[0], 200)   # a late delete: nothing
         self.assertEqual([e["text"] for e in st.queue() if e["thread"] == t["id"]], ["@claude all of it"])
         self.assertIn(t["id"], [x["id"] for x in bob.call("/api/p/demo/comments")[1]])
         st.reply(t["id"], store.CLAUDE, "Done.")   # the class shares one queue: leave it empty
@@ -217,6 +220,27 @@ class ServerTest(unittest.TestCase):
         status, out, _ = client.call("/api/p/demo/comments/{}/delete".format(t["id"]), {"all": True})
         self.assertEqual((status, out["status"]), (200, "removed"))
         self.assertNotIn(t["id"], [x["id"] for x in client.call("/api/p/demo/comments")[1]])
+
+    def test_what_was_deleted_elsewhere_is_a_409_in_the_users_terms_without_ids(self):
+        client = self.ann()
+        _, t, _ = client.call("/api/p/demo/comments", {"anchor": {"type": "plan", "node": "01-intro"}, "text": "one"})
+        status, out, _ = client.call("/api/p/demo/comments/{}/delete".format(t["id"]), {"message": "m-1-abc"})
+        self.assertEqual((status, out.get("gone")), (409, True), out)
+        self.assertTrue(out["error"].startswith("This message was deleted") and "m-1-abc" not in out["error"], out)
+        self.assertEqual(client.call("/api/p/demo/comments/{}/delete".format(t["id"]), {"all": True})[0], 200)
+        missing = "c-20260101T000000-abc123"
+        for thread in (t["id"], missing):   # deleted in another tab, or not there at all
+            for path, body in (("reply", {"text": "two"}), ("status", {"status": "resolved"}),
+                               ("delete", {"message": t["messages"][0]["id"]}), ("delete", {"all": True})):
+                status, out, _ = client.call("/api/p/demo/comments/{}/{}".format(thread, path), body)
+                self.assertEqual((status, out.get("gone")), (409, True), (path, out))
+                self.assertEqual(out["error"], "This comment was deleted, perhaps in another tab. "
+                                               "Reload the page to see the comments as they are now.")
+        unit = "plan:01-intro"
+        status, out, _ = client.call("/api/p/demo/angles/{}/choose".format(unit), {"id": "a-1-abc"})
+        self.assertEqual((status, out.get("gone"), "a-1-abc" in out["error"]), (409, True, False), out)
+        with self.assertRaisesRegex(store.StoreError, "no such thread: " + missing):   # the CLI keeps the id
+            store.Store(self.data, "demo").thread(missing)
 
     def test_stop_ends_the_threads_request_and_a_finished_one_is_a_409(self):
         client = self.ann()

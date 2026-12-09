@@ -11,12 +11,16 @@
 # The real data directory is not touched, nor (for the example) the real build directory.
 #
 # The project is published once; run.mjs then runs each section in a fresh desk: the throwaway
-# directories put back as they were after the publish (a snapshot, var/e2e/<tag>.pristine), a
+# directories put back as they were after the publish (a snapshot, <run>/<tag>.pristine), a
 # server of its own and a new browser context. A section makes what it needs itself, so
 #   --only SECTION[,SECTION...]   runs just those sections (in the order of run.mjs), e.g.
 #                                 tests/e2e/run.sh paper chromium EXE --only compile,commit
 #   --shards N                    runs the sections in N processes at once, each with its own
 #                                 throwaway copy (its own clone, publish and servers): about N times faster
+# Each run has a directory of its own, var/e2e/PROJECT-BROWSER.XXXXXX (mktemp): its clones, data,
+# builds, warm TeX servers and logs, and its servers bind ports the system picks, so runs started
+# at the same time do not touch each other. A run that passes removes its directory; one that
+# fails keeps it and prints where it is (E2E_KEEP=1 keeps it always).
 # The page runs with short timings (run.mjs TIMING: URL parameters of the page); the section
 # "defaults" checks the page at its real ones.
 set -euo pipefail
@@ -60,10 +64,10 @@ p = json.load(open(cfg))["projects"][name]
 print(os.path.normpath(os.path.join(root, p["latex_root"])))' "$ROOT" "$CFG" "$PROJECT")"
 TOP="$(git -C "$LR" rev-parse --show-toplevel)"; PREFIX="$(git -C "$LR" rev-parse --show-prefix)"; PREFIX="${PREFIX%/}"
 
-# prepare TAG: the throwaway directories var/e2e/TAG* published, and their snapshot TAG.pristine
+# prepare TAG: the throwaway directories RUN/TAG* published, and their snapshot TAG.pristine
 prepare() {
   local TAG="$1"
-  local DATA="$ROOT/var/e2e/$TAG" CONF="$ROOT/var/e2e/$TAG.json" SRC="$ROOT/var/e2e/$TAG-src" PRISTINE="$ROOT/var/e2e/$TAG.pristine"
+  local DATA="$RUN/$TAG" CONF="$RUN/$TAG.json" SRC="$RUN/$TAG-src" PRISTINE="$RUN/$TAG.pristine"
   rm -rf "$DATA" "$DATA-build" "$DATA-plans" "$SRC" "$PRISTINE"; mkdir -p "$DATA"
   git clone -q "$TOP" "$SRC"
   mkdir -p "$SRC/$PREFIX"
@@ -119,10 +123,10 @@ PY
 # sections TAG [SHARD]: run.mjs on the prepared directories of TAG, the sections of SHARD (I/N)
 sections() {
   local TAG="$1" SHARD="${2:-}"
-  node "$ROOT/tests/e2e/run.mjs" --data "$ROOT/var/e2e/$TAG" --project "$PROJECT" \
+  node "$ROOT/tests/e2e/run.mjs" --data "$RUN/$TAG" --project "$PROJECT" \
     --browser "$BROWSER" --exe "$EXE" --shots "$SHOTS" --tag "$PROJECT-$BROWSER" \
-    --user "Test Reviewer" --plan "$PLAN" --source "$ROOT/var/e2e/$TAG-src" --prefix "$PREFIX" \
-    --config "$ROOT/var/e2e/$TAG.json" --pristine "$ROOT/var/e2e/$TAG.pristine" ${ONLY:+--only "$ONLY"} ${SHARD:+--shard "$SHARD"} \
+    --user "Test Reviewer" --plan "$PLAN" --source "$RUN/$TAG-src" --prefix "$PREFIX" \
+    --config "$RUN/$TAG.json" --pristine "$RUN/$TAG.pristine" ${ONLY:+--only "$ONLY"} ${SHARD:+--shard "$SHARD"} \
     --playwright "${PLAYWRIGHT_CORE:-$ROOT/var/tools/node_modules/playwright-core}"
 }
 
@@ -132,6 +136,15 @@ for s in ${ONLY//,/ }; do
   grep -qx "$s" <<< "$KNOWN" || { echo "run.sh: no section $s (run.sh --help lists them)" >&2; exit 2; }
 done
 
+# this run's own directory (see above)
+mkdir -p "$ROOT/var/e2e"
+RUN="$(mktemp -d "$ROOT/var/e2e/$PROJECT-$BROWSER.XXXXXX")"
+finish() {
+  local code=$?
+  if [ "$code" = 0 ] && [ -z "${E2E_KEEP:-}" ]; then rm -rf "$RUN"; else echo "run.sh: this run's directories are in $RUN" >&2; fi
+}
+trap finish EXIT
+
 if [ "$SHARDS" = 1 ]; then
   prepare "$PROJECT-$BROWSER"
   sections "$PROJECT-$BROWSER"
@@ -140,7 +153,7 @@ fi
 # N shards: each its own tag, prepared and run in the background; their output in turn
 LOGS=(); PIDS=()
 for i in $(seq "$SHARDS"); do
-  TAG="$PROJECT-$BROWSER-$i"; LOG="$ROOT/var/e2e/$TAG.log"
+  TAG="$PROJECT-$BROWSER-$i"; LOG="$RUN/$TAG.log"
   ( prepare "$TAG" && sections "$TAG" "$i/$SHARDS" ) > "$LOG" 2>&1 & PIDS+=($!); LOGS+=("$LOG")
 done
 # a shard that finished ends its output with run.mjs's count line; one that did not was cut short

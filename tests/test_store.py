@@ -364,6 +364,22 @@ class DraftsTest(unittest.TestCase):
         with self.assertRaises(store.StoreError):
             self.store.edit_draft(d["id"], "Ann", "again")   # posted: no draft any more
 
+    def test_a_late_save_or_delete_after_a_post_changes_nothing(self):
+        # the page's save (or delete of a box left empty) sent before the post arrives after it
+        d = self.store.add_draft("Ann", {"type": "plan", "node": "01-intro"}, "half")
+        posted = self.store.submit_draft(d["id"], "Ann", "whole")
+        with self.assertRaises(store.NoDraft) as caught:   # the server's 409, which the page drops
+            self.store.edit_draft(d["id"], "Ann", "half more")
+        self.assertNotIn(d["id"], str(caught.exception))   # said in the user's terms, no id
+        self.store.discard_draft(d["id"], "Ann")
+        self.assertEqual(self.store.thread(d["id"]), posted)
+        gone = self.store.add_draft("Ann", {"type": "plan", "node": "01-intro"}, "maybe")
+        self.store.discard_draft(gone["id"], "Ann")
+        self.store.discard_draft(gone["id"], "Ann")   # deleted twice: no error
+        with self.assertRaises(store.NoDraft):
+            self.store.edit_draft(gone["id"], "Ann", "maybe not")
+        self.assertEqual(self.store.drafts("Ann"), [])
+
     def test_a_discarded_draft_leaves_nothing(self):
         d = self.store.add_draft("Ann", {"type": "hitl", "item": "h1"}, "maybe")
         self.store.discard_draft(d["id"], "Ann")

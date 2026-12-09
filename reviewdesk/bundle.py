@@ -690,6 +690,8 @@ def edited_files(project, directory, skip=()):
 # number) out of the label's name (\@currentlabelname: hyperref's nameref writes a heading's
 # title, marks and all, to the .aux): the .aux is then the unmarked build's, and an edit
 # that renumbers marks changes no .aux line (no extra pass, no part-build difference).
+# A kernel without the `label` hook (TeX Live before 2023) gets the same from \label itself,
+# wrapped at the end of \begin{document}, after the packages (hyperref, nameref) redefined it.
 LABEL_MACRO_FILE = "rdlabels.tex"
 LABEL_MACROS = r"""% review desk: exact label positions (reviewdesk/bundle.py, labels); build copy only
 \csname newwrite\endcsname\rdlab@out
@@ -702,8 +704,8 @@ LABEL_MACROS = r"""% review desk: exact label positions (reviewdesk/bundle.py, l
   \def\rdlab@annot#1{\special{pdf:ann width 0pt height 0pt depth 0pt <<#1>>}}
 \fi\fi
 \AtBeginDocument{\immediate\openout\rdlab@out=\jobname.rdlab\relax}
-\ifdefined\AddToHookWithArguments
-\AddToHookWithArguments{label}{\global\advance\rdlab@n\@ne
+% the mark of one \label{#1}: a zero-size annotation rdlb-K where it stands, and `K page line key`
+\def\rdlab@do#1{\global\advance\rdlab@n\@ne
   \begingroup\edef\x{\endgroup
     \noexpand\rdlab@annot{/Subtype/Link/Border[0 0 0]/NM(rdlb-\the\rdlab@n)}%
     \write\rdlab@out{\the\rdlab@n\space\noexpand\the\noexpand\ReadonlyShipoutCounter
@@ -725,9 +727,19 @@ LABEL_MACROS = r"""% review desk: exact label positions (reviewdesk/bundle.py, l
   \let\@currentlabelname\rdlab@acc}
 \def\rdlab@go#1#2{\csname rdlab@cut@#2\endcsname#1\rdlab@stop}
 \rdlab@mk{w}\rdlab@mk{pm}\rdlab@mk{lm}\rdlab@mk{le}\rdlab@mk{cm}
-\AddToHook{label}{\ifdefined\@currentlabelname
+\def\rdlab@names{\ifdefined\@currentlabelname
   \rdlab@strip{w}\rdlab@strip{pm}\rdlab@strip{lm}\rdlab@strip{le}\rdlab@strip{cm}\fi}
-\fi
+\ifdefined\AddToHookWithArguments
+\AddToHookWithArguments{label}{\rdlab@do{#1}}
+\AddToHook{label}{\rdlab@names}
+\else\ifdefined\AddToHook
+% a kernel without the `label` hook (before 2023-06): \label as the packages left it at the end
+% of \begin{document}, wrapped (an optional argument, cleveref's, passed on)
+\AddToHook{begindocument/end}{\let\rdlab@label\label
+  \protected\def\label{\@ifnextchar[\rdlab@labelopt\rdlab@labelone}}
+\def\rdlab@labelone#1{\rdlab@names\rdlab@label{#1}\@bsphack\rdlab@do{#1}\@esphack}
+\def\rdlab@labelopt[#1]#2{\rdlab@names\rdlab@label[#1]{#2}\@bsphack\rdlab@do{#2}\@esphack}
+\fi\fi
 """
 LABEL = re.compile(r"\\label\s*(?:\[[^\]]*\]\s*)?\{([^{}]*)\}")
 

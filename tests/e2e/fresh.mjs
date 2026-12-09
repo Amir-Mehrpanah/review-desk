@@ -2,16 +2,11 @@
 // source clone, plan copy, the example's build directory, the config) put back as they were
 // after the publish (run.sh's snapshot, PRISTINE), then a server of its own on a free port.
 // So a section sees only its own setup, whatever ran before it, and runs alone (--only).
+// The server binds port 0 itself and reports the port the system gave it: no other run started
+// at the same time can take that port between choosing it and binding it.
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
-
-const freePort = () => new Promise((resolve, reject) => {
-  const s = net.createServer();
-  s.on('error', reject);
-  s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
-});
 
 // cli: the review-desk command; pristine: run.sh's snapshot; places: {data, source, config}
 export class FreshDesk {
@@ -37,10 +32,23 @@ export class FreshDesk {
       edit(cfg);
       fs.writeFileSync(this.config, JSON.stringify(cfg, null, 1));
     }
-    const port = await freePort();
-    this.server = spawn(this.cli, ['--config', this.config, 'serve', '--port', String(port), '--quiet'], { stdio: ['ignore', 'inherit', 'inherit'] });
+    this.server = spawn(this.cli, ['--config', this.config, 'serve', '--port', '0', '--quiet'], { stdio: ['ignore', 'pipe', 'inherit'] });
     const exited = new Promise((resolve) => this.server.once('exit', (code) => resolve(code)));
     this.exited = exited;
+    // the server's line "review desk on http://127.0.0.1:PORT/ ..." gives the port; its output passes on
+    let seen = '';
+    const port = await new Promise((resolve) => {
+      this.server.stdout.on('data', (chunk) => {
+        process.stdout.write(chunk);
+        if (seen === null) return;
+        seen += chunk.toString();
+        const m = seen.match(/review desk on http:\/\/127\.0\.0\.1:(\d+)\//);
+        if (m) { seen = null; resolve(Number(m[1])); }
+      });
+      exited.then(() => resolve(null));
+      setTimeout(() => resolve(null), 30000);
+    });
+    if (!port) throw new Error('the desk server did not start (no port reported)');
     const base = `http://127.0.0.1:${port}`;
     for (let i = 0; i < 100; i++) {
       const up = await Promise.race([fetch(base + '/').then(() => true, () => false), exited.then(() => 'exited')]);
@@ -48,7 +56,7 @@ export class FreshDesk {
       if (up === 'exited') break;
       await new Promise((r) => setTimeout(r, 100));
     }
-    throw new Error(`the desk server did not start on port ${port}`);
+    throw new Error(`the desk server did not answer on port ${port}`);
   }
 
   async stop() {

@@ -53,6 +53,8 @@ async function api(path, body) {
   let data = null;
   try { data = await response.json(); } catch (e) { /* not JSON */ }
   if (response.status === 401 && path !== '/api/session') showLogin();
+  // a comment, message or angle deleted elsewhere (store.Gone): the comments and angles as they are now
+  if (response.status === 409 && data && data.gone) refreshReview(true).catch(() => {});
   if (!response.ok) throw new ApiError(response.status, (data && data.error) || response.statusText);
   return data;
 }
@@ -448,8 +450,8 @@ function pubRects(path, pubs) {
 
 // Lines line..end of the file as it is on disk now (a plan node's live place, an
 // unplanned paragraph: refreshPlanCheck), selected in the editor, and in the PDF the
-// exact places of exactly those lines that are in the last build. go.stay (status
-// marks): a hidden PDF stays hidden.
+// exact places of exactly those lines that are in the last build. go.stay (selecting an
+// item, a plan paragraph row): a hidden PDF stays hidden.
 async function goLines(file, line, end, go = {}) {
   const entry = S.docs.get(file);
   if (entry && entry.dirty) say(`${file} has unsaved edits: the lines shown are those of the file on disk`);
@@ -598,7 +600,7 @@ function drawPlan(list, filter) {
     for (const u of loose) list.append(unplannedRow(u, 0));
     for (const c of strays) {
       list.append(h('div', { class: 'row para-row conflict-row', title: `${c.file}:${c.line}`,
-        dataset: { file: c.file, line: c.line, marker: c.nodes[0] }, onclick: () => goLines(c.file, c.line, c.line) },
+        dataset: { file: c.file, line: c.line, marker: c.nodes[0] }, onclick: () => goLines(c.file, c.line, c.line, { stay: true }) },
         h('span', { class: 'twist none' }), h('span', { class: 'status st-stale' }, '!'),
         h('span', { class: 'row-main' }, h('span', { class: 'row-title' }, c.nodes.join(', ')),
           h('span', { class: 'row-note' }, `${c.reason} · ${c.file}:${c.line}` + (c.why ? ` · ${c.why}` : ''))),
@@ -702,7 +704,7 @@ function placeChip(n) {
 }
 function unplannedRow(u, depth) {
   return h('div', { class: 'row para-row', style: `padding-left:${6 + depth * 14}px`, title: `${u.file}:${u.line}-${u.end_line}`,
-    dataset: { file: u.file, line: u.line }, onclick: () => goLines(u.file, u.line, u.end_line) },
+    dataset: { file: u.file, line: u.line }, onclick: () => goLines(u.file, u.line, u.end_line, { stay: true }) },
     h('span', { class: 'twist none' }), h('span', { class: 'status st-none', title: 'Unplanned paragraph' }, '¶'),
     h('span', { class: 'row-main' }, h('span', { class: 'row-title' }, u.words + ' …'),
       h('span', { class: 'row-note' }, `Unplanned paragraph · ${u.file}:${u.line}` + (u.parent ? '' : ` · ${u.reason}`))),
@@ -883,9 +885,8 @@ const hitl = hitlPane({
 
 // ---- selection --------------------------------------------------------------
 // Selecting never changes the layout: a hidden pane stays hidden, a shown one shows the selection.
-// opts.keep (status marks): a hidden PDF stays hidden; opts.stay (an editor comment mark,
-// whose click itself goes to the PDF place): select only; opts.quiet (a PDF pin): the PDF
-// scrolls only when the place is off screen.
+// opts.stay (an editor comment mark, whose click itself goes to the PDF place): select only;
+// opts.quiet (a PDF pin): the PDF scrolls only when the place is off screen.
 async function select(sel, opts = {}) {
   S.selected = sel;
   S.pinIdle = false;   // a click elsewhere on the PDF greys the selected comment's pin again
@@ -895,14 +896,27 @@ async function select(sel, opts = {}) {
   const t = sel.kind === 'thread' ? S.threads.find((x) => x.id === sel.id)
     : { anchor: { plan: { type: 'plan', node: sel.id }, hitl: { type: 'hitl', item: sel.id } }[sel.kind] };
   try {
-    // status marks and comments: a hidden PDF stays hidden (selecting does not change the layout)
-    if (t && t.anchor) await goAnchor(t, opts.keep || sel.kind === 'thread' ? { stay: true, quiet: opts.quiet } : {});
+    // plan nodes, hitl items, status marks and comments alike: a hidden PDF stays hidden
+    if (t && t.anchor) await goAnchor(t, { stay: true, quiet: opts.quiet });
   } catch (e) {
     say(e.message, true);
   }
 }
 
-async function goAnchor(t, go = {}) {   // go.stay (status marks, comments): a hidden PDF stays hidden; go.quiet: see forward
+// the \label key a plan place goes to when its line typesets nothing: a label place's own; an inherited
+// place's (plantree.py: its parent's file and line) that of the labelled ancestor it comes from
+function placeLabel(src) {
+  for (let p = src, seen = 0; p && seen < 50; seen++) {
+    if (p.how === 'label') return p.label ? { label: p.label } : {};
+    if (p.how !== 'inherited' || !p.from) return {};
+    const up = planPlace(S.plan.nodes[p.from]);
+    if (!up || up.file !== src.file || up.line !== src.line) return {};
+    p = up;
+  }
+  return {};
+}
+
+async function goAnchor(t, go = {}) {   // go.stay (selecting an item): a hidden PDF stays hidden; go.quiet: see forward
   const a = t.anchor;
   if (a.type === 'source') {
     const at = t.at || a;
@@ -915,9 +929,9 @@ async function goAnchor(t, go = {}) {   // go.stay (status marks, comments): a h
       await goLines(src.file, src.line, src.end_line || src.line, go);
     } else if (src && !src.missing && S.files.has(src.file) && src.live) {   // a label or heading on disk now: its PDF place by forward search
       const line = await openFile(src.file, { line: src.line, keep: true });
-      if (typeof line === 'number') forward(src.file, line, { keep: true, ...go, ...(src.how === 'label' && src.label ? { label: src.label } : {}) });
+      if (typeof line === 'number') forward(src.file, line, { keep: true, ...go, ...placeLabel(src) });
     } else if (src && !src.missing && S.files.has(src.file)) {
-      await goSource(src.file, src.line || 1, { keep: true, ...go, ...(src.how === 'label' && src.label ? { label: src.label } : {}) });
+      await goSource(src.file, src.line || 1, { keep: true, ...go, ...placeLabel(src) });
     }
   } else if (a.type === 'hitl') {
     await hitl.go(S.hitl.items.find((i) => i.id === a.item), 0, go);
@@ -1191,9 +1205,10 @@ function draftOp(fn) {
   draftChain = next;
   return next;
 }
-// a draft posted or deleted: its writers go, and it leaves the list, the editor and the PDF at once
+// a draft posted or deleted: its writers go (a box still showing keeps its writer, which now
+// saves nothing of that draft: no timer, no id), and it leaves the list, the editor and the PDF at once
 function forgetDraft(id) {
-  for (const [key, w] of writers) if (w.id === id) writers.delete(key);
+  for (const [key, w] of writers) if (w.id === id) { writers.delete(key); clearTimeout(w.timer); w.timer = 0; w.id = null; w.last = ''; }
   if (!S.threads.some((t) => t.id === id && t.status === 'draft')) return;
   S.threads = S.threads.filter((t) => t.id !== id);
   drawList(); drawCommentMarks(); updatePins();
@@ -1219,14 +1234,21 @@ function sentAnchor(anchor) {
 // save box `text` of a composer (anchor, opts) into its writer's draft now; `leaving`: the box lost the focus
 async function writeDraft(w, anchor, opts, text, leaving) {
   const value = text.value;
-  if (w.failed || value === w.last) return;
+  if (w.failed || w.posting || value === w.last) return;   // posting: the post sends the text, no save of it after
   if (!value.trim()) {   // empty: no draft; one made already goes once the box is left
     if (!leaving || !w.id) return;
     await api(`/api/p/${S.project}/comments/${w.id}/discard`, {});
     forgetDraft(w.id);
     w.id = null; w.last = '';
   } else if (w.id) {
-    const t = await api(`/api/p/${S.project}/comments/${w.id}/draft`, { text: value });
+    let t;
+    try {
+      t = await api(`/api/p/${S.project}/comments/${w.id}/draft`, { text: value });
+    } catch (e) {   // 409: posted or deleted already (another tab): nothing to save into
+      if (e.status !== 409) throw e;
+      forgetDraft(w.id);
+      return;
+    }
     w.last = value;
     S.threads = S.threads.map((x) => x.id === t.id ? { ...x, messages: t.messages, updated: t.updated } : x);
     drawList();   // only its text changed
@@ -1285,6 +1307,7 @@ function composer(label, anchor, opts = {}) {
     if (form.dataset.busy || !text.value.trim()) return;
     form.dataset.busy = '1';   // sending: the button and Ctrl+Enter wait for it
     clearTimeout(w.timer); w.timer = 0;
+    w.posting = true;   // no draft save from now on (writeDraft): one arriving after the post would find no draft
     try {
       await draftChain;   // a draft being saved: posted once it is
       const done = (t) => {
@@ -1296,7 +1319,7 @@ function composer(label, anchor, opts = {}) {
       const t = w.id ? await act(`comments/${w.id}/submit`, { text: text.value }, done)
         : await act('comments', { anchor: sentAnchor(anchor), text: text.value, ...(opts.ask ? { ask_claude: true } : {}) }, done);
       if (t) say(opts.ask ? 'Asked Claude' : 'Comment added');
-    } finally { delete form.dataset.busy; }
+    } finally { delete form.dataset.busy; w.posting = false; }
   } }, opts.ask ? h('div', { class: 'ask-head' }, claudeBadge(), 'Ask Claude', h('span', { class: 'muted ask-model' }, ' · ' + modelName(S.defaultModel))) : null, text);
   const discard = w.id || draft ? h('button', { type: 'button', class: 'quiet discard-draft', title: 'Delete this draft', onclick: () => {
     clearTimeout(w.timer); w.timer = 0;
@@ -1831,6 +1854,12 @@ async function pollLive() {
   if (!S.project || !S.manifest || B.reloading) return;
   const live = await api(`/api/p/${S.project}/live`);
   drawPlanSync(live.plan_sync);
+  // the desk was updated since this page loaded: its new code (icons, fixes) only comes with a page reload
+  if (S.page === undefined) S.page = live.page;
+  else if (live.page !== S.page) {
+    $('bundle-info').textContent = 'The desk was updated. Reload the page to use the new version.';
+    $('bundle-info').classList.add('warn-text');
+  }
   if (live.bundle !== S.manifest.bundle_id) newBundle(live.bundle);
   else if (groundingMarks && live.grounding !== groundingMarks.stamp) await groundingMarks.load(S.project);
   // HEAD moved (a commit made outside the desk): the change bars are against the new HEAD
@@ -2294,7 +2323,7 @@ async function boot() {
                             } });
   window.reviewDesk.diff = diffDesk;
   // status marks: the plan pane's status icons beside the text, in the editor gutter and the PDF margin
-  statusMarks = new StatusMarks({ cm, pdf, S, curLineOf, placeOf, select: (sel) => select(sel, { keep: true }),
+  statusMarks = new StatusMarks({ cm, pdf, S, curLineOf, placeOf, select: (sel) => select(sel),
     planMark: (n) => [STATUS_MARK[n.status] || '?', 'st-' + (n.status || 'none')],
     livePlace: planPlace, strayMarkers, createNode,   // plan markers: editor places on disk now; Create node
     statusMenu: (sel, el) => openStatusMenu(sel, el) });   // status edit

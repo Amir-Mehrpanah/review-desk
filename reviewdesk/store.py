@@ -65,6 +65,7 @@ MODELS = {"opus": "opus", "fable": "fable"}   # mention -> the claude CLI's --mo
 ANCHOR_TYPES = ("source", "pdf", "plan", "hitl")
 ACTIVITY = 50       # the steps a working request keeps (step, activity): its Details on the page
 VERDICTS = ("approve", "revise", "withdraw")
+DELETED = "deleted by its author"   # removed_reason of a thread its author deleted
 
 
 class StoreError(Exception):
@@ -77,6 +78,26 @@ class NotYours(StoreError):
 
 class Busy(StoreError):
     """Claude has already claimed the request (the server's 409)."""
+
+
+class NoDraft(StoreError):
+    """The draft was posted or deleted already, e.g. a save the page sent just before
+    its post arrives after it (the server's 409; the page drops a late save's)."""
+
+
+class Gone(StoreError):
+    """A thread, message or angle that is not there (deleted elsewhere, e.g. in
+    another tab). str(): with its id, for the CLI; `page`: what the desk user is
+    told and should do (the server's 409)."""
+
+    def __init__(self, text, page):
+        super().__init__(text)
+        self.page = page
+
+
+def _gone(thread_id):
+    return Gone("no such thread: " + thread_id, "This comment was deleted, perhaps in another tab. "
+                "Reload the page to see the comments as they are now.")
 
 
 class NothingPending(StoreError):
@@ -142,8 +163,15 @@ class Store:
         """A thread by id; a draft only with `drafts` (no reply, status or queue on a draft)."""
         data = util.read_json(self._thread_path(thread_id))
         if data is None or (data.get("status") == "draft" and not drafts):
-            raise StoreError("no such thread: " + thread_id)
+            raise _gone(thread_id)
         return self._link_answers(data, self._done_names())
+
+    def _live(self, thread_id):
+        """The thread a reply, status or delete is on: not one deleted by its author (Gone)."""
+        thread = self.thread(thread_id)
+        if thread.get("removed_reason") == DELETED:
+            raise _gone(thread_id)
+        return thread
 
     def _done_names(self):
         directory = self._queue_dir("done")
@@ -228,7 +256,7 @@ class Store:
     def reply(self, thread_id, author, text):
         text = _clean_text(text)
         with self._locked():
-            thread = self.thread(thread_id)
+            thread = self._live(thread_id)
             self._append(thread, author, text)
         return thread
 
@@ -312,9 +340,10 @@ class Store:
         return thread
 
     def _draft(self, thread_id, author):
-        thread = self.thread(thread_id, drafts=True)
-        if thread["status"] != "draft":
-            raise StoreError("{} is no draft".format(thread_id))
+        thread = util.read_json(self._thread_path(thread_id))
+        if thread is None or thread.get("status") != "draft":
+            raise NoDraft("this draft was posted or deleted already (perhaps in another tab): "
+                          "reload the page to see the comments as they are now")
         if thread["author"] != author:
             raise NotYours("only its author can change a draft")
         return thread
@@ -340,9 +369,13 @@ class Store:
         return thread
 
     def discard_draft(self, thread_id, author):
-        """Delete the draft: it was never a comment, so nothing of it is kept."""
+        """Delete the draft: it was never a comment, so nothing of it is kept. One posted
+        or deleted already (a late delete from the page) is left as it is."""
         with self._locked():
-            self._draft(thread_id, author)
+            try:
+                self._draft(thread_id, author)
+            except NoDraft:
+                return
             os.unlink(self._thread_path(thread_id))
 
     def delete_thread(self, thread_id, author):
@@ -351,7 +384,7 @@ class Store:
         its pending requests leave the queue (marked deleted); a request Claude has
         claimed is refused (Busy). -> the thread"""
         with self._locked():
-            thread = self.thread(thread_id)
+            thread = self._live(thread_id)
             if author == CLAUDE or any(m["author"] not in (author, CLAUDE) for m in thread["messages"]):
                 raise NotYours("only a thread all of whose messages are yours can be deleted")
             pending = self._queue_dir("pending")
@@ -362,7 +395,7 @@ class Store:
                 raise Busy("Claude is already working on it")
             for name, entry in mine:
                 self._to_done(name, entry, "deleted")
-            thread.update(status="removed", removed_at=util.now(), removed_reason="deleted by its author")
+            thread.update(status="removed", removed_at=util.now(), removed_reason=DELETED)
             util.write_json(self._thread_path(thread_id), thread)
         return thread
     # ---- end drafts ------------------------------------------------------------
@@ -466,10 +499,11 @@ class Store:
         the thread is removed (status "removed", removed_reason "deleted by its
         author"). -> the thread"""
         with self._locked():
-            thread = self.thread(thread_id)
+            thread = self._live(thread_id)
             message = next((m for m in thread["messages"] if m["id"] == message_id), None)
             if message is None:
-                raise StoreError("no such message: {}".format(message_id))
+                raise Gone("no such message: {}".format(message_id), "This message was deleted, perhaps in "
+                           "another tab. Reload the page to see the comments as they are now.")
             if message["author"] != author or author == CLAUDE:
                 raise NotYours("only its author can delete a message")
             name = "{}--{}.json".format(thread_id, message_id)
@@ -481,7 +515,7 @@ class Store:
                 self._to_done(name, entry, "deleted")
             gone = {message_id} | answers_to(thread, message_id)
             if all(m["id"] in gone for m in thread["messages"]):
-                thread.update(status="removed", removed_at=util.now(), removed_reason="deleted by its author")
+                thread.update(status="removed", removed_at=util.now(), removed_reason=DELETED)
                 self._queue_drop(thread_id)
             else:
                 thread["messages"] = [m for m in thread["messages"] if m["id"] not in gone]
@@ -493,7 +527,7 @@ class Store:
         if status not in ("open", "resolved"):
             raise StoreError("status must be open or resolved")
         with self._locked():
-            thread = self.thread(thread_id)
+            thread = self._live(thread_id)
             thread["status"] = status
             thread["status_by"] = author
             thread["status_time"] = util.now()
@@ -822,7 +856,8 @@ def _find(record, proposal_id):
     for proposal in record["proposals"]:
         if proposal["id"] == proposal_id:
             return proposal
-    raise StoreError("no such angle: {}".format(proposal_id))
+    raise Gone("no such angle: {}".format(proposal_id), "This angle was deleted, perhaps in another tab. "
+               "Reload the page to see the angles as they are now.")
 
 
 def _clean_text(text, allow_empty=False, limit=20000):

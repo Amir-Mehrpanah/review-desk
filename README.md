@@ -289,5 +289,7 @@ checks the real ones. Screenshots of the example go to `docs/screenshots/`; of
 your own project to `docs/screenshots/private/` (git ignores it). `run.sh
 <project>` takes the project from `review-desk.local.json`, reuses its last build
 and reads the places it checks from `tests/e2e/local/<project>.json` (git ignored).
-The throwaway directories live in `var/e2e` (about 0.5 GB with shards).
+Each run's throwaway directories live in a directory of its own under `var/e2e`
+(about 0.5 GB with shards), removed when the run passes, so runs started at the
+same time are independent.
 <!-- /tests -->

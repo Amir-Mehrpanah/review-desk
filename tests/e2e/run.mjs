@@ -310,6 +310,38 @@ section('navigate', 'login, plan nodes and hitl items to their source and PDF pl
     check('a plan node with no place still says why', why === 'No place: marker removed.', why);
   }
 
+  // -- clicking a plan item never changes the layout: a hidden PDF stays hidden; shown, PDF and editor go to its place --
+  {
+    const panes0 = await page.evaluate(() => [...window.reviewDesk.layout.visible]);
+    const shown = () => page.evaluate(() => [...window.reviewDesk.layout.visible].join());
+    const noPdf = panes0.filter((p) => p !== 'pdf');
+    await page.evaluate((v) => window.reviewDesk.layout.set(v), noPdf);
+    const before = await shown();
+    await page.fill('#filter', plan.nodeFilter);
+    await page.click(`.plan-row[data-id="${plan.node}"]`);
+    await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.nodeFile);
+    await page.waitForTimeout(300);
+    const after = await shown();
+    check('layout: clicking a plan node with the PDF pane closed leaves the shown panes unchanged (the PDF stays closed)',
+      after === before && !after.split(',').includes('pdf'), `${before} -> ${after}`);
+    // both open: the editor and the PDF go to the node's place, the panes unchanged
+    await page.evaluate(() => { const { layout, pdf, cm } = window.reviewDesk; layout.show('editor'); layout.show('pdf');
+      pdf.highlight([]); pdf.scrollTo(1, 0); cm.setCursor({ line: 0, ch: 0 }); });
+    const both = await shown();
+    if (plan.paragraph) await page.fill('#filter', '');
+    const P = plan.paragraph || { node: plan.node, file: plan.nodeFile, page: plan.nodePage };
+    await page.evaluate((f) => window.reviewDesk.openFile(f), plan.otherFile);   // the editor elsewhere first
+    await page.click(`.plan-row[data-id="${P.node}"]`);
+    await page.waitForFunction(([f, pg]) => window.reviewDesk.S.current === f && window.reviewDesk.pdf.currentPage() === pg &&
+      (window.reviewDesk.pdf.rects || []).length > 0, [P.file, P.page], { timeout: 5000 }).catch(() => {});
+    const got = await state();
+    check('layout: clicking a plan node with the PDF and editor open scrolls both to its place, the panes unchanged',
+      (await shown()) === both && got.file === P.file && (!P.line || got.line === P.line) && got.pdfPage === P.page && got.hl[0] === P.page,
+      `${both} -> ${await shown()}; ${got.file}:${got.line} p${got.pdfPage} highlight p${got.hl[0]}`);
+    await page.fill('#filter', '');
+    await page.evaluate((v) => window.reviewDesk.layout.set(v), panes0);
+  }
+
   // -- select a hitl item ------------------------------------------------------
   await page.click('.tabs button[data-tab=hitl]');
   await page.click(`.hitl-row[data-id="${plan.hitl}"]`);
@@ -1801,6 +1833,27 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
     await idle();
     check('drafts: a composer left empty makes no draft',
       await page.evaluate(() => !window.reviewDesk.S.threads.some((x) => x.status === 'draft') && !document.querySelector('.thread-row.draft')));
+    // a draft posted with Ctrl+Enter while its box has the focus and a save is pending: the box
+    // leaving the focus after the post (its redraw) saves nothing more, so no error is said
+    await selectLine(draftLine);
+    await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
+    await page.click('.sel-comment');
+    await page.keyboard.type('a draft posted with the keys');
+    await selectLine(elsewhere);
+    await page.waitForSelector('.thread-row.draft', { timeout: 8000 }).catch(() => {});
+    await page.click('.thread-row.draft');
+    const box = await page.waitForSelector('#detail textarea[data-draft]', { timeout: 3000 }).catch(() => null);
+    const keyed = box && await box.getAttribute('data-draft');
+    if (box) { await box.click(); await page.keyboard.press('End'); await page.keyboard.type(', at once'); }
+    await page.keyboard.press('Control+Enter');
+    await page.waitForFunction((id) => { const t = window.reviewDesk.S.threads.find((x) => x.id === id); return t && t.status === 'open'; },
+      keyed, { timeout: 5000 }).catch(() => {});
+    if (box) await box.evaluate((el) => el.dispatchEvent(new FocusEvent('blur')));   // the old box left (Chrome: on its removal)
+    await idle();
+    const keyedOut = await page.evaluate((id) => { const t = window.reviewDesk.S.threads.find((x) => x.id === id), m = document.getElementById('message');
+      return { status: t && t.status, text: t && t.messages[0].text, error: m.classList.contains('error') ? m.textContent : '' }; }, keyed);
+    check('drafts: a draft posted with Ctrl+Enter from its box is posted whole, and the box leaving the focus after it says no error',
+      keyedOut.status === 'open' && keyedOut.text === 'a draft posted with the keys, at once' && !keyedOut.error, JSON.stringify(keyedOut));
     // -- comments list: Resolve, Reopen and Delete on the row, without opening the thread --
     const id = made && made.id, rowSel = `.thread-row[data-id="${id}"]`;
     await page.evaluate(() => { window.reviewDesk.S.selected = null; const o = document.getElementById('open-only'); o.checked = false; o.dispatchEvent(new Event('change')); });
@@ -3084,18 +3137,18 @@ section('layout', 'pane toggles, the file explorer, close buttons, dividers, lay
     ['plan', 'editor', 'pdf'].every((k) => Math.abs(reloaded.w[k] - saved.w[k]) <= 2),
     `${reloaded.shown.join()} ${JSON.stringify(reloaded.w)} vs ${JSON.stringify(saved.w)}`);
 
-  // linked selection reopens the panes it needs
+  // a plan node keeps the layout: hidden PDF and editor stay hidden
   await page.click('.pane-close[data-pane="pdf"]');
   await page.click('.pane-close[data-pane="editor"]');
   await page.evaluate(() => window.reviewDesk.pdf.highlight([]));
   await page.fill('#filter', plan.nodeFilter);
   await page.click(`.plan-row[data-id="${plan.node}"]`);
   await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.nodeFile);
-  await page.waitForFunction((p) => window.reviewDesk.pdf.currentPage() === p, plan.nodePage);
+  await page.waitForFunction(() => (window.reviewDesk.pdf.rects || []).length > 0, null, { timeout: 5000 }).catch(() => {});
   s = await state();
   L = await lay();
-  check('a plan node reopens the hidden PDF pane at its synced place', L.shown.includes('pdf') && L.pressed.pdf &&
-    s.hl[0] === plan.nodePage && s.pdfPage === plan.nodePage && await hlVisible(), `${L.shown.join()}; p${s.pdfPage}, highlight p${s.hl[0]}`);
+  check('a plan node leaves a hidden PDF pane hidden (its place is highlighted for when it is shown)', !L.shown.includes('pdf') && !L.pressed.pdf &&
+    s.hl[0] === plan.nodePage, `${L.shown.join()}; highlight p${s.hl[0]}`);
   check('going to a plan node leaves a hidden editor hidden (the layout is the reviewer\'s)', !L.shown.includes('editor'), L.shown.join());
   await page.fill('#filter', '');
   await setPanes(page, ['pdf']);
@@ -3532,6 +3585,18 @@ section('plansync', 'the plan sync icon beside the build info: turning while a s
   const icon = '#plan-sync';
   await page.waitForSelector(`${icon}[data-state=never]`, { timeout: 10000 });
   const beside = await page.evaluate(() => document.getElementById('build-status').nextElementSibling.id);
+  // drawn, not only present: a square as tall as the header's content (as the build info icon is), and,
+  // when a build shows that icon, of its size just right of it
+  const boxes = await page.evaluate(() => ['build-status', 'plan-sync', 'top'].map((id) => {
+    const e = document.getElementById(id), svg = e.querySelector(':scope > svg'), r = (svg || e).getBoundingClientRect(), cs = getComputedStyle(e);
+    return { id, svg: !!svg, hidden: e.hidden, x: r.x, y: r.y, w: r.width, h: r.height,
+             content: r.height - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom) };
+  }));
+  const [info, sync, top] = boxes;
+  check('plan sync: the icon is visible, a square as tall as the header\'s content, and the build info icon\'s size just right of it when that shows',
+    await page.isVisible(icon) && sync.svg && sync.h > 8 && Math.abs(sync.w - sync.h) < 1 && Math.abs(sync.h - top.content) < 2 &&
+      (info.hidden || !info.svg || (Math.abs(sync.w - info.w) < 1 && Math.abs(sync.y - info.y) < 1 && sync.x > info.x + info.w - 1 && sync.x < info.x + info.w + 20)),
+    JSON.stringify(boxes));
   // a sync running: its lock held here, so the save's sync waits behind it
   const lock = path.join(args.data, 'review', args.project, '.plan-sync.lock');
   fs.mkdirSync(path.dirname(lock), { recursive: true });
