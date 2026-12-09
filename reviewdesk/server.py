@@ -19,6 +19,7 @@ from . import anchor, auth as auth_mod, bundle, compile as compile_mod, diff as 
 from . import config as config_mod, source as source_mod   # commit
 from . import goaldata, statusedit   # status edit
 from . import plantree, planmarks   # plan markers: paragraph changes and their one-click actions
+from . import plansync   # plan sync: the plan tree brought in line with the sources
 from . import grounding as grounding_mod   # live grounding
 from . import citemarks as citemarks_mod   # exact citation positions
 from . import commentmarks   # exact comment positions
@@ -85,6 +86,49 @@ class App:
         self.plan_cache = {}
         self.sync_lock = threading.Lock()   # SyncTeX lookups: the last bundle's index and its gzipped lines
         self.sync_cache = None
+        self.plan_sync_lock = threading.Lock()   # plan sync (plansync.py): per project, a run in this process and one more asked
+        self.plan_sync_runs = {}
+
+    def plan_sync_soon(self, project):
+        """A plan sync of the project in a thread, when its config turns them on (plansync.auto): after a
+        save, a discard and a commit, so they are not slowed. One run at a time per project here; asked
+        again while one runs, one more run follows it (the file locks order it with the CLI's runs)."""
+        try:
+            entry = self.config.project(project) if self.config else None
+        except config_mod.ConfigError:
+            return
+        if not plansync.auto(entry):
+            return
+        with self.plan_sync_lock:
+            run = self.plan_sync_runs.setdefault(project, {"running": False, "again": False})
+            if run["running"]:
+                run["again"] = True
+                return
+            run["running"] = True
+
+        def work():
+            while True:
+                try:
+                    plansync.run(entry, self.data_dir)
+                except Exception:   # recorded in plan-sync.json for the page (plansync.run)
+                    pass
+                with self.plan_sync_lock:
+                    if not run["again"]:
+                        run["running"] = False
+                        return
+                    run["again"] = False
+
+        threading.Thread(target=work, name="plan-sync-" + project, daemon=True).start()
+
+    def plan_sync_status(self, project):
+        """The /live field: plansync.status, None without a plan_sync config."""
+        try:
+            entry = self.config.project(project) if self.config else None
+        except config_mod.ConfigError:
+            return None
+        with self.plan_sync_lock:
+            busy = (self.plan_sync_runs.get(project) or {}).get("running", False)
+        return plansync.status(entry, self.data_dir, busy) if entry else None
 
     def source(self, project):   # commit: the project's own git repository, from the config only
         if not self.config:
@@ -453,7 +497,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"bundle": manifest["bundle_id"],
                                        "grounding": self.app.grounding(project, directory, manifest)[0],
                                        "head": source.resolve("HEAD") if source else None,
-                                       "files": files, "plan": self.plan_stamp(project)})   # plan: the plan files on disk
+                                       "files": files, "plan": self.plan_stamp(project),   # plan: the plan files on disk
+                                       "plan_sync": self.app.plan_sync_status(project)})   # the plan sync icon
             if get and what == "bib" and not rest:   # the build's bibliography (bib.py); {} for an older bundle
                 path = os.path.join(directory, "bib.json")
                 if not os.path.isfile(path):
@@ -589,6 +634,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(source.merge(path, base, text))
             with self.app.lock(project):
                 saved = source.save(path, text, str(body.get("base_sha", "")), base)
+            if saved.get("changed"):
+                self.app.plan_sync_soon(project)
             saved["repo"] = self.app.disk_status(project, manifest)
             return self.send_json(saved)
         path = (query.get("path") or [""])[0]
@@ -666,6 +713,7 @@ class Handler(BaseHTTPRequestHandler):
                 sha = source.commit(path, hunks, body["message"])
         except ValueError as error:
             raise HttpError(400, str(error))
+        self.app.plan_sync_soon(project)
         return self.send_json({"commit": sha, "short": sha[:7], "path": path, "hunks": len(hunks), "by": user.name})
 
     def discard(self, project, directory, manifest, user):   # commit: Discard
@@ -686,6 +734,7 @@ class Handler(BaseHTTPRequestHandler):
                 out = source.discard(path, sha, hunk)
         except ValueError as error:
             raise HttpError(400, str(error))
+        self.app.plan_sync_soon(project)
         return self.send_json(dict(out, path=path, all=hunk is None, by=user.name,
                                    repo=self.app.disk_status(project, manifest)))
 

@@ -23,6 +23,9 @@
     review-desk plan status PROJECT ID STATUS
                                          a plan node's status (the plans tool, as the page's
                                          status menu); the plan is reread
+    review-desk plan sync PROJECT [--dry-run] [--background]
+                                         bring the plan tree in line with the LaTeX (plansync.py):
+                                         nodes for new headings and paragraphs, moved and removed ones
 
 Run `review-desk COMMAND --help` for the options of a command.
 """
@@ -32,7 +35,7 @@ import os
 import subprocess
 import sys
 
-from . import agent, auth, bundle, config, diff, goaldata, planmarks, plantree, repo, server, source, statusedit, store, util
+from . import agent, auth, bundle, config, diff, goaldata, planmarks, plansync, plantree, repo, server, source, statusedit, store, util
 from . import anchor as anchor_mod
 
 
@@ -64,6 +67,16 @@ def _projects(cfg, name=None):
     return [m["project"] for m in bundle.list_projects(cfg.data_dir)]
 
 
+def sync_soon(cfg, project_id):
+    """A plan sync of the project in a process of its own, when its config turns them on (plansync.auto)."""
+    try:
+        entry = cfg.project(project_id)
+    except config.ConfigError:
+        return
+    if plansync.auto(entry):
+        plansync.spawn(cfg.path, cfg.data_dir, project_id)
+
+
 # ---- publish / serve ---------------------------------------------------------
 def cmd_publish(args):
     cfg = _config(args)
@@ -83,6 +96,8 @@ def cmd_publish(args):
         print("  build: {} s, peak memory {} MB".format(manifest["build"]["seconds"], manifest["build"]["peak_rss_mb"]))
         if manifest["build"].get("marks_dropped"):
             print("  built without marks: the build with marks failed ({})".format(manifest["build"]["marks_dropped"]))
+    if not args.plan_only and not args.to:
+        sync_soon(cfg, args.project)
 
 
 def cmd_warm(args):
@@ -295,6 +310,7 @@ def cmd_queue(args):
     if args.action == "commit":
         path, pieces, sha, lines = _commit_at_comment(cfg, st, args)
         print("committed {} ({} change(s) on {}:{})".format(sha[:7], len(pieces), path, lines))
+        sync_soon(cfg, args.project)
 
 
 def _commit_at_comment(cfg, st, args):
@@ -437,10 +453,13 @@ def cmd_plan(args):
     node's plan status (statusedit, the plans tool; the writing loop sets a paragraph
     it has written to trial), then the plan reread (publish --plan-only, after a
     running build)."""
-    project = _config(args).project(args.project)
+    cfg = _config(args)
+    project = cfg.project(args.project)
     plan_dir = project.get("plan_dir")
     if not plan_dir or not os.path.isdir(plan_dir):
         raise planmarks.PlanNodeError("project {} has no plan directory".format(args.project))
+    if args.action == "sync":
+        return _plan_sync(cfg, project, args)
     tree = plantree.load(plan_dir)
     if args.action == "status":
         if not args.id or not args.status:
@@ -488,6 +507,31 @@ def cmd_plan(args):
                                  args.line, args.parent, lambda text: src.save(args.file, text, sha),
                                  main=args.file == project["main"])
     print(node_id)
+
+
+def _plan_sync(cfg, project, args):
+    """plan sync: plansync.run; --dry-run prints the changes and writes nothing,
+    --background starts the sync in a process of its own and returns."""
+    if args.background and not args.dry_run:
+        if plansync.settings(project) is None:
+            raise plansync.PlanSyncError("plan sync is off for project {}: its config has no plan_sync".format(args.project))
+        plansync.spawn(cfg.path, cfg.data_dir, args.project)
+        return
+    result = plansync.run(project, cfg.data_dir, dry_run=args.dry_run)
+    if args.quiet:
+        return
+    if args.json:
+        return _print_json(result)
+    for text in result["changes"]:
+        print(text)
+    for text in result["skipped"]:
+        print("skipped: " + text)
+    for text in result["errors"]:
+        print("error: " + text)
+    print("{} change(s){}{}".format(len(result["changes"]), " to make (dry run, nothing written)" if args.dry_run else " made",
+                                    ", {} skipped".format(len(result["skipped"])) if result["skipped"] else ""))
+    if result["errors"]:
+        raise plansync.PlanSyncError("{} error(s)".format(len(result["errors"])))
 
 
 # ---- parser ------------------------------------------------------------------
@@ -575,8 +619,9 @@ def build_parser():
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_angles)
 
-    p = sub.add_parser("plan", help="add a paragraph's plan node; find a node's goal data; set a node's plan status")
-    p.add_argument("action", choices=["add-node", "create-node", "goal", "status"])
+    p = sub.add_parser("plan", help="add a paragraph's plan node; find a node's goal data; set a node's plan status; "
+                                    "sync the plan tree with the LaTeX")
+    p.add_argument("action", choices=["add-node", "create-node", "goal", "status", "sync"])
     p.add_argument("project")
     p.add_argument("id", nargs="?", help="goal, status: the plan node id")
     p.add_argument("status", nargs="?", help="status: the plan status (one of {})".format(", ".join(statusedit.PLAN_STATUSES)))
@@ -584,6 +629,11 @@ def build_parser():
     p.add_argument("--line", type=int, help="add-node: the first line of the paragraph; create-node: the marker's line")
     p.add_argument("--id", dest="node_id", help="create-node: the id its marker names")
     p.add_argument("--parent", help="add-node: the plan node id the new node goes under")
+    p.add_argument("--dry-run", action="store_true", help="sync: print the changes, write nothing (the default "
+                                                          "settings when the project has no plan_sync config)")
+    p.add_argument("--background", action="store_true", help="sync: run in a process of its own; return at once")
+    p.add_argument("--quiet", action="store_true", help="sync: print nothing")
+    p.add_argument("--json", action="store_true", help="sync: the result as JSON")
     p.set_defaults(func=cmd_plan)
 
     return parser
@@ -602,7 +652,7 @@ def main(argv=None):
     try:
         args.func(args)
     except (config.ConfigError, bundle.PublishError, store.StoreError, repo.RepoError, auth.AuthError,
-            planmarks.PlanNodeError) as error:
+            planmarks.PlanNodeError, plansync.PlanSyncError) as error:
         print("review-desk: {}".format(error), file=sys.stderr)
         return 1
     except subprocess.CalledProcessError as error:

@@ -358,7 +358,7 @@ class UnsavedTest(unittest.TestCase):
             self.mark(cite, "\\cite{TODO}"),
             self.mark(cite, "\\cite{xknuth84}"),                     # another key
             self.mark(cite, "\\cite{knuth84,hoare69}"),              # a key added after it: its own key kept
-            self.mark("\\cite{a,knuth84}", "\\cite{knuth84}", index=1),  # its key index gone
+            self.mark("\\cite{a,knuth84}", "\\cite{knuth84}", index=1),  # another key removed: its own key kept
             self.mark(cite, "\\cite{knu"),                           # no \\cite any more
             self.mark(cite, cite, claims=[("Some claim words.", "Some  claim\n  words.")]),
             self.mark(cite, cite, claims=[("Some claim words.", "Some reworded words.")]),
@@ -368,8 +368,38 @@ class UnsavedTest(unittest.TestCase):
         self.assertEqual([(s["state"], s["key"], s["previous"]) for s in states], [
             (None, "knuth84", False), (None, "knuth84", False), ("placeholder", "todo-x", False),
             ("placeholder", "TODO", False), ("unchecked", "xknuth84", False), (None, "knuth84", False),
-            ("unchecked", "knuth84", False), ("unchecked", "knuth84", False), (None, "knuth84", False),
+            (None, "knuth84", False), ("unchecked", "knuth84", False), (None, "knuth84", False),
             ("unchecked", "knuth84", True), (None, "knuth84", False), ("unchecked", "knuth84", True)])
+
+    def test_a_key_removed_from_the_cite_keeps_the_other_grounded(self):
+        before = "Intro line.\n\nPrior work shows the effect \\cite{A,B}. Other text follows.\n"
+        after = before.replace("\\cite{A,B}", "\\cite{A}")
+        claim = "Prior work shows the effect \\cite{A,B}."
+        recs = [record(file="x.tex", line=3, anchor="shows the effect \\cite{A,B}", key=k, claim=claim, verdict=v)
+                for k, v in (("A", "grounded"), ("B", "partial"))]
+        # saved: A placed by its anchor with its claim unchanged; B no longer cited
+        places = [grounding.editor_place(r, after, "sha") for r in recs]
+        self.assertEqual([(p["rule"], p["stale"]) for p in places], [("a", False), ("c", True)])
+        self.assertEqual(grounding.find_cite(recs[0], after, "disk")["anchor_status"], "found")
+        data = {"citations": [dict(r, editor=p) for r, p in zip(recs, places)]}
+        self.assertEqual(grounding.unchecked_editor(data, {"x.tex": (after, "sha")}), [])
+        # unsaved: ",B" deleted inside the \cite while editing
+        drawn = grounding.editor_place(recs[0], before, "sha")
+        self.assertEqual(len(drawn["claim_spans"]), 1)
+        kept = self.mark("\\cite{A,B}", "\\cite{A}", key="A", index=drawn["key_index"],
+                         claims=[(claim, claim.replace("\\cite{A,B}", "\\cite{A}"))])
+        reworded = self.mark("\\cite{A,B}", "\\cite{A}", key="A", index=drawn["key_index"],
+                             claims=[(claim, "Prior work denies the effect \\cite{A}.")])
+        states = grounding.unsaved("x.tex", after, [kept, reworded])["marks"]
+        self.assertEqual([(s["state"], s["key"]) for s in states], [(None, "A"), ("unchecked", "A")])
+        # the other way round: A deleted, B kept and now first in the key list
+        b = grounding.unsaved("x.tex", "", [self.mark("\\cite{A,B}", "\\cite{B}", key="B", index=1)])["marks"][0]
+        self.assertEqual((b["state"], b["key"], b["key_index"]), (None, "B", 0))
+        # saved, a real reword: no longer grounded
+        reword = after.replace("shows the effect", "denies the effect")
+        data = {"citations": [dict(r, editor=grounding.editor_place(r, reword, "sha")) for r in recs]}
+        self.assertEqual([(u["key"], u["state"]) for u in grounding.unchecked_editor(data, {"x.tex": (reword, "sha")})],
+                         [("A", "unchecked")])
 
     def test_cites_are_the_live_ones_of_a_tex_file(self):
         text = ("Owls~\\cite{zz} fly, \\citep[p.~2]{todo-x,k}.\n"
@@ -399,3 +429,15 @@ class PageRulesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BibTitlesTest(unittest.TestCase):
+    """The hover's fallback titles: each entry's title in the .bib files (bib_titles)."""
+
+    def test_titles_of_the_bib_files(self):
+        files = {"refs/a.bib": "@string{x = {y}}\n@inproceedings{k1,\n  booktitle = {Proc. of Things},\n"
+                               "  title = {On {T}hings and \\emph{Stuff}},\n}\n"
+                               "@article{k2, author = {A}, Title = \"Quoted Title\", year = 2020}\n@misc{k3, note = {none}}\n",
+                 "refs/b.bib": "@article{k1, title = {Second}}\n", "main.tex": "\\cite{k1}"}
+        got = grounding.bib_titles(list(files), files.get)
+        self.assertEqual(got, {"k1": "On Things and Stuff", "k2": "Quoted Title"})

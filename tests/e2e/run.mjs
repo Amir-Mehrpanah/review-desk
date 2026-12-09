@@ -9,7 +9,7 @@
 // files, through the page, the CLI or the files on disk), so it runs alone and in any company.
 // The page runs with short timings (TIMING, the page's URL parameters: live poll, build poll, hover
 // delay); the section "defaults" checks the page without them, at its real timings.
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -1370,6 +1370,10 @@ section('grounding', 'citation grounding icons, popovers, live updates and reque
     const pop = await page.textContent('#gr-pop');
     check('grounding: hovering the icon opens a popover with the verdict, the claim, the quote with its page and the date',
       /^Grounded/.test(pop) && pop.includes('Claim:') && pop.includes(g.quote) && pop.includes(`(p. ${g.quotePage})`) && pop.includes('Checked '), pop.slice(0, 160));
+    // grounding-title-fix: the head names the paper by its title (the build's .bbl, else the .bib files), never by the key alone
+    const head = await page.evaluate(() => { const t = document.querySelector('#gr-pop .gr-head .gr-title'); return { title: t && t.textContent, code: !!document.querySelector('#gr-pop .gr-head code') }; });
+    check('grounding: the popover head shows the cited paper\'s title (from the .bib when the build\'s bibliography has none), not the key',
+      head.title === 'Literate Programming' && !head.code, JSON.stringify(head));
     await page.mouse.move(2, 2);
     await page.waitForSelector('#gr-pop', { state: 'hidden', timeout: 3000 }).catch(() => {});
     await toPageG(g.stalePage);
@@ -1387,6 +1391,8 @@ section('grounding', 'citation grounding icons, popovers, live updates and reque
     check('grounding: a record whose text changed shows a hollow grey "not checked" shield; its popover (on focus) gives the earlier verdict and quote',
       st && st.grey && st.svg && st.state === 'unchecked' && /^Not checked/.test(st.pop) && /Not checked since the text changed/.test(st.pop) &&
       /Earlier: Partly grounded/.test(st.pop) && /Earlier quote:/.test(st.pop) && /Ground this citation/.test(st.pop), JSON.stringify(st));
+    const stHead = await page.evaluate(() => { const t = document.querySelector('#gr-pop .gr-head .gr-title'); return { title: t && t.textContent, code: !!document.querySelector('#gr-pop .gr-head code') }; });
+    check('grounding: a not-checked icon\'s popover head shows the paper\'s title too', !!stHead.title && !stHead.code, JSON.stringify(stHead));   // grounding-title-fix
     await page.evaluate(() => document.activeElement.blur());
     const edMark = async (file) => {
       await page.evaluate((f) => window.reviewDesk.openFile(f), file);
@@ -1402,6 +1408,11 @@ section('grounding', 'citation grounding icons, popovers, live updates and reque
     check('grounding: the editor shows the same icons right after the \\cite (the changed one not checked)',
       em.length === 1 && em[0].verdict === 'grounded' && em[0].before.endsWith('\\cite{knuth84}') && em[0].shown && em[0].svg &&
       es.length === 1 && es[0].state === 'unchecked' && es[0].stale === 'true', JSON.stringify([em, es]));
+    // grounding-title-fix: the editor's icon too (its popover on focus)
+    await edMark(g.file);
+    const edHead = await page.evaluate(() => { const el = document.querySelector('.CodeMirror .gr-mark'); if (!el) return null; el.focus();
+      const t = document.querySelector('#gr-pop .gr-head .gr-title'); const r = { title: t && t.textContent, code: !!document.querySelector('#gr-pop .gr-head code') }; el.blur(); return r; });
+    check('grounding: the editor icon\'s popover head shows the paper\'s title', edHead && edHead.title === 'Literate Programming' && !edHead.code, JSON.stringify(edHead));
     await settingClick('#grounding-toggle');
     const off = await page.evaluate(() => ({ n: document.querySelectorAll('.gr-pdf, .CodeMirror .gr-mark').length,
       pressed: document.getElementById('grounding-toggle').getAttribute('aria-pressed'), kept: localStorage.getItem('rd-grounding') }));
@@ -1677,6 +1688,46 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
     (await page.locator(`.thread-row[data-id="${mine.id}"] .chip.request`).count()) === 0 &&
     (await page.locator('.thread-row .chip.request.queued').count()) >= 1);
 
+  // -- reply drafts: a reply typed in thread A outlives opening thread B; sending it clears it --
+  {
+    const other = await page.evaluate((id) => window.reviewDesk.S.threads.find((t) => t.id !== id && t.status === 'open').id, mine.id);
+    const replyBox = '#detail .thread textarea[aria-label=Reply]';
+    const open = async (id) => {
+      await page.click(`.thread-row[data-id="${id}"]`);
+      await page.waitForSelector(`#detail .thread[data-thread="${id}"]`, { timeout: 3000 }).catch(() => {});
+    };
+    await open(mine.id);
+    await page.fill(replyBox, 'A reply left half-written');
+    await open(other);
+    const inB = await page.inputValue(replyBox);
+    await open(mine.id);
+    const back = await page.inputValue(replyBox);
+    const count = await page.evaluate((id) => window.reviewDesk.S.threads.find((t) => t.id === id).messages.length, mine.id);
+    await page.click('#detail .thread form.composer button[type=submit]');
+    await page.waitForFunction(([id, n]) => window.reviewDesk.S.threads.find((t) => t.id === id).messages.length > n, [mine.id, count], { timeout: 5000 }).catch(() => {});
+    await open(other);
+    await open(mine.id);
+    // resolved: no reply box and no Reply button, Reopen only; reopened: the reply box again
+    const thread = `#detail .thread[data-thread="${mine.id}"]`;
+    await page.fill(replyBox, 'Dropped by Resolve');   // resolving clears the reply draft
+    await page.click(`${thread} button.quiet`);
+    await page.waitForSelector(`${thread}.resolved`, { timeout: 5000 }).catch(() => {});
+    const whenResolved = await page.evaluate((sel) => { const b = document.querySelector(sel);
+      return b && { boxes: b.querySelectorAll('textarea').length, reply: b.querySelectorAll('button[type=submit]').length,
+        reopen: [...b.querySelectorAll('button')].some((x) => x.textContent === 'Reopen') }; }, thread);
+    await page.click(`${thread} button.quiet`);
+    await page.waitForSelector(`${thread}:not(.resolved) textarea[aria-label=Reply]`, { timeout: 5000 }).catch(() => {});
+    const whenReopened = await page.locator(`${thread} button[type=submit]`).count();
+    const after = [await page.inputValue(replyBox),
+      await page.evaluate((p) => localStorage.getItem('rd-replies-' + p), args.project)];
+    check('reply drafts: a reply typed in one thread is kept while another is opened and shown again on return; sending it clears it',
+      inB === '' && back === 'A reply left half-written' && after[0] === '' && !/half-written|Dropped/.test(after[1] || ''),
+      JSON.stringify([inB, back, after]));
+    check('reply drafts: a resolved thread shows no reply box or Reply button, only Reopen; reopened, the reply box is back',
+      !!whenResolved && whenResolved.boxes === 0 && whenResolved.reply === 0 && whenResolved.reopen && whenReopened === 1,
+      JSON.stringify([whenResolved, whenReopened]));
+  }
+
   // -- drafts: a composer left with text becomes an outline draft at its anchor; an empty one makes none --
   {
     const lineWithText = (from) => page.evaluate((from) => { const { cm } = window.reviewDesk; let l = from;
@@ -1802,6 +1853,9 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
   await page.waitForSelector('#detail .thread');
   await page.click('#detail .thread button.quiet');
   await page.waitForSelector('#detail .thread.resolved');
+  // a resolved thread has no reply box: reopened for the reply below, resolved again after it
+  await page.click('#detail .thread button.quiet');
+  await page.waitForSelector('#detail .thread:not(.resolved) textarea[aria-label=Reply]');
   // a reply being typed survives posting another comment (the panel is redrawn)
   const replying = await page.getAttribute('#detail .thread', 'data-thread');
   await page.fill(`#detail .thread[data-thread="${replying}"] textarea`, 'A reply in progress');
@@ -1812,6 +1866,8 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
   check('text typed in another box of the detail panel survives a post and refresh',
     drafts.every(([id, v]) => v === (id === replying ? 'A reply in progress' : '')) && drafts.some(([id]) => id === replying), JSON.stringify(drafts));
   await page.fill(`#detail .thread[data-thread="${replying}"] textarea`, '');
+  await page.click(`#detail .thread[data-thread="${replying}"] button.quiet`);
+  await page.waitForSelector(`#detail .thread.resolved[data-thread="${replying}"]`);
 
   // -- clicking a comment never changes the layout: a hidden pane stays hidden, a shown one goes to the comment --
   {
@@ -3468,6 +3524,44 @@ section('markers', 'plan markers: unplanned paragraphs, Add, Remove and Create n
       await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, after, { timeout: 15000 }).catch(() => {});
     }
   }
+});
+
+section('plansync', 'the plan sync icon beside the build info: turning while a sync runs, a green tick when in sync, what it changed on hover', async () => {
+  args.base = await desk.start((cfg) => { cfg.projects[args.project].plan_sync = {}; });   // plan sync on (plansync.py)
+  await login();
+  const icon = '#plan-sync';
+  await page.waitForSelector(`${icon}[data-state=never]`, { timeout: 10000 });
+  const beside = await page.evaluate(() => document.getElementById('build-status').nextElementSibling.id);
+  // a sync running: its lock held here, so the save's sync waits behind it
+  const lock = path.join(args.data, 'review', args.project, '.plan-sync.lock');
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  const holder = spawn('python3', ['-c', 'import fcntl, sys\nf = open(sys.argv[1], "a")\nfcntl.flock(f, fcntl.LOCK_EX)\nprint("locked", flush=True)\nsys.stdin.read()', lock],
+    { stdio: ['pipe', 'pipe', 'inherit'] });
+  await new Promise((resolve) => holder.stdout.once('data', resolve));
+  await page.waitForSelector(`${icon}[data-state=running]`, { timeout: 10000 });
+  const running = await page.$eval(icon, (e) => ({ title: e.title, spin: getComputedStyle(e.querySelector('svg')).animationName, shown: !e.hidden }));
+  // a new paragraph saved from the editor: the sync after the save gives it a node and its marker
+  const file = plan.markers ? plan.markers.file : plan.paragraph.file;
+  const words = 'A paragraph added for the plan sync check.';
+  await openFile(file);
+  await page.evaluate((w) => { const { cm } = window.reviewDesk; document.getElementById('message').textContent = '';
+    cm.replaceRange(`\n\n${w}\n`, { line: cm.lastLine(), ch: cm.getLine(cm.lastLine()).length }); cm.focus(); }, words);
+  await page.keyboard.press('Control+s');
+  await page.waitForFunction(() => /Saved .* to the working tree/.test(document.getElementById('message').textContent));
+  const stillRunning = await page.$eval(icon, (e) => e.dataset.state);
+  holder.stdin.end();
+  await new Promise((resolve) => holder.once('exit', resolve));
+  await page.waitForSelector(`${icon}[data-state=ok]`, { timeout: 15000 });
+  const done = await page.$eval(icon, (e) => ({ title: e.title, color: getComputedStyle(e).color, spin: getComputedStyle(e.querySelector('svg')).animationName }));
+  const lines = fs.readFileSync(path.join(args.source, args.prefix, file), 'utf8').split('\n');
+  const at = lines.indexOf(words);
+  check('plan sync: the icon sits beside the build info icon and turns while a sync runs, "Syncing with plan tree" on hover',
+    beside === 'plan-sync' && running.shown && running.spin === 'rd-spin' && /^Syncing with plan tree/.test(running.title) && stillRunning === 'running',
+    JSON.stringify([beside, running, stillRunning]));
+  check('plan sync: once it ran, a green tick, "Plan tree in sync" and what it changed on hover',
+    done.color === await tokenColor('--ok') && done.spin === 'none' && /^Plan tree in sync/.test(done.title) && /new node \S+ under \S+ for the paragraph/.test(done.title),
+    JSON.stringify(done));
+  check('plan sync: the saved paragraph got its marker on disk', at > 0 && /^% plan: \S+$/.test(lines[at - 1]), JSON.stringify(lines.slice(Math.max(0, at - 2), at + 1)));
 });
 
 section('editor', 'editor search; logging in again after the session ended', async () => {

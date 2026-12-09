@@ -44,6 +44,8 @@ example paper.
                                                    names every object must keep)
           },                                       (its root is writing_root, plansDir plan_dir,
                                                    texRoot latex_root, each with links resolved)
+          "plan_sync": {},                           optional: plan sync after saves, commits and
+                                                   publish (plansync.py has its keys)
           "agent": {                                 optional: Claude answers @claude requests
             "cwd": "/path/to/repo",                (agent.py has all its keys)
             "max_sessions": 4,                     optional: Claude sessions run at once (default 4)

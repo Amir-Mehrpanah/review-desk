@@ -27,11 +27,16 @@ export class FreshDesk {
   }
 
   // put every place back (rsync: size and mtime to the nanosecond decide what is copied) and
-  // start a server; the base URL
-  async start() {
+  // start a server; the base URL. `edit(config)`: a section's change to the config it starts with
+  async start(edit) {
     await this.stop();
     for (const [from, to] of this.pairs) execFileSync('rsync', ['-a', '--delete', '--modify-window=-1', from, to]);
     fs.copyFileSync(this.pristineConfig, this.config);
+    if (edit) {
+      const cfg = JSON.parse(fs.readFileSync(this.config, 'utf8'));
+      edit(cfg);
+      fs.writeFileSync(this.config, JSON.stringify(cfg, null, 1));
+    }
     const port = await freePort();
     this.server = spawn(this.cli, ['--config', this.config, 'serve', '--port', String(port), '--quiet'], { stdio: ['ignore', 'inherit', 'inherit'] });
     const exited = new Promise((resolve) => this.server.once('exit', (code) => resolve(code)));

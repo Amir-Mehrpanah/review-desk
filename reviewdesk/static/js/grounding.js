@@ -106,6 +106,7 @@ export class Grounding {
     this.stamp = data && data.stamp;
     this.cites = (data && data.citations) || [];
     this.unchecked = { pdf: [], editor: [], ...((data && data.unchecked) || {}) };
+    this.titles = (data && data.titles) || {};   // {key: title} of the .bib files (grounding.bib_titles)
     this.draw();
   }
 
@@ -167,10 +168,12 @@ export class Grounding {
     this.pop.style.top = (r.bottom + ht + 6 < window.innerHeight ? r.bottom + 4 : Math.max(4, r.top - ht - 4)) + 'px';
   }
 
-  // the cited paper's title as the build's bibliography has it; the key when it is not there
+  // the cited paper's title as the build's bibliography has it, else as the .bib files have it
+  // (a key the build did not cite: a part left out, a key added since); the key when neither has it
   paper(c) {
     const e = this.bib && this.bib[c.key];
-    return e && e.title ? h('span', { class: 'gr-title' }, e.title) : h('code', {}, c.key);
+    const title = (e && e.title) || (this.titles && this.titles[c.key]);
+    return title ? h('span', { class: 'gr-title' }, title) : h('code', {}, c.key);
   }
 
   popBody(c) { return c.state ? this.uncheckedBody(c) : this.recordBody(c); }
@@ -422,7 +425,9 @@ export class Grounding {
       const r = out.marks[i];
       if (!r || !marks.includes(m)) return;
       const now = !r.state ? m.item : { state: r.state, key: r.key, file, unsaved: true, ...(r.previous ? { previous: m.item } : {}) };
-      if (now.state !== m.shows.state || now.key !== m.shows.key) {
+      const moved = r.key_index != null && r.key_index !== m.keyIndex;
+      if (moved) m.keyIndex = r.key_index;
+      if (moved || now.state !== m.shows.state || now.key !== m.shows.key) {
         m.shows = now;
         this.restack(doc, marks, m);
       }

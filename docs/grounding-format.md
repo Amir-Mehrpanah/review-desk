@@ -60,9 +60,11 @@ never guesses (no nearest line, no similar text, no other `\cite`, no end of lin
 a record's `\cite` is found by these rules, in order (`grounding.find_cite`); a live `\cite`
 is one outside comments and verbatim-like environments:
 
-1. The `anchor` occurs verbatim exactly once and exactly one live `\cite` starting inside it
-   holds the `key`: that `\cite`. Stale only when the `claim` is no longer in its paragraph
-   ("claim changed since the check").
+1. The `anchor` occurs exactly once, each `\cite` in it read with any key list (otherwise
+   verbatim), and exactly one live `\cite` starting inside it holds the `key`: that `\cite`.
+   Stale only when the `claim`, its `\cite` key lists aside (whitespace runs match any
+   whitespace), is no longer in its paragraph ("claim changed since the check"). A key removed
+   from a `\cite{A,B}` thus leaves the other key's record placed and fresh.
 2. Otherwise, exactly one live `\cite` in the file holds the `key`: that `\cite`, stale
    ("the sentence changed since the check"). This identifies the citation by its key.
 3. Otherwise no position and no icon, stale. The reason names the text it is about, "the
@@ -88,13 +90,15 @@ each showing the state of its `\cite` in the edited text. The page decides none 
 (`{"path", "text", "marks": [{"key", "key_index", "cite": [text when drawn, now], "claims":
 [[text when drawn, now or null]]}]}`), and the server answers with the same functions it uses for
 the file on disk (`grounding.unsaved`: `restate` per icon, `detect` for the text):
-`{"marks": [{"state": null | "unchecked" | "placeholder", "key", "previous"}], "cites": [{"line",
+`{"marks": [{"state": null | "unchecked" | "placeholder", "key", "previous", "key_index"}], "cites": [{"line",
 "from", "ch", "key_index", "key", "state"}]}`. Only a `\cite` deleted loses its icon at once (its
 text is gone). The rules, compared with all whitespace removed:
-the `\cite` deleted, no icon; its key (`key_index` in the list) changed to a placeholder key,
-the placeholder icon, to another key, "not checked"; a record whose claim no longer reads as
-checked (none of the server's `claim_spans`, the places of the claim in the paragraph that the
-stale check finds, reads as it did), "not checked"; otherwise unchanged. Edits elsewhere
+the `\cite` deleted, no icon; its key still in the `\cite`'s key list (another key removed or
+added), its key kept; else its key replaced (the key at `key_index` in the list, none if the
+list is shorter) by a placeholder key, the placeholder icon, by another key, "not checked"; a
+record whose claim, its `\cite` key lists aside, no longer reads as checked (none of the
+server's `claim_spans`, the places of the claim in the paragraph that the stale check finds,
+reads as it did), "not checked"; otherwise unchanged. Edits elsewhere
 change no icon. On the lines an edit writes, every key of a live `\cite` of the skill's
 commands (the server's `detect`, exact matches only) that has no icon
 from the server's places (none on that exact `\cite` at that key index) gets a local one as

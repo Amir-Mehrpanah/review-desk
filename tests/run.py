@@ -43,6 +43,7 @@ TIMES = {
     "tests.test_parsers": (0.0, 0.0),
     "tests.test_planmarks": (0.0, 0.1),
     "tests.test_plannode": (3.1, 4.2),
+    "tests.test_plansync": (0.2, 0.2),
     "tests.test_repo": (5.2, 5.3),
     "tests.test_scancache": (0.1, 0.0),
     "tests.test_server": (3.8, 6.2),

@@ -84,6 +84,7 @@ the full comments):
 | `build.path`, `build.env` | Directories prepended to `PATH`; extra environment (e.g. `OSFONTDIR`). |
 | `build.marks` | `false` builds without the desk's position marks. |
 | `agent` | Present (even `{}`): Claude answers `@claude` requests. Keys: `cwd` (default `latex_root`; its CLAUDE.md, settings and skills apply), `command` (default `["claude"]`), `args` (replaces the default permissions), `max_sessions` (4), `idle_minutes` (20), `timeout_minutes` (480), `models` (mention to `--model` value; `@opus` and `@fable` are built in). |
+| `plan_sync` | Present (even `{}`): plan sync runs after saves, commits and publish. Keys: `levels` (headings that get nodes; default chapter to subsubsection), `exclude` (file globs left alone), `new_status` (`draft`), `removed_status` (`stale`), `keep_status` (`["backlog"]`: never archived), `archive` (`.archive`), `auto` (`false`: only `plan sync` runs it). Statuses are the plans tool's. |
 | `writing` | For **Write paragraph**: `scripts` (folder holding `write-paragraph.js`), `genre`, optional `bib` (list of .bib files). |
 
 ### Publish and serve
@@ -165,7 +166,9 @@ on the service's `PATH` (`~/.local/bin` is added).
   PDF, on a plan node or an item. They follow the text through edits. Each row
   of the comments list has Resolve/Reopen and Delete.
 - **Drafts**: text typed in a new comment is kept on the server as your
-  draft (outline icon, Draft row) until you post or delete it.
+  draft (outline icon, Draft row) until you post or delete it. An unsent
+  reply stays in its thread's box (in this browser) until sent or resolved; a
+  resolved thread has no reply box until reopened.
 - **Ask Claude**: the sparkles button on a selection (Ctrl+Alt+A) opens a chat
   with Claude; `@claude` in any comment queues a request. `@opus` and `@fable`
   pick that model; the settings set your default model.
@@ -215,6 +218,19 @@ on the service's `PATH` (`~/.local/bin` is added).
   and **Remove node** for unmarked paragraphs, new markers and lost markers;
   `review-desk plan add-node|create-node|goal|status` does the same from the
   shell.
+- **Plan sync** (needs `plan_sync`): after each save, discard and commit in
+  the desk, `queue commit` and `publish`, a background run brings the plan
+  tree in line with every file the main file reaches: a node for each new
+  heading (`<parent>-s<N>`, by its `\label`) and each unmarked paragraph
+  (with its marker), paragraph nodes moved under their section's node, and
+  the node of a deleted or merged-away paragraph or heading archived with the
+  `removed_status` into `<plan_dir>/.archive/` (nothing is deleted). Every
+  run ends with the plans tool's roll-up over the whole tree (all children
+  done: the parent is done; a trial child: trial; ...). The icon
+  beside the build's info icon turns while a sync runs and is a green tick
+  when in sync; its hover lists what the last run changed.
+  `review-desk plan sync PROJECT [--dry-run]` runs it from the shell (writing
+  loops call it at the end of a run); `--dry-run` prints the changes only.
 - **Goal data** (`<id>.goal.json` beside the plan file,
   [format](docs/goal-format.md)): goal, takeaway, sentence goals and angles
   in the node's panel. The **Goal** tab sets the goal, asks Claude for angles

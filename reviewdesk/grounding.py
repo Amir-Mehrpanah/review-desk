@@ -3,8 +3,8 @@
 The citation-grounding skill writes `<project root>/cited_papers/grounding.json`:
 one record per (\\cite, key) with a verdict on whether the cited paper supports
 the claim. `publish` (full and --plan-only) reads it, finds each record's
-\\cite in the bundle's sources by find_cite's exact rules (the anchor verbatim
-and exactly once; else the only live \\cite of the key; else nowhere: no
+\\cite in the bundle's sources by find_cite's exact rules (the anchor verbatim,
+\\cite key lists aside, and exactly once; else the only live \\cite of the key; else nowhere: no
 nearest line, no similar text, no other cite), and writes the result as
 grounding.json:
 
@@ -35,7 +35,12 @@ grounding.json:
                           bottom left, the label's right end on its baseline;
                           empty when the build has no mark for it or the record
                           is not placed}],
-     "unchecked": {"pdf": [item + {"at"}], "editor": [item]}}
+     "unchecked": {"pdf": [item + {"at"}], "editor": [item]},
+     "titles": {key: title}}
+
+`titles` (bib_titles): each entry's title in the .bib files among the bundle's sources,
+the hover's fallback for a key the build's .bbl (bib.json) does not have: a key the
+build did not cite (a part left out of the build, a key typed since the last full build).
 
 `unchecked` (unchecked()): every live citation of the skill's commands (SKILL_CITE,
 as the citation-grounding skill's collect.py lists them), one item per key, that no
@@ -53,7 +58,7 @@ import json
 import os
 import re
 
-from . import anchor as anchor_mod
+from . import bib as bib_mod
 from . import repo
 
 FILE = os.path.join("cited_papers", "grounding.json")
@@ -166,30 +171,58 @@ def squeeze(text):
     return None if text is None else "".join(str(text).split())
 
 
+def uncite(text):
+    """`text` with every \\cite's key list emptied (\\cite{A,B} -> \\cite{}): a \\cite's
+    key list does not count when an anchor or a claim is compared (None stays None)."""
+    if text is None:
+        return None
+    return CITE.sub(lambda m: m.group(0)[:m.start(1) - m.start()] + m.group(0)[m.end(1) - m.start():], text)
+
+
+def _pattern(phrase, loose_space):
+    """A regex of `phrase` in which each \\cite matches the same command (its [..]
+    options too) with any key list; loose_space: each whitespace run matches any
+    whitespace run, else everything else is verbatim."""
+    def lit(s):
+        if not loose_space:
+            return re.escape(s)
+        return "".join(r"\s+" if p.isspace() else re.escape(p) for p in re.split(r"(\s+)", s) if p)
+    out, at = [], 0
+    for m in CITE.finditer(phrase):
+        out += [lit(phrase[at:m.start(1)]), r"[^}]*"]
+        at = m.end(1)
+    out.append(lit(phrase[at:]))
+    return re.compile("".join(out))
+
+
 def restate(mark):
     """The state of one editor icon drawn from the server's places, in the editor's
     unsaved text. `mark`: {"key", "key_index", "cite": [its \\cite's text when drawn,
     now], "claims": [[a claim span's text when drawn, now (None: all deleted)]] (a
     record's claim_spans; none for an unchecked item)}, compared with whitespace removed:
-      its key (key_index in the \\cite's key list) changed: "placeholder" for a
-        placeholder key, else "unchecked" (the new key);
-      else a claim whose spans all read otherwise: "unchecked", previous (the record);
+      its key gone from the \\cite's key list and another key at key_index (or none):
+        "placeholder" for a placeholder key, else "unchecked" (the new key); its key
+        still in the list (another key removed or added) keeps it;
+      else a claim whose spans all read otherwise, \\cite key lists aside (uncite):
+        "unchecked", previous (the record);
       else None: as drawn.
-    -> {"state", "key", "previous"}"""
+    -> {"state", "key", "previous", "key_index" (the shown key's place in the \\cite's
+    key list now: moves when a key before it is removed or added)}"""
     key = str(mark.get("key") or "")
+    index = int(mark.get("key_index") or 0)
     was, now = mark["cite"]
     if squeeze(now) != squeeze(was):
         m = CITE.fullmatch(now or "")
         keys = _keys(m) if m else []
-        index = int(mark.get("key_index") or 0)
-        new = keys[index] if index < len(keys) else None
+        new = key if key in keys else (keys[index] if index < len(keys) else None)
         if new != key:
             return {"state": "placeholder" if new and is_placeholder(new) else "unchecked", "key": new or key,
-                    "previous": False}
+                    "previous": False, "key_index": index}
+        index = keys.index(key)
     claims = mark.get("claims") or []
-    if claims and not any(b is not None and squeeze(a) == squeeze(b) for a, b in claims):
-        return {"state": "unchecked", "key": key, "previous": True}
-    return {"state": None, "key": key, "previous": False}
+    if claims and not any(b is not None and squeeze(uncite(a)) == squeeze(uncite(b)) for a, b in claims):
+        return {"state": "unchecked", "key": key, "previous": True, "key_index": index}
+    return {"state": None, "key": key, "previous": False, "key_index": index}
 
 
 def unsaved(name, text, marks):
@@ -240,12 +273,14 @@ def _paragraph(lines, line):
 
 def _claim_spans(lines, line, claim):
     """Every place of `claim` in the paragraph holding 1-based `line`, whitespace runs
-    matching any whitespace run (the claim is in the paragraph with whitespace collapsed): [[start, end]],
+    matching any whitespace run (the claim is in the paragraph with whitespace collapsed)
+    and each \\cite in it matching that command with any key list: [[start, end]],
     each {"line" (1-based), "ch" (UTF-16 units, the editor's columns)}. The record's
     claim is unchanged while one of them is; none: the claim changed."""
     words = str(claim or "").split()
     if not words:
         return []
+    pattern = _pattern(" ".join(words), True)
     text, lo = _paragraph(lines, line)
     starts, at = [], 0
     for row in text.split("\n"):
@@ -255,7 +290,6 @@ def _claim_spans(lines, line, claim):
     def pos(offset):
         row = max(i for i, s in enumerate(starts) if s <= offset)
         return {"line": lo + row + 1, "ch": len(text[starts[row]:offset].encode("utf-16-le")) // 2}
-    pattern = re.compile(r"\s+".join(re.escape(w) for w in words))
     return [[pos(m.start()), pos(m.end())] for m in pattern.finditer(text)]
 
 
@@ -306,7 +340,8 @@ TEXTS = {"build": "the build's source", "disk": "the file on disk"}
 def find_cite(record, text, against="build"):
     """The exact \\cite of `record` in `text` (a file's text, or None), by these
     rules and nothing else (docs/grounding-format.md, Placement):
-      a  the record's anchor occurs verbatim exactly once and exactly one live
+      a  the record's anchor occurs exactly once (verbatim, each \\cite in it read
+         with any key list: _pattern) and exactly one live
          \\cite starting inside it holds the key: that \\cite; stale only if the
          claim is no longer in the paragraph;
       b  else exactly one live \\cite in the file holds the key: that \\cite,
@@ -325,10 +360,10 @@ def find_cite(record, text, against="build"):
                 else "the file is not on disk"}
     cites = live_cites(text)
     words = record.get("anchor") or ""
-    hits = anchor_mod.occurrences(text, words)
+    hits = list(_pattern(words, False).finditer(text)) if words.strip() else []
     if len(hits) == 1:
-        at = text.find(words)
-        inside = [c for c in cites if at <= c["start"] < at + len(words) and key in c["keys"]]
+        at, end = hits[0].span()
+        inside = [c for c in cites if at <= c["start"] < end and key in c["keys"]]
         if len(inside) == 1:
             c = inside[0]
             out = _placed("a", c, key)
@@ -450,6 +485,34 @@ def load(path, files, read_source, project_root=None, latex_root=None, marks=Non
     return out
 
 
+BIB_ENTRY = re.compile(r"@(\w+)\s*\{\s*([^,\s{}]+)\s*,")
+BIB_TITLE = re.compile(r'(?:^|[,\s])title\s*=\s*([{"])', re.I)
+
+
+def bib_titles(files, read_source):
+    """{key: title} of every entry of the .bib files among `files` (the first file
+    that has the key wins), its TeX markup stripped (bib.plain)."""
+    out = {}
+    for name in sorted(f for f in files if f.endswith(".bib")):
+        text = read_source(name) or ""
+        for m in BIB_ENTRY.finditer(text):
+            if m.group(1).lower() in ("string", "comment", "preamble") or m.group(2) in out:
+                continue
+            body = bib_mod._group(text, m.end(1) + text[m.end(1):m.end()].index("{"))[0]
+            t = BIB_TITLE.search(body)
+            if not t:
+                continue
+            if t.group(1) == "{":
+                raw = bib_mod._group(body, t.end() - 1)[0]
+            else:
+                end = body.find('"', t.end())
+                raw = body[t.end():end if end >= 0 else len(body)]
+            title = bib_mod.plain(raw)
+            if title:
+                out[m.group(2)] = title
+    return out
+
+
 def citemarks_index(marks):
     """citemarks.json -> {(file, line, nth): [mark]} (see citemarks.py)."""
     out = {}
@@ -485,6 +548,7 @@ def place(path, project, files, read_source, marks=None, read_editor=None):
         path, files, read_source, project_root=os.path.dirname(os.path.dirname(path)),
         latex_root=project["latex_root"], marks=marks, read_editor=read_editor)
     data["unchecked"] = {"pdf": unchecked_pdf(data, files, read_source, marks), "editor": []}
+    data["titles"] = bib_titles(files, read_source)
     return data
 
 

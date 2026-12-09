@@ -33,6 +33,8 @@ const statusSvg = (d) => '<svg viewBox="0 0 24 24" width="14" height="14" aria-h
 const WARNING = statusSvg('M12 3 2 21h20zM12 10v5M12 18v.01');
 const INFO = statusSvg('M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20zM12 11v6M12 7v.01');
 const HOURGLASS = statusSvg('M6 3h12M6 21h12M8 3v2l4 7-4 7v2M16 3v2l-4 7 4 7v2');
+const SYNCING = statusSvg('M21 12a9 9 0 0 1-15.5 6.2M3 12a9 9 0 0 1 15.5-6.2M18.5 2v4h-4M5.5 22v-4h4');
+const TICK = statusSvg('M4 12.5 9.5 18 20 6');
 
 // ---- small helpers ---------------------------------------------------------
 
@@ -849,7 +851,7 @@ function rowActions(t, row) {
   if (!draft) {
     const open = t.status === 'open';
     box.append(icon(open ? 'row-resolve' : 'row-reopen', open ? 'Resolve' : 'Reopen', open ? RESOLVE : REOPEN,
-      () => act(`comments/${t.id}/status`, { status: open ? 'resolved' : 'open' }, () => say(open ? 'Comment resolved' : 'Comment reopened'))));
+      () => act(`comments/${t.id}/status`, { status: open ? 'resolved' : 'open' }, () => { if (open) setReplyDraft(t.id, ''); say(open ? 'Comment resolved' : 'Comment reopened'); })));
   }
   if (!draft && !mine) return box;
   const del = icon('row-delete', draft ? 'Delete draft' : 'Delete comment', TRASH, () => {
@@ -1336,6 +1338,25 @@ function authorName(m) {
 
 const VERDICT_LABEL = { approve: 'Approved', revise: 'Revise requested', withdraw: 'Verdict withdrawn' };
 
+// The unsent text of a thread's reply box, by thread id: shown again when the thread is
+// opened again, kept per project in localStorage across a reload; gone once the reply is
+// sent or the thread resolved.
+let replyDrafts = null;   // {project, texts: {threadId: text}}
+function replyStore() {
+  if (!replyDrafts || replyDrafts.project !== S.project) {
+    let texts = {};
+    try { texts = JSON.parse(localStorage.getItem('rd-replies-' + S.project) || '{}') || {}; } catch (e) { /* private mode */ }
+    replyDrafts = { project: S.project, texts };
+  }
+  return replyDrafts.texts;
+}
+function setReplyDraft(id, text) {
+  const texts = replyStore();
+  if (text === (texts[id] || '')) return;
+  if (text) texts[id] = text; else delete texts[id];
+  try { localStorage.setItem('rd-replies-' + S.project, JSON.stringify(texts)); } catch (e) { /* private mode */ }
+}
+
 function threadView(t, withAnchor) {
   const box = h('div', { class: 'thread' + (t.status === 'resolved' ? ' resolved' : ''), dataset: { thread: t.id } });
   if (withAnchor) {
@@ -1357,17 +1378,22 @@ function threadView(t, withAnchor) {
   }
   if (t.request) box.append(requestChip(t.request, t));
   if (t.claude_chat && !withAnchor) box.prepend(h('div', { class: 'ask-head' }, claudeBadge(), 'Chat with Claude'));
-  const reply = h('textarea', { rows: 2, placeholder: t.claude_chat ? 'Reply to Claude' : 'Reply (@claude, @opus or @fable asks Claude)', 'aria-label': 'Reply', onkeydown: sendOnCtrlEnter });
+  // a resolved thread: no reply box, no Reply button and no reply draft; Reopen brings them back
+  const resolved = t.status === 'resolved';
+  if (resolved) setReplyDraft(t.id, '');
+  const reply = resolved ? null : h('textarea', { rows: 2, placeholder: t.claude_chat ? 'Reply to Claude' : 'Reply (@claude, @opus or @fable asks Claude)', 'aria-label': 'Reply', onkeydown: sendOnCtrlEnter,
+    oninput: () => setReplyDraft(t.id, reply.value) }, replyStore()[t.id] || '');
   box.append(h('form', { class: 'composer', onsubmit: async (ev) => {
     ev.preventDefault();
     const form = ev.currentTarget;
-    if (form.dataset.busy || !reply.value.trim()) return;
+    if (form.dataset.busy || !reply || !reply.value.trim()) return;
     form.dataset.busy = '1';   // sending: Reply and Ctrl+Enter wait for it
-    try { await act(`comments/${t.id}/reply`, { text: reply.value }, () => { reply.value = ''; }); } finally { delete form.dataset.busy; }
+    try { await act(`comments/${t.id}/reply`, { text: reply.value }, () => { reply.value = ''; setReplyDraft(t.id, ''); }); } finally { delete form.dataset.busy; }
   } }, reply, h('div', { class: 'buttons' },
-    h('button', { type: 'submit' }, 'Reply'),
+    resolved ? null : h('button', { type: 'submit' }, 'Reply'),
     h('button', { type: 'button', class: 'quiet',
-      onclick: () => act(`comments/${t.id}/status`, { status: t.status === 'open' ? 'resolved' : 'open' }) }, t.status === 'open' ? 'Resolve' : 'Reopen'),
+      onclick: () => act(`comments/${t.id}/status`, { status: resolved ? 'open' : 'resolved' },
+        () => { if (!resolved) { reply.value = ''; setReplyDraft(t.id, ''); } }) }, resolved ? 'Reopen' : 'Resolve'),
     t.status === 'resolved' && t.status_by ? h('span', { class: 'muted small' }, `resolved by ${t.status_by}`) : null)));
   return box;
 }
@@ -1778,9 +1804,33 @@ function newBundle(id) {
 // (cited_papers/grounding.json, reread by the server when it changes), for a new
 // HEAD of the source repository (the change bars are against it) and for source
 // files changed on disk
+// the plan sync icon beside the build's info icon (plansync.status, the /live field plan_sync; none
+// without a plan_sync config): turning while a sync runs, a green tick when the last one went through,
+// a warning when it failed; on hover what the last sync changed, or its error
+function drawPlanSync(st) {
+  const el = $('plan-sync');
+  el.hidden = !st;
+  if (!st) return;
+  const lines = (label, list) => (list && list.length ? [`${label}:`, ...list.slice(0, 20).map((t) => '• ' + t)]
+    .concat(list.length > 20 ? [`… and ${list.length - 20} more`] : []) : []);
+  const last = st.finished ? `Last sync ${when(st.finished)}: ` + ((st.changes || []).length ? `${st.changes.length} change${st.changes.length > 1 ? 's' : ''}` : 'nothing to change') : '';
+  const head = { running: 'Syncing with plan tree', ok: 'Plan tree in sync', error: 'Plan tree sync failed', never: 'Plan tree not synced yet' }[st.state] || 'Plan tree';
+  const text = [head, st.state === 'error' && st.error ? st.error : '', last, ...lines('Changed', st.changes), ...lines('Skipped', st.skipped)]
+    .filter(Boolean).join('\n');
+  const key = st.state + text;
+  if (el.dataset.key === key) return;
+  el.dataset.key = key;
+  el.dataset.state = st.state;
+  el.className = 'status-icon ' + st.state;
+  el.innerHTML = st.state === 'ok' ? TICK : st.state === 'error' ? WARNING : SYNCING;
+  el.title = text;
+  el.setAttribute('aria-label', head);
+}
+
 async function pollLive() {
   if (!S.project || !S.manifest || B.reloading) return;
   const live = await api(`/api/p/${S.project}/live`);
+  drawPlanSync(live.plan_sync);
   if (live.bundle !== S.manifest.bundle_id) newBundle(live.bundle);
   else if (groundingMarks && live.grounding !== groundingMarks.stamp) await groundingMarks.load(S.project);
   // HEAD moved (a commit made outside the desk): the change bars are against the new HEAD
