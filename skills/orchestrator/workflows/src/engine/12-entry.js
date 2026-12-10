@@ -63,7 +63,8 @@ async function rootFields(LEVEL, existing) {
   const f = { unit: LEVEL, goal: A.goal, goal_source: 'user', status: 'goal-set', file: placed ? existing.file : A.file, heading: A.heading, after: A.afterNode,
     part_role: LEVEL === 'part' ? undefined : (A.descriptor || {}).part_role, genre: A.genre || d.genre,
     role: LEVEL === 'part' ? d.part_role : LEVEL === 'paragraph' ? d.paragraph_role : undefined,
-    shape: LEVEL === 'paragraph' ? d.shape : undefined, math: A.math || d.math === 'yes' || undefined }
+    shape: LEVEL === 'paragraph' ? d.shape : undefined, math: A.math || d.math === 'yes' || undefined,
+    budget: A.budget == null ? undefined : Number(A.budget) }
   for (const k of Object.keys(f)) if (f[k] === undefined) delete f[k]
   return f
 }

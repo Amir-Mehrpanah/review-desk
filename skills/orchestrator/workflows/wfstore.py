@@ -42,21 +42,31 @@ only by its marker line `% plan: <id>`: the paragraph is the lines after the mar
   wfstore.py source PLANS ID --file F --label L
       Sets the **Source:** line of a plan node the writing loop made (add-unit) once its heading is in the file, so
       the review desk places it by its label. Prints the id; on refusal prints why and exits 1.
-  wfstore.py insert TEXFILE (--after-node ID | --below-marker ID | --after-label L | --end) --line TEXT ...
+  wfstore.py insert TEXFILE (--after-node ID | --below-marker ID | --after-label L | --end) (--line TEXT | --text TEXT | --above TEXT) ...
       Inserts the lines, with one blank line kept before and after them, after the paragraph of ID's marker, after
       the line holding \\label{L} (exactly one), or at the end (the file is created when absent); with --below-marker,
-      directly below ID's marker line (exactly one), which must be bare (followed by a blank line or the file's end). Prints {"ok",
-      "error", "sha256" (of the given lines joined by newlines)}.
-  wfstore.py check FILE --node ID BEFORE AFTER (--bib F ... | --main TEX | --tex-root DIR) [--voice]
+      directly below ID's marker line (exactly one), which must be bare (followed by a blank line or the file's end).
+      --line is a line the engine writes (heading, label, marker); --text a line of a writer's draft, which must be
+      prose only: a % comment or `% plan:` marker line, a heading (\\section, \\subsection, \\paragraph ...) or
+      \\label line, or a line starting "Word count" refuses the whole insert (draft_problem); --above (with
+      --below-marker only) a line put directly above the marker, unless that line is there already (a run-in
+      heading). Prints {"ok", "error", "sha256" (of all the given lines, in order, joined by newlines)}.
+  wfstore.py check FILE --node ID BEFORE AFTER (--bib F ... | --main TEX | --tex-root DIR) [--voice [--genre kappa|thesis|paper]]
+                   [--verbatim-gate SCRIPT [--papers DIR]]
       Compares the paragraph of ID in FILE with the same paragraph in the snapshot BEFORE, copies FILE to AFTER, writes
       the changed sentences in full to AFTER.pairs.json and prints one short line: {"found", "error", "words",
       "sentences", "changed": [{"id", "first"}], "outside_changes", "missing_cites", "new_comments",
-      "removed_comments", "pairs_file", "voice_flags"}. A cite key is known when a .bib of the
+      "removed_comments", "pairs_file", "voice_flags", "verbatim", "verbatim_skipped"}. A cite key is known when a .bib of the
       document holds it: the --bib files, else those the main file TEX declares (\\bibliography{a,b} or
       \\addbibresource{x.bib}, relative to its folder), the main file being, with --tex-root, the one .tex directly in
       DIR that has \\documentclass; a main file not found or a declared .bib missing is found false. With --voice, the paragraph is measured by
-      the voice norms' unit_check.py (--unit paragraph); each FLAG item is one string "metric = value: flag", in
-      voice_flags. A failed measurement is found false with the error.
+      the voice norms' unit_check.py (--unit paragraph, and --genre for a kappa or thesis, whose sizes are the
+      author's reviewed kappa sections; a paper passes none); each FLAG item is one string "metric = value: flag", in
+      voice_flags. A failed measurement is found false with the error. With --verbatim-gate, the paragraph's prose is
+      run through the project's verbatim gate (SCRIPT MAIN.tex [PAPERS_DIR], the matcher of its stop gate, given a
+      main file that inputs only this paragraph; --papers is its PAPERS_DIR, else the gate's own default); each run of
+      words the paragraph shares with a paper is one string in verbatim; a gate that cannot run is found false with
+      the error. Without it verbatim_skipped says the check did not run.
   wfstore.py lock PLANS TEXROOT --nonce N --unit U FILE ...
       Takes the write lock of each FILE (relative to TEXROOT) for the run N: <PLANS>/.locks/<hash of the file's real
       path>.lock, created with O_EXCL, holding {file, nonce, unit, time}. A lock already held by N is kept (a run
@@ -502,8 +512,8 @@ def cmd_source(plans, nid, a):
         return 1
     path = plans / (nid + ".md")
     text = path.read_text(encoding="utf-8") if path.is_file() else ""
-    if "created by the writing loop" not in text:
-        print("%s is not a plan node the writing loop made" % nid)
+    if not text.startswith("---\n"):   # a done node was refused above; any other plan node may be placed
+        print("no plan node %s" % nid)
         return 1
     line = "**Source:** `%s`, label `%s`." % (a["file"], a["label"])
     lines = text.split("\n")
@@ -527,8 +537,8 @@ def cmd_marked(plans, nid):
     if end >= 0 and re.search(r"^place: marker$", text[4:end], re.M):   # placed by its marker already (a bare marker's node)
         print(nid)
         return 0
-    if "created by the writing loop" not in text or end < 0:
-        print("%s is not a plan node the writing loop made" % nid)
+    if end < 0:   # a done node was refused above; any other plan node may be placed
+        print("no plan node %s" % nid)
         return 1
     if not re.search(r"^place:", text[4:end], re.M):
         text = text[:end] + "\nplace: marker" + text[end:]
@@ -545,9 +555,31 @@ def paragraph_end(lines, at):
     return end
 
 
+DRAFT_BAD = ((re.compile(r"^\s*%\s*plan:"), "a `% plan:` marker line"), (re.compile(r"^\s*%"), "a % comment line"),
+             (re.compile(r"^\s*\\(part|chapter|section|subsection|subsubsection|paragraph)\*?\s*[{\[]"), "a heading line"),
+             (re.compile(r"^\s*\\label\{"), "a \\label line"), (re.compile(r"^\s*word count", re.I), 'a "Word count" line'))
+
+
+def draft_problem(lines):
+    """Why the lines of a writer's draft are not prose only, or None; the engine's draftProblem is the same rule."""
+    for l in lines:
+        for pat, what in DRAFT_BAD:
+            if pat.search(l):
+                return "the draft is not prose only: it has %s (`%s`)" % (what, l.strip()[:60])
+    return None
+
+
 def cmd_insert(file, where, items):
     lines = file.read_text(encoding="utf-8").splitlines() if file.is_file() else []
     fail = lambda e: out({"ok": False, "error": e, "sha256": ""}) or 1
+    bad = draft_problem([t for k, t in items if k == "text"])
+    if bad:
+        return fail(bad)
+    above = [t for k, t in items if k == "above"]
+    if above and where[0] != "marker":
+        return fail("--above goes with --below-marker only")
+    given = "\n".join(t for _, t in items)
+    items = [(k, t) for k, t in items if k != "above"]
     if where[0] in ("node", "marker"):
         hits = [i for i, l in enumerate(lines) if marker_of(l) == where[1]]
         if len(hits) != 1:
@@ -569,9 +601,14 @@ def cmd_insert(file, where, items):
     block = [t for _, t in items]
     pre = [""] if where[0] != "marker" and at > 0 and lines[at - 1].strip() and block and block[0].strip() else []
     post = [""] if at < len(lines) and lines[at].strip() and block and block[-1].strip() else []
+    # a run-in heading above a bare marker (at - 1 is the marker's line), kept once
+    mk = at - 1
+    head = [t for t in above if not (mk > 0 and lines[mk - 1].strip() == t.strip())]
+    lines = lines[:mk] + head + lines[mk:] if head else lines
+    at += len(head)
     file.parent.mkdir(parents=True, exist_ok=True)
     write_atomic(file, "\n".join(lines[:at] + pre + block + post + lines[at:]) + "\n")
-    out({"ok": True, "error": "", "sha256": sha("\n".join(block).encode("utf-8"))})
+    out({"ok": True, "error": "", "sha256": sha(given.encode("utf-8"))})
     return 0
 
 
@@ -654,9 +691,11 @@ def bib_keys(files):
     return keys
 
 
-def voice_flags(text):
-    """The FLAG items unit_check.py gives the paragraph, as "metric = value: flag" strings; raises on a failed run."""
-    r = subprocess.run([sys.executable, "-I", str(UNIT_CHECK), "--json", "--unit", "paragraph", "-"], input=text,
+def voice_flags(text, genre=None):
+    """The FLAG items unit_check.py gives the paragraph, as "metric = value: flag" strings; raises on a failed run.
+    A kappa or thesis is measured with --genre (norms.json genre_kappa); a paper, or no genre, with the default norms."""
+    g = ["--genre", genre] if genre in ("kappa", "thesis") else []
+    r = subprocess.run([sys.executable, "-I", str(UNIT_CHECK), "--json", "--unit", "paragraph"] + g + ["-"], input=text,
                        capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError("unit_check.py failed: " + (r.stderr.strip() or r.stdout.strip())[-300:])
@@ -666,6 +705,28 @@ def voice_flags(text):
             for i in json.loads(r.stdout)["items"] if str(i["flag"]).startswith("FLAG")]
 
 
+def verbatim_runs(gate, papers, text):
+    """The runs of >= the gate's minimum words the paragraph shares with the papers, one string each ("N words shared
+    with PAPER: \"words\""). The matcher is the project's verbatim gate script (GATE [MAIN.tex [PAPERS_DIR]], exit 0
+    clean, 2 with hit lines "chapters/F:L: ..."), run on a main file in a temporary folder that inputs only this
+    paragraph; PAPERS empty leaves the gate its own default. Raises RuntimeError when the gate cannot run."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="wf-verbatim-") as tmp:
+        (Path(tmp) / "chapters").mkdir()
+        (Path(tmp) / "chapters" / "paragraph.tex").write_text(text + "\n", encoding="utf-8")
+        (Path(tmp) / "main.tex").write_text("\\input{chapters/paragraph}\n", encoding="utf-8")
+        x = lambda q: os.path.expandvars(os.path.expanduser(q))
+        cmd = [x(gate), str(Path(tmp) / "main.tex")] + ([x(papers)] if papers else [])
+        try:
+            r = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise RuntimeError("the verbatim gate %s did not run: %s" % (gate, e))
+    hits = [re.sub(r"^chapters/paragraph\.tex:[0-9-]+:\s*", "", l) for l in r.stdout.splitlines() if l.startswith("chapters/paragraph.tex:")]
+    if r.returncode == 0 or (r.returncode == 2 and hits):
+        return hits
+    raise RuntimeError("the verbatim gate %s failed (exit %d): %s" % (gate, r.returncode, (r.stderr.strip() or r.stdout.strip())[-300:]))
+
+
 def cmd_check(args):
     file, before, after, nid = Path(args["file"]), Path(args["before"]), Path(args["after"]), args["node"]
     try:
@@ -673,7 +734,7 @@ def cmd_check(args):
     except (OSError, ValueError) as e:
         out({"found": False, "error": "the bibliography could not be read: %s" % e, "words": 0, "sentences": 0, "changed": [],
              "outside_changes": [], "missing_cites": [], "new_comments": [], "removed_comments": [], "pairs_file": "",
-             "voice_flags": []})
+             "voice_flags": [], "verbatim": [], "verbatim_skipped": ""})
         return 0
     new = file.read_text(encoding="utf-8").splitlines()
     old = before.read_text(encoding="utf-8").splitlines() if before.is_file() else []
@@ -684,7 +745,8 @@ def cmd_check(args):
         where = "the previous snapshot " + str(before) if old and not ro else str(file)
         out({"found": False, "error": "the marker `% plan: " + nid + "` is missing or doubled in " + where,
              "words": 0, "sentences": 0, "changed": [], "outside_changes": [], "missing_cites": [],
-             "new_comments": [], "removed_comments": [], "pairs_file": "", "voice_flags": []})
+             "new_comments": [], "removed_comments": [], "pairs_file": "", "voice_flags": [], "verbatim": [],
+             "verbatim_skipped": ""})
         return 0
     old_par = old[ro[0]:ro[1]] if ro else []
     new_par = new[rn[0]:rn[1]]
@@ -716,12 +778,24 @@ def cmd_check(args):
     flags = []
     if args["voice"]:
         try:
-            flags = voice_flags("\n".join(new_par))
+            flags = voice_flags("\n".join(new_par), args["genre"])
         except (RuntimeError, ValueError, KeyError) as e:
             out({"found": False, "error": "the voice check failed: %s" % e, "words": 0, "sentences": 0, "changed": [],
                  "outside_changes": [], "missing_cites": [], "new_comments": [], "removed_comments": [], "pairs_file": "",
-                 "voice_flags": []})
+                 "voice_flags": [], "verbatim": [], "verbatim_skipped": ""})
             return 0
+    # runs the paragraph shares word for word with the included papers, by the project's verbatim gate
+    verbatim, skipped = [], ""
+    if args["verbatim_gate"]:
+        try:
+            verbatim = verbatim_runs(args["verbatim_gate"], args["papers"], prose(new_par))
+        except RuntimeError as e:
+            out({"found": False, "error": str(e), "words": 0, "sentences": 0, "changed": [], "outside_changes": [],
+                 "missing_cites": [], "new_comments": [], "removed_comments": [], "pairs_file": "", "voice_flags": [],
+                 "verbatim": [], "verbatim_skipped": ""})
+            return 0
+    else:
+        skipped = "no --verbatim-gate given: the paragraph was not checked for text shared with the papers"
     after.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(file, after)
     pairs_file = after.with_name(after.name + ".pairs.json")
@@ -730,7 +804,8 @@ def cmd_check(args):
          "changed": [{"id": p["id"], "first": " ".join(p["after"].split()[:5])} for p in pairs],
          "outside_changes": outside[:20], "missing_cites": missing,
          "new_comments": sorted(set(added)), "removed_comments": sorted(set(removed)),
-         "pairs_file": str(pairs_file), "voice_flags": flags})
+         "pairs_file": str(pairs_file), "voice_flags": flags,
+         "verbatim": verbatim, "verbatim_skipped": skipped})
     return 0
 
 
@@ -837,15 +912,18 @@ def main(argv):
         a, pos, _ = options(rest, ("file", "label"))
         return cmd_source(Path(pos[0]), pos[1], a)
     if cmd == "insert":
-        a, pos, seq = options(rest, ("after_node", "below_marker", "after_label"), ("line",), ("end",))
+        a, pos, seq = options(rest, ("after_node", "below_marker", "after_label"), ("line", "text", "above"), ("end",))
         where = (("node", a["after_node"]) if a["after_node"] else ("marker", a["below_marker"]) if a["below_marker"]
                  else ("label", a["after_label"]) if a["after_label"] else ("end", None))
-        return cmd_insert(Path(pos[0]), where, [("line", t) for k, t in seq])
+        return cmd_insert(Path(pos[0]), where, seq)
     if cmd in ("lock", "unlock"):
         a, pos, _ = options(rest, ("nonce", "unit"))
         return (cmd_lock if cmd == "lock" else cmd_unlock)(Path(pos[0]), Path(pos[1]), a, pos[2:])
     if cmd == "check":
-        a, pos, _ = options(rest, ("node", "main", "tex_root"), ("bib",), ("voice",))
+        a, pos, _ = options(rest, ("node", "main", "tex_root", "genre", "verbatim_gate", "papers"), ("bib",), ("voice",))
+        if a["genre"] not in (None, "kappa", "thesis", "paper"):
+            print("check: --genre must be kappa, thesis or paper", file=sys.stderr)
+            return 2
         a["file"], a["before"], a["after"] = pos
         return cmd_check(a)
     print(__doc__, file=sys.stderr)

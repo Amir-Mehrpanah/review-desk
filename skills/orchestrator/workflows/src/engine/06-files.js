@@ -31,10 +31,13 @@ const INSERTED = { type: 'object', required: ['ok', 'error', 'sha256'], properti
 const CREATED = { type: 'object', required: ['results'], properties: { results: { type: 'array', items: { type: 'object', required: ['ok', 'id', 'error'],
   properties: { ok: { type: 'boolean' }, id: { type: 'string' }, error: { type: 'string' } } } } } }
 
-// insert lines into a file (wfstore.py insert), checked by their sha256
-async function insertLines(node, file, at, lines) {
-  const text = lines.join('\n')
-  const cmd = WFSTORE + ' insert ' + shq(TEX + '/' + file) + ' ' + at.map(shq).join(' ') + lines.map(t => ' --line ' + shq(t)).join('')
+// insert lines into a file (wfstore.py insert), checked by their sha256. An item is a string (a line the engine
+// writes: heading, label, marker) or [kind, text]: 'text' a line of a writer's draft, which wfstore.py checks again
+// (draftProblem), 'above' a line to go directly above a bare marker (its run-in heading)
+async function insertLines(node, file, at, items) {
+  const its = items.map(t => typeof t === 'string' ? ['line', t] : t)
+  const text = its.map(([, t]) => t).join('\n')
+  const cmd = WFSTORE + ' insert ' + shq(TEX + '/' + file) + ' ' + at.map(shq).join(' ') + its.map(([k, t]) => ' --' + k + ' ' + shq(t)).join('')
   const r = await call('Run this one command and do nothing else:\n\n    ' + cmd + '\n\nIt prints one JSON object; return its fields ok, error and sha256 exactly as printed.',
     { label: 'place ' + node.id, phase: 'Write', model: 'haiku', effort: 'low', schema: INSERTED,
       dry: () => ({ ok: true, error: '', sha256: sha256(utf8(text)) }) })
@@ -94,7 +97,7 @@ function dryIds(parentId, kids) {
 async function scaffold(node) {
   const all = node.children || []
   const kids = all.filter(c => !isDone(c)), kept = all.filter(isDone)
-  log('scaffold ' + node.id + ': ' + kids.map(c => c.unit + ' ' + (c.heading || c.goal)).join(' | '))
+  log('scaffold ' + node.id + ': ' + kids.map(c => c.unit + ' ' + (c.unit !== 'paragraph' && c.heading || c.goal)).join(' | '))
   const res = await createNodes('add units ' + node.id, kids.map(c => addUnitCmd(node.id, c, null)), dryIds(node.id, kids))
   const made = []
   kids.forEach((c, k) => { if (res[k].ok) { c.id = res[k].id; made.push(c) } })
@@ -134,9 +137,13 @@ function anchorOf(node) {
 // marker is there already, bare, gets only the draft, directly below its marker. Returns an error text, or null.
 async function placeDraft(node, draft) {
   if (isDone(node)) return 'plan status done'
+  const bad = draftProblem(draft)
+  if (bad) return bad
   await lockFiles([node.file], node.id)
+  const text = draft.split('\n').map(t => ['text', t])
+  const head = runIn(node)
   if (node.bare) {
-    const ins = await insertLines(node, node.file, ['--below-marker', node.id], draft.split('\n'))
+    const ins = await insertLines(node, node.file, ['--below-marker', node.id], (head ? [['above', head]] : []).concat(text))
     if (ins.error) return ins.error
     node.place = { file: node.file }
     delete node.bare
@@ -150,13 +157,31 @@ async function placeDraft(node, draft) {
     a.label = a.label || labelOf(a)
     lines.push(headingOf(a) + '{' + a.heading + '}', '\\label{' + a.label + '}', '')
   }
-  lines.push(marker(node), ...draft.split('\n'))
+  if (head) lines.push(head)
+  lines.push(marker(node), ...text)
   const ins = await insertLines(node, node.file, at, lines)
   if (ins.error) return ins.error
   node.place = { file: node.file }
   for (const a of chain) a.heading_placed = true
   await markPlaced(node, chain)
   return null
+}
+
+// A draft is the paragraph's prose only: the engine writes every heading, label and marker line, and the writer's
+// report is a field of its own. The same rule as wfstore.py's draft_problem, checked again there on insert.
+const DRAFT_BAD = [[/^\s*%\s*plan:/, 'a `% plan:` marker line'], [/^\s*%/, 'a % comment line'],
+  [/^\s*\\(part|chapter|section|subsection|subsubsection|paragraph)\*?\s*[{[]/, 'a heading line'], [/^\s*\\label\{/, 'a \\label line'],
+  [/^\s*word count/i, 'a "Word count" line']]
+function draftProblem(draft) {
+  for (const l of String(draft).split('\n')) for (const [re, what] of DRAFT_BAD) if (re.test(l)) return 'the draft is not prose only: it has ' + what + ' (`' + l.trim().slice(0, 60) + '`)'
+  return null
+}
+// P:S-14: a paragraph's run-in heading is written only when its section or subsection has more than one paragraph
+// and the paragraph has a heading (an untitled opener, P:S-15, or a continuation has none); one paragraph alone has none
+function runIn(node) {
+  const p = parentOf.get(node.id)
+  const paras = p ? liveChildren(p).filter(c => c.unit === 'paragraph') : []
+  return paras.length > 1 && node.heading ? '\\paragraph{' + node.heading + '}' : null
 }
 
 // the plan nodes now name what is in the file: a heading's label as its Source, the paragraph `place: marker` (kept
@@ -170,7 +195,7 @@ async function markPlaced(node, chain) {
 }
 
 const CHECKS = { type: 'object', required: ['found', 'error', 'words', 'sentences', 'changed', 'outside_changes', 'missing_cites', 'new_comments', 'removed_comments', 'pairs_file',
-  'voice_flags'],
+  'voice_flags', 'verbatim', 'verbatim_skipped'],
   properties: {
     found: { type: 'boolean' }, error: { type: 'string' }, words: { type: 'integer' }, sentences: { type: 'integer' },
     changed: { type: 'array', items: { type: 'object', required: ['id', 'first'], properties: { id: { type: 'string' }, first: { type: 'string' } } } },
@@ -178,6 +203,7 @@ const CHECKS = { type: 'object', required: ['found', 'error', 'words', 'sentence
     new_comments: { type: 'array', items: { type: 'string' } }, removed_comments: { type: 'array', items: { type: 'string' } },
     pairs_file: { type: 'string' },
     voice_flags: { type: 'array', items: { type: 'string' } },
+    verbatim: { type: 'array', items: { type: 'string' } }, verbatim_skipped: { type: 'string' },
   } }
 const UNASKED = { type: 'object', required: ['unasked'], properties: { unasked: { type: 'array', items: { type: 'string' } } } }
 
@@ -188,22 +214,33 @@ async function snapshot(node, tag) {
 }
 
 // The diff, cite, comment and word checks are wfstore.py's, and so is the voice measurement (unit_check.py on the
-// paragraph, unless args.voice is false); a model
+// paragraph with the run's genre, unless args.voice is false); a model
 // only judges, when the text is frozen, which changed sentences no request or item asked for. It reads the sentence
 // pairs from the file the check wrote.
+// the voice norms of the unit's genre: unit_check.py --genre kappa|thesis; a paper is measured by the default norms
+const voiceGenre = node => ['kappa', 'thesis'].includes(genreOf(node)) ? ' --genre ' + genreOf(node) : ''
+// the verbatim check: the project's verbatim gate (args.verbatimGate, a script SCRIPT MAIN.tex [PAPERS_DIR]) on the
+// paragraph, with args.papers as its papers folder, else the gate's own default; without a gate it is skipped and
+// the run report says so once
+const projectPath = p => /^[/~$]/.test(p) ? p : ROOT + '/' + p
+const verbatimArgs = () => A.verbatimGate ? ' --verbatim-gate ' + shq(projectPath(A.verbatimGate)) + (A.papers ? ' --papers ' + shq(projectPath(A.papers)) : '') : ''
+let verbatimSkipNoted = false
 async function mechanical(node, before, after, asked) {
   const snap = t => SNAP + '/' + node.id + '.' + t + '.tex'
   // the document's bibliography: args.bib, else the .bib files its main file declares (args.main, else the one .tex
   // with \documentclass directly in the LaTeX root), never every .bib under the root
   const bib = A.bib && A.bib.length ? A.bib.map(b => ' --bib ' + shq(b)).join('') : A.main ? ' --main ' + shq(TEX + '/' + A.main) : ' --tex-root ' + shq(TEX)
   const r = await call('Run this command and do nothing else:\n\n    ' + WFSTORE + ' check ' + shq(TEX + '/' + node.file) + ' --node ' + shq(node.id) + ' ' + snap(before) + ' ' + snap(after) + bib +
-    (VOICE ? ' --voice' : '') +
+    (VOICE ? ' --voice' + voiceGenre(node) : '') + verbatimArgs() +
     '\n\nIt prints one JSON object; return its fields.',
     { label: 'checks ' + node.id, phase: 'Check', model: 'haiku', effort: 'low', schema: CHECKS,
       dry: () => ({ found: true, error: '', words: 120, sentences: 4, changed: [{ id: 'c1', first: 'dry sentence' }], outside_changes: [], missing_cites: [], new_comments: [],
         removed_comments: A.dryFrozenSlip && after === 'r2' ? ['% CHECK(user) keep'] : [], pairs_file: snap(after) + '.pairs.json',
-        voice_flags: VOICE && A.dryVoiceFlag && after === 'r1' ? [A.dryVoiceFlag] : [] }) })
+        voice_flags: VOICE && A.dryVoiceFlag && after === 'r1' ? [A.dryVoiceFlag] : [],
+        verbatim: A.verbatimGate && A.dryVerbatim && after === 'r1' ? [A.dryVerbatim] : [],
+        verbatim_skipped: A.verbatimGate ? '' : 'no --verbatim-gate given: the paragraph was not checked for text shared with the papers' }) })
   if (!r.found) return { failed: r.error || 'the check could not find the paragraph' }
+  if (r.verbatim_skipped && !verbatimSkipNoted) { verbatimSkipNoted = true; notes.push('verbatim check skipped (no args.verbatimGate): ' + r.verbatim_skipped) }
   let unasked = []
   if (asked && r.changed.length) {
     const j = await call('Read the JSON file ' + r.pairs_file + ' (run `cat` on it). It lists the sentences of one paragraph that changed in the last ' +
@@ -215,5 +252,5 @@ async function mechanical(node, before, after, asked) {
     unasked = r.changed.filter(c => j.unasked.includes(c.id))
   }
   return { words: r.words, sentences: r.sentences, changed_sentences: r.changed.map(c => c.first), outside_changes: r.outside_changes, missing_cites: r.missing_cites,
-    new_comments: r.new_comments, removed_comments: r.removed_comments, voice_flags: r.voice_flags, unasked, beforeFile: snap(before) }
+    new_comments: r.new_comments, removed_comments: r.removed_comments, voice_flags: r.voice_flags, verbatim: r.verbatim || [], unasked, beforeFile: snap(before) }
 }

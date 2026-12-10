@@ -1,9 +1,14 @@
 // ---------------------------------------------------------------- the paragraph loop (draft or revise)
 
-const WRITER_OUT = { type: 'object', required: ['requests', 'words_before', 'words_after'], properties: {
+// the writer's output keeps the prose (draft, round 1 of a new paragraph) apart from everything it reports (report);
+// only draft reaches placeDraft, which refuses a draft that is not prose only (draftProblem)
+const WRITER_OUT = { type: 'object', required: ['requests', 'words_before', 'words_after', 'report'], properties: {
   requests: { type: 'array', items: { type: 'object', required: ['item', 'resolution'], properties: { item: { type: 'string' }, resolution: { type: 'string' } } } },
   words_before: { type: 'integer' }, words_after: { type: 'integer' }, parked: { type: 'array', items: { type: 'string' } },
-  draft: { type: 'string', description: 'round 1 of a new paragraph only: the whole paragraph as LaTeX, without a marker line' } } }
+  report: { type: 'string', description: 'everything you report and nothing of the paragraph: the word count against the budget, a fact or point ' +
+    'outside the brief you need, with the reason (for the parent to decide), a goal that cannot be met in the length; "" when there is nothing' },
+  draft: { type: 'string', description: 'round 1 of a new paragraph only: the paragraph\'s prose as LaTeX and nothing else, one sentence per line: ' +
+    'no marker line, no \\paragraph or other heading, no \\label line, no % comment, no word count or note' } } }
 const FILTER_OUT = { type: 'object', required: ['outcomes'], properties: { outcomes: { type: 'array', items: { type: 'object', required: ['index', 'outcome'],
   properties: { index: { type: 'integer' }, outcome: { enum: ['apply', 'dropped', 'parked', 'for-user'] }, reason: { type: 'string' }, fix: { type: 'string' } } } } } }
 const READ_OUT = { type: 'object', required: ['answers'], properties: { answers: { type: 'array', items: { type: 'object', required: ['question', 'answer'],
@@ -35,6 +40,7 @@ async function paragraphLoop(node, task) {
   let items = task.items || []
   let tag = pending ? 'none' : 'r' + L.rounds       // 'none': no snapshot, the paragraph is not in the file yet
   let blindDone = 0, status = 'cap'
+  const reports = []             // the writer's reports of this loop, for the run report
   if (!pending) await snapshot(node, tag)
   for (let round = first; round < first + maxRounds; round++) {
     L.rounds = round
@@ -48,25 +54,30 @@ async function paragraphLoop(node, task) {
     const wout = await role('writer', wi, [
       ['Paragraph', node.id + (newDraft ? ', for ' + node.file + ': it is not in the file yet, the engine places your draft there' : ', in ' + where(node))],
       ['Goal of the paragraph', field(node, 'goal')],
+      ...briefOf(node),
+      ['Run-in heading (the engine writes it above the marker line; never write it yourself)', runIn(node) || (newDraft ? 'none' : null)],
       ['Chosen angle', angleText(node)],
       ...context(node),
       ['Sentence plan (role, topic, stress, goal), in order', sentencePlan(node, ['role', 'topic', 'stress', 'goal'])],
       ['User requests, verbatim', round === first ? task.requests : null],
       ['User terms to keep verbatim', task.terms], ['Tokens the user removed, not to be re-added', task.removed],
       ['User-written sentences', task.userSentences], ['User decisions already made', task.decisions],
-      ['Round', newDraft ? 'first draft of a new paragraph: return the whole paragraph as LaTeX in the field draft (one paragraph, no blank line, no marker line); edit no file' : 'round ' + round],
+      ['Round', newDraft ? 'first draft of a new paragraph: return the paragraph\'s prose as LaTeX in the field draft (one paragraph, no blank line); the engine writes ' +
+        'the run-in heading and the marker line above it, so the draft has no heading, \\label, marker or other % line, and no word count: those go in report; edit no file' : 'round ' + round],
       ['Items to apply, nothing else', items.length ? items.map(e => (e.id ? e.id + ': ' : '') + e.text + (e.fix ? ' (fix: ' + e.fix + ')' : '')) : null],
       ['Settled in the ledger, not to be undone', round > 1 ? settled : null],
       ['Scope', newDraft ? 'Write only this paragraph; no file is edited in this round. Do not compile or commit.'
         : 'Edit only this paragraph in ' + node.file + '. No other paragraph, no other file. Do not compile or commit.'],
-    ], newDraft ? 'Return the draft, one line per request or item with how it was resolved, the word counts before and after, and anything you parked for a neighbour.'
-      : 'Edit the file in place, then return one line per request or item with how it was resolved, the word counts before and after, and anything you parked for a neighbour.',
+    ], newDraft ? 'Return the draft (prose only), one line per request or item with how it was resolved, the word counts before and after, anything you parked for a neighbour, and in report everything else you have to say.'
+      : 'Edit the file in place (the paragraph\'s prose only: leave its marker line and the heading above it as they are), then return one line per request or item with how it was resolved, the word counts before and after, anything you parked for a neighbour, and in report everything else you have to say.',
     { label: 'writer ' + node.id + ' r' + round, phase: 'Write', schema: WRITER_OUT,
-      dry: p => { if (/frozen sentence changed/.test(p) && /restored verbatim: % CHECK/.test(p)) log('writer told to restore ' + node.id); return Object.assign({ requests: [], words_before: 0, words_after: 120 }, newDraft ? { draft: 'Dry draft of ' + node.id + '.' } : {}) } })
+      dry: p => { if (/frozen sentence changed/.test(p) && /restored verbatim: % CHECK/.test(p)) log('writer told to restore ' + node.id); return Object.assign({ requests: [], words_before: 0, words_after: 120, report: '' }, newDraft ? { draft: (A.dryDrafts || {})[node.id] || 'Dry draft of ' + node.id + '.' } : {}) } })
+    if (wout.report) reports.push('r' + round + ': ' + wout.report)
     node.status = 'written'
     if (newDraft) {
-      // the draft enters the file now, with its marker line; the checks below read it there
-      const draft = String(wout.draft || '').split('\n').filter(l => !/^\s*%\s*plan:/.test(l)).join('\n').trim()
+      // the draft enters the file now, with its marker line; the checks below read it there. Nothing is stripped from
+      // it: a draft that is not prose only is refused by placeDraft
+      const draft = String(wout.draft || '').trim()
       const why = !draft ? 'the writer returned no draft' : /\n\s*\n/.test(draft) ? 'the draft has a blank line, it is more than one paragraph' : await placeDraft(node, draft)
       if (why) {
         status = 'check-failed'
@@ -101,7 +112,7 @@ async function paragraphLoop(node, task) {
         : brief_spec(desc('critic', s, node, extra))
       const ci = await relay(spec, node.id, 'critic ' + s + ' ' + node.id, 'Check')
       const r = await role('critic', ci, [
-        ['Paragraph', node.id + ', in ' + where(node)], ['Goal of the paragraph', field(node, 'goal')], ...context(node),
+        ['Paragraph', node.id + ', in ' + where(node)], ['Goal of the paragraph', field(node, 'goal')], ...briefOf(node), ...context(node),
         ['Sentence plan (give the id as target when an item concerns one planned sentence)', sentencePlan(node, ['id', 'role', 'topic', 'stress'])],
         ['User-written sentences', task.userSentences], ['User decisions already made', task.decisions],
         ['Ledger', round > 1 ? ledger : null],
@@ -132,6 +143,8 @@ async function paragraphLoop(node, task) {
     // the voice norms are binding and measured by code: each flag goes to the writer, a user-written sentence's too
     const ownWords = task.userSentences && task.userSentences.length
       ? '; on a user-written sentence keep the user\'s words and meet the limit by the smallest change (split the sentence, move a clause)' : ''
+    // a run of words shared with an included paper is text the document may not reuse: the writer rewords it
+    for (const v of mech.verbatim) forced.push({ source: 'checks', severity: 'BLOCKING', text: 'verbatim text from an included paper, reword it in your own words: ' + v })
     for (const f of mech.voice_flags) forced.push({ source: 'voice-check', severity: 'BLOCKING', text: 'voice norm crossed, bring it within the norm: ' + f + ownWords })
     // per-sentence checks, only when a sentence keeps failing after round one
     if (round > 1) {
@@ -171,13 +184,14 @@ async function paragraphLoop(node, task) {
   L.deliveries = L.deliveries.concat(deliveries.filter(d => d.node === node.id).map(d => ({ label: d.label, request: d.request, hash: d.hash })))
   // one revision record per loop (docs/store.md)
   addRevision(node.id, { mode, from: first, to: L.rounds, status: node.status, open: L.open, requests: task.requests || [] })
-  return { id: node.id, status: node.status, rounds: L.rounds, from: first, open: L.open }
+  return Object.assign({ id: node.id, status: node.status, rounds: L.rounds, from: first, open: L.open }, reports.length ? { writer_report: reports } : {})
 }
 
-// a new ledger entry, numbered after the file's L1..L<base> and this run's
+// a new ledger entry, numbered after the file's L1..L<base> and this run's; target: the child or sentence it names
+// (a unit check routes an item to the paragraph by it)
 function record(id, item, round, outcome, reason) {
   const L = ledgerOf(id)
-  const e = { id: 'L' + (ledgerBase(id) + L.entries.length + 1), round, source: item.source, severity: item.severity, sentence: item.sentence, text: item.text, outcome, reason, fix: item.fix }
+  const e = { id: 'L' + (ledgerBase(id) + L.entries.length + 1), round, source: item.source, severity: item.severity, sentence: item.sentence, target: item.target, text: item.text, outcome, reason, fix: item.fix }
   L.entries.push(e)
   return e
 }

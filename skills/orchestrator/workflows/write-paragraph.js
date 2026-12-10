@@ -40,6 +40,7 @@ if (!Number.isInteger(MAX_ROUNDS) || MAX_ROUNDS < 1) throw new Error('args.maxRo
 // the units that pause for an angle choice; default document, part, section and paragraph
 const ASK = A.askAngles || ['document', 'part', 'section', 'paragraph']
 const VOICE = A.voice !== false
+if (A.papers && !A.verbatimGate) throw new Error('args.papers is the papers folder of the verbatim gate: give args.verbatimGate (the gate script) with it')
 const CHILD_UNIT = { document: 'part', part: 'section', section: 'paragraph', paragraph: 'sentence' }
 // a section may nest: one at nesting depth d (1 under a part or document, 2 under a section) decomposes into sections
 // while d < args.sectionLevels (default 2: section, then subsection), else into paragraphs; 1 = sections of paragraphs
@@ -383,11 +384,12 @@ function partRoleOf(node) {
   return r ? r.part_role : undefined
 }
 
+// a node's genre (paper, thesis, kappa): its own, else its document context's, else args.genre
+const genreOf = node => node.genre || ctxOf(node).genre || A.genre
 const noPartRole = new Set()
 function desc(actor, step, node, extra) {
   const d = { actor, step, unit: node.unit }
   if (actor === 'blind-reader') return d                 // the reader's descriptor never carries more
-  const ctx = ctxOf(node)
   const anc = ancestors(node)
   const parent = anc[anc.length - 1]
   if (node.unit !== 'document') d.position = positionOf(node)
@@ -399,7 +401,7 @@ function desc(actor, step, node, extra) {
   }
   if (node.unit === 'paragraph') { d.paragraph_role = node.role; d.shape = node.shape }
   if (node.unit === 'sentence') { d.sentence_role = node.role; d.paragraph_role = parent && parent.role; d.shape = parent && parent.shape }
-  d.genre = node.genre || ctx.genre || A.genre
+  d.genre = genreOf(node)
   if (node.math || anc.some(n => n.math && n.unit === 'paragraph')) d.math = 'yes'
   return Object.assign(d, extra || {})
 }
@@ -883,10 +885,13 @@ const INSERTED = { type: 'object', required: ['ok', 'error', 'sha256'], properti
 const CREATED = { type: 'object', required: ['results'], properties: { results: { type: 'array', items: { type: 'object', required: ['ok', 'id', 'error'],
   properties: { ok: { type: 'boolean' }, id: { type: 'string' }, error: { type: 'string' } } } } } }
 
-// insert lines into a file (wfstore.py insert), checked by their sha256
-async function insertLines(node, file, at, lines) {
-  const text = lines.join('\n')
-  const cmd = WFSTORE + ' insert ' + shq(TEX + '/' + file) + ' ' + at.map(shq).join(' ') + lines.map(t => ' --line ' + shq(t)).join('')
+// insert lines into a file (wfstore.py insert), checked by their sha256. An item is a string (a line the engine
+// writes: heading, label, marker) or [kind, text]: 'text' a line of a writer's draft, which wfstore.py checks again
+// (draftProblem), 'above' a line to go directly above a bare marker (its run-in heading)
+async function insertLines(node, file, at, items) {
+  const its = items.map(t => typeof t === 'string' ? ['line', t] : t)
+  const text = its.map(([, t]) => t).join('\n')
+  const cmd = WFSTORE + ' insert ' + shq(TEX + '/' + file) + ' ' + at.map(shq).join(' ') + its.map(([k, t]) => ' --' + k + ' ' + shq(t)).join('')
   const r = await call('Run this one command and do nothing else:\n\n    ' + cmd + '\n\nIt prints one JSON object; return its fields ok, error and sha256 exactly as printed.',
     { label: 'place ' + node.id, phase: 'Write', model: 'haiku', effort: 'low', schema: INSERTED,
       dry: () => ({ ok: true, error: '', sha256: sha256(utf8(text)) }) })
@@ -946,7 +951,7 @@ function dryIds(parentId, kids) {
 async function scaffold(node) {
   const all = node.children || []
   const kids = all.filter(c => !isDone(c)), kept = all.filter(isDone)
-  log('scaffold ' + node.id + ': ' + kids.map(c => c.unit + ' ' + (c.heading || c.goal)).join(' | '))
+  log('scaffold ' + node.id + ': ' + kids.map(c => c.unit + ' ' + (c.unit !== 'paragraph' && c.heading || c.goal)).join(' | '))
   const res = await createNodes('add units ' + node.id, kids.map(c => addUnitCmd(node.id, c, null)), dryIds(node.id, kids))
   const made = []
   kids.forEach((c, k) => { if (res[k].ok) { c.id = res[k].id; made.push(c) } })
@@ -986,9 +991,13 @@ function anchorOf(node) {
 // marker is there already, bare, gets only the draft, directly below its marker. Returns an error text, or null.
 async function placeDraft(node, draft) {
   if (isDone(node)) return 'plan status done'
+  const bad = draftProblem(draft)
+  if (bad) return bad
   await lockFiles([node.file], node.id)
+  const text = draft.split('\n').map(t => ['text', t])
+  const head = runIn(node)
   if (node.bare) {
-    const ins = await insertLines(node, node.file, ['--below-marker', node.id], draft.split('\n'))
+    const ins = await insertLines(node, node.file, ['--below-marker', node.id], (head ? [['above', head]] : []).concat(text))
     if (ins.error) return ins.error
     node.place = { file: node.file }
     delete node.bare
@@ -1002,13 +1011,31 @@ async function placeDraft(node, draft) {
     a.label = a.label || labelOf(a)
     lines.push(headingOf(a) + '{' + a.heading + '}', '\\label{' + a.label + '}', '')
   }
-  lines.push(marker(node), ...draft.split('\n'))
+  if (head) lines.push(head)
+  lines.push(marker(node), ...text)
   const ins = await insertLines(node, node.file, at, lines)
   if (ins.error) return ins.error
   node.place = { file: node.file }
   for (const a of chain) a.heading_placed = true
   await markPlaced(node, chain)
   return null
+}
+
+// A draft is the paragraph's prose only: the engine writes every heading, label and marker line, and the writer's
+// report is a field of its own. The same rule as wfstore.py's draft_problem, checked again there on insert.
+const DRAFT_BAD = [[/^\s*%\s*plan:/, 'a `% plan:` marker line'], [/^\s*%/, 'a % comment line'],
+  [/^\s*\\(part|chapter|section|subsection|subsubsection|paragraph)\*?\s*[{[]/, 'a heading line'], [/^\s*\\label\{/, 'a \\label line'],
+  [/^\s*word count/i, 'a "Word count" line']]
+function draftProblem(draft) {
+  for (const l of String(draft).split('\n')) for (const [re, what] of DRAFT_BAD) if (re.test(l)) return 'the draft is not prose only: it has ' + what + ' (`' + l.trim().slice(0, 60) + '`)'
+  return null
+}
+// P:S-14: a paragraph's run-in heading is written only when its section or subsection has more than one paragraph
+// and the paragraph has a heading (an untitled opener, P:S-15, or a continuation has none); one paragraph alone has none
+function runIn(node) {
+  const p = parentOf.get(node.id)
+  const paras = p ? liveChildren(p).filter(c => c.unit === 'paragraph') : []
+  return paras.length > 1 && node.heading ? '\\paragraph{' + node.heading + '}' : null
 }
 
 // the plan nodes now name what is in the file: a heading's label as its Source, the paragraph `place: marker` (kept
@@ -1022,7 +1049,7 @@ async function markPlaced(node, chain) {
 }
 
 const CHECKS = { type: 'object', required: ['found', 'error', 'words', 'sentences', 'changed', 'outside_changes', 'missing_cites', 'new_comments', 'removed_comments', 'pairs_file',
-  'voice_flags'],
+  'voice_flags', 'verbatim', 'verbatim_skipped'],
   properties: {
     found: { type: 'boolean' }, error: { type: 'string' }, words: { type: 'integer' }, sentences: { type: 'integer' },
     changed: { type: 'array', items: { type: 'object', required: ['id', 'first'], properties: { id: { type: 'string' }, first: { type: 'string' } } } },
@@ -1030,6 +1057,7 @@ const CHECKS = { type: 'object', required: ['found', 'error', 'words', 'sentence
     new_comments: { type: 'array', items: { type: 'string' } }, removed_comments: { type: 'array', items: { type: 'string' } },
     pairs_file: { type: 'string' },
     voice_flags: { type: 'array', items: { type: 'string' } },
+    verbatim: { type: 'array', items: { type: 'string' } }, verbatim_skipped: { type: 'string' },
   } }
 const UNASKED = { type: 'object', required: ['unasked'], properties: { unasked: { type: 'array', items: { type: 'string' } } } }
 
@@ -1040,22 +1068,33 @@ async function snapshot(node, tag) {
 }
 
 // The diff, cite, comment and word checks are wfstore.py's, and so is the voice measurement (unit_check.py on the
-// paragraph, unless args.voice is false); a model
+// paragraph with the run's genre, unless args.voice is false); a model
 // only judges, when the text is frozen, which changed sentences no request or item asked for. It reads the sentence
 // pairs from the file the check wrote.
+// the voice norms of the unit's genre: unit_check.py --genre kappa|thesis; a paper is measured by the default norms
+const voiceGenre = node => ['kappa', 'thesis'].includes(genreOf(node)) ? ' --genre ' + genreOf(node) : ''
+// the verbatim check: the project's verbatim gate (args.verbatimGate, a script SCRIPT MAIN.tex [PAPERS_DIR]) on the
+// paragraph, with args.papers as its papers folder, else the gate's own default; without a gate it is skipped and
+// the run report says so once
+const projectPath = p => /^[/~$]/.test(p) ? p : ROOT + '/' + p
+const verbatimArgs = () => A.verbatimGate ? ' --verbatim-gate ' + shq(projectPath(A.verbatimGate)) + (A.papers ? ' --papers ' + shq(projectPath(A.papers)) : '') : ''
+let verbatimSkipNoted = false
 async function mechanical(node, before, after, asked) {
   const snap = t => SNAP + '/' + node.id + '.' + t + '.tex'
   // the document's bibliography: args.bib, else the .bib files its main file declares (args.main, else the one .tex
   // with \documentclass directly in the LaTeX root), never every .bib under the root
   const bib = A.bib && A.bib.length ? A.bib.map(b => ' --bib ' + shq(b)).join('') : A.main ? ' --main ' + shq(TEX + '/' + A.main) : ' --tex-root ' + shq(TEX)
   const r = await call('Run this command and do nothing else:\n\n    ' + WFSTORE + ' check ' + shq(TEX + '/' + node.file) + ' --node ' + shq(node.id) + ' ' + snap(before) + ' ' + snap(after) + bib +
-    (VOICE ? ' --voice' : '') +
+    (VOICE ? ' --voice' + voiceGenre(node) : '') + verbatimArgs() +
     '\n\nIt prints one JSON object; return its fields.',
     { label: 'checks ' + node.id, phase: 'Check', model: 'haiku', effort: 'low', schema: CHECKS,
       dry: () => ({ found: true, error: '', words: 120, sentences: 4, changed: [{ id: 'c1', first: 'dry sentence' }], outside_changes: [], missing_cites: [], new_comments: [],
         removed_comments: A.dryFrozenSlip && after === 'r2' ? ['% CHECK(user) keep'] : [], pairs_file: snap(after) + '.pairs.json',
-        voice_flags: VOICE && A.dryVoiceFlag && after === 'r1' ? [A.dryVoiceFlag] : [] }) })
+        voice_flags: VOICE && A.dryVoiceFlag && after === 'r1' ? [A.dryVoiceFlag] : [],
+        verbatim: A.verbatimGate && A.dryVerbatim && after === 'r1' ? [A.dryVerbatim] : [],
+        verbatim_skipped: A.verbatimGate ? '' : 'no --verbatim-gate given: the paragraph was not checked for text shared with the papers' }) })
   if (!r.found) return { failed: r.error || 'the check could not find the paragraph' }
+  if (r.verbatim_skipped && !verbatimSkipNoted) { verbatimSkipNoted = true; notes.push('verbatim check skipped (no args.verbatimGate): ' + r.verbatim_skipped) }
   let unasked = []
   if (asked && r.changed.length) {
     const j = await call('Read the JSON file ' + r.pairs_file + ' (run `cat` on it). It lists the sentences of one paragraph that changed in the last ' +
@@ -1067,7 +1106,7 @@ async function mechanical(node, before, after, asked) {
     unasked = r.changed.filter(c => j.unasked.includes(c.id))
   }
   return { words: r.words, sentences: r.sentences, changed_sentences: r.changed.map(c => c.first), outside_changes: r.outside_changes, missing_cites: r.missing_cites,
-    new_comments: r.new_comments, removed_comments: r.removed_comments, voice_flags: r.voice_flags, unasked, beforeFile: snap(before) }
+    new_comments: r.new_comments, removed_comments: r.removed_comments, voice_flags: r.voice_flags, verbatim: r.verbatim || [], unasked, beforeFile: snap(before) }
 }
 
 // ---------------------------------------------------------------- review page: post angles, read choices
@@ -1252,6 +1291,25 @@ async function proposeAngles(node, variant) {
   node.status = 'angles-proposed'
 }
 
+// the goal-tree schema's brief fields of a child (academic-writing planner/goal-tree.schema.json)
+const BRIEF_PROPS = {
+  carries: { type: 'string', description: 'which part of the parent\'s goal this child carries (P:G-12)' },
+  budget: { type: 'integer', minimum: 1, description: 'word budget; the children\'s budgets add up to the parent\'s (P:S-17)' },
+  facts: { type: 'array', description: 'the facts this child may use, each with its source (P:G-11); a fact not listed is not the child\'s to use',
+    items: { type: 'object', required: ['fact', 'source'], properties: { fact: STR, source: { type: 'string', description: 'a citation key, an included paper or a node id' } } } },
+  exclude: { type: 'array', description: 'points this child must not make, each with its home (P:G-11)',
+    items: { type: 'object', required: ['point', 'home'], properties: { point: STR, home: { type: 'string', description: 'id of the node that makes the point in full' } } } },
+}
+// the brief a node got from its parent, for its writer and critics: the parent's goal and the node's brief fields
+function briefOf(node, extra) {
+  const p = parentOf.get(node.id)
+  return [
+    ['Goal of the parent ' + (p ? p.unit + ' ' + p.id : ''), p ? field(p, 'goal') : null],
+    ['Brief from the parent (carries: the part of the parent\'s goal it carries; budget: words; facts: the only facts it may use, with sources; ' +
+      'exclude: points it must not make, with their homes' + (extra ? '; ' + extra : '') + ')', fields(node, ['carries', 'budget', 'facts', 'exclude'])],
+  ]
+}
+
 function childSchema(unit, dims) {
   const roleDim = { part: 'part_role', paragraph: 'paragraph_role', sentence: 'sentence_role' }[unit]
   const props = {
@@ -1263,6 +1321,14 @@ function childSchema(unit, dims) {
   if (roleDim) { props.role = { enum: dims[roleDim] }; req.push('role') }
   if (unit === 'paragraph') { props.shape = { enum: dims.shape }; req.push('shape') }
   if (unit === 'part' || unit === 'section') { props.heading = { type: 'string' }; req.push('heading') }
+  // the brief a parent gives each child (planner/consult.md, P:G-11, P:G-12, P:S-17): the goal-tree schema's fields
+  if (unit !== 'sentence') {
+    Object.assign(props, BRIEF_PROPS)
+    req.push('carries', 'budget', 'facts', 'exclude')
+  }
+  if (unit === 'paragraph') props.heading = { type: 'string', description: 'the paragraph\'s run-in \\paragraph{} heading, as its text only, ' +
+    'no LaTeX command; the engine places it above the paragraph. Required on every paragraph but the first when this unit has more than ' +
+    'one; leave it out on the untitled opener and on the one paragraph of a subsection (P:S-14)' }
   if (unit === 'part') { props.file = { type: 'string', description: 'LaTeX file of this part, relative to the project root' }; req.push('file') }
   if (unit === 'section') props.file = { type: 'string', description: 'only when this section gets its own file' }
   if (unit === 'sentence') { props.topic = { type: 'string' }; props.stress = { type: 'string' }; req.push('topic', 'stress') }
@@ -1315,12 +1381,17 @@ async function decompose(node) {
       ['Goal', field(node, 'goal')], ['Chosen angle' + (node.angle && node.angle.chosen === 'user' ? ' (the user\'s words)' : ''), angleText(node) || 'none: decompose from the goal'],
       ...context(node),
       ['Children this call returns', childKind(node)],
+      ['Word budget of this ' + levelOf(node) + ' (the children\'s budgets add up to it)', field(node, 'budget')],
+      ['Facts this ' + levelOf(node) + ' may use (give each child its share)', field(node, 'facts')],
+      ['Points this ' + levelOf(node) + ' must not make (no child makes them either)', field(node, 'exclude')],
       ['Children already written, kept as they are (do not return them; the new children follow them)', kept.length ? kept.map(c => ({ id: c.id, goal: field(c, 'goal') })) : null],
       ['Problems with the previous decomposition', feedback],
     ], 'Return the ' + (unit === 'section' && node.unit === 'section' ? 'subsections' : unit + 's') + ' that realise the angle, in order' + (needsHeading ? ', and a heading for this ' + node.unit : '') +
-      (unit !== 'sentence' ? '; and under points, for each point this unit argues in full, the child that is its home (a point already in the point homes by its point_id)' : '') + '.',
+      (unit !== 'sentence' ? '; for each child the part of this unit\'s goal it carries, its word budget, the facts it may use with their sources and the points it must not make with their homes' +
+        (unit === 'paragraph' ? ', and its run-in heading when it has one (every paragraph but the untitled opener has one when there are several)' : '') +
+        '; and under points, for each point this unit argues in full, the child that is its home (a point already in the point homes by its point_id)' : '') + '.',
     { label: 'planner decompose ' + node.id + ' r' + round, phase: 'Plan', schema,
-      dry: () => ({ heading: needsHeading ? 'Dry ' + node.unit + ' heading' : undefined, points: unit !== 'sentence' ? A.dryRunPoints : undefined, children: Array.from({ length: (A.dryRunFanout || {})[unit] || 3 }, (_, k) => dryChild(unit, k)) }) })
+      dry: p => ({ heading: needsHeading ? 'Dry ' + node.unit + ' heading' : undefined, points: unit !== 'sentence' ? A.dryRunPoints : undefined, children: Array.from({ length: (A.dryRunFanout || {})[unit] || 3 }, (_, k) => dryChild(unit, k, /has no heading/.test(p))) }) })
     if (needsHeading && out.heading) node.heading = out.heading
     // a sentence's id is its paragraph's plus .n<k>; a part, section or paragraph gets its plan id when it is made;
     // positions are read off the tree (positionOf), never stored
@@ -1338,7 +1409,8 @@ async function decompose(node) {
       ['Decomposition', node.children.map(c => Object.assign({}, c, { children: undefined, status: undefined }))],
     ], 'Check the decomposition against the goal, the angle and the point homes (those this decomposition returned are in set_this_run, homed in its children). Return items; BLOCKING only for what must change.',
     { label: 'critic plan ' + node.id + ' r' + round, phase: 'Plan', schema: ITEMS, dry: () => ({ items: [] }) })
-    const blocking = chk.items.filter(x => x.severity === 'BLOCKING')
+    // P:S-14 enforced here, not at placement: the missing headings go back to the planner with the critic's items
+    const blocking = chk.items.filter(x => x.severity === 'BLOCKING').concat(missingHeadings(node, fresh))
     node.plan_rounds = round
     if (!blocking.length) { node.status = 'plan-checked'; return }
     feedback = blocking.map(x => x.text)
@@ -1348,8 +1420,22 @@ async function decompose(node) {
   notes.push(node.id + ': decomposition kept after ' + MAX_ROUNDS + ' rounds with open items: ' + feedback.join(' | '))
 }
 
-function dryChild(unit, k) {
+// a unit with more than one paragraph child: every new paragraph child but the first (the untitled opener) needs a
+// heading, which the engine places above it (runIn); a kept child is done and not the planner's to change
+function missingHeadings(node, fresh) {
+  const paras = (node.children || []).filter(c => c.unit === 'paragraph')
+  if (paras.length < 2) return []
+  return paras.slice(1).filter(c => fresh.includes(c) && !String(c.heading || '').trim()).map(c => ({ severity: 'BLOCKING', rule: 'P:S-14',
+    text: 'paragraph ' + (paras.indexOf(c) + 1) + ' of ' + paras.length + ' ("' + String(c.goal || '').slice(0, 60) + '") has no heading: in a unit ' +
+      'of more than one paragraph every paragraph but the untitled opener has a run-in heading; give it one in its heading field' }))
+}
+
+function dryChild(unit, k, headingAsked) {
   const c = { goal: 'dry goal ' + unit + ' ' + (k + 1), narrative: 'dry' }
+  if (unit !== 'sentence') Object.assign(c, { carries: 'dry part ' + (k + 1), budget: 80, facts: [{ fact: 'dry fact', source: 'dry2020' }], exclude: [] })
+  // a paragraph after the first has a run-in heading (the first is the untitled opener); args.dryNoHeading lists the
+  // 1-based children left without one until the planner is told
+  if (unit === 'paragraph' && k > 0 && !(A.dryNoHeading && A.dryNoHeading.includes(k + 1) && !headingAsked)) c.heading = 'Dry heading ' + (k + 1) + '.'
   if (unit === 'part') { c.role = 'method'; c.heading = 'Part ' + (k + 1); c.file = 'dry/part' + (k + 1) + '.tex' }
   if (unit === 'section') c.heading = 'Section ' + (k + 1)
   if (unit === 'paragraph') { c.role = 'method'; c.shape = 'point-first' }
@@ -1359,10 +1445,15 @@ function dryChild(unit, k) {
 
 // ---------------------------------------------------------------- the paragraph loop (draft or revise)
 
-const WRITER_OUT = { type: 'object', required: ['requests', 'words_before', 'words_after'], properties: {
+// the writer's output keeps the prose (draft, round 1 of a new paragraph) apart from everything it reports (report);
+// only draft reaches placeDraft, which refuses a draft that is not prose only (draftProblem)
+const WRITER_OUT = { type: 'object', required: ['requests', 'words_before', 'words_after', 'report'], properties: {
   requests: { type: 'array', items: { type: 'object', required: ['item', 'resolution'], properties: { item: { type: 'string' }, resolution: { type: 'string' } } } },
   words_before: { type: 'integer' }, words_after: { type: 'integer' }, parked: { type: 'array', items: { type: 'string' } },
-  draft: { type: 'string', description: 'round 1 of a new paragraph only: the whole paragraph as LaTeX, without a marker line' } } }
+  report: { type: 'string', description: 'everything you report and nothing of the paragraph: the word count against the budget, a fact or point ' +
+    'outside the brief you need, with the reason (for the parent to decide), a goal that cannot be met in the length; "" when there is nothing' },
+  draft: { type: 'string', description: 'round 1 of a new paragraph only: the paragraph\'s prose as LaTeX and nothing else, one sentence per line: ' +
+    'no marker line, no \\paragraph or other heading, no \\label line, no % comment, no word count or note' } } }
 const FILTER_OUT = { type: 'object', required: ['outcomes'], properties: { outcomes: { type: 'array', items: { type: 'object', required: ['index', 'outcome'],
   properties: { index: { type: 'integer' }, outcome: { enum: ['apply', 'dropped', 'parked', 'for-user'] }, reason: { type: 'string' }, fix: { type: 'string' } } } } } }
 const READ_OUT = { type: 'object', required: ['answers'], properties: { answers: { type: 'array', items: { type: 'object', required: ['question', 'answer'],
@@ -1394,6 +1485,7 @@ async function paragraphLoop(node, task) {
   let items = task.items || []
   let tag = pending ? 'none' : 'r' + L.rounds       // 'none': no snapshot, the paragraph is not in the file yet
   let blindDone = 0, status = 'cap'
+  const reports = []             // the writer's reports of this loop, for the run report
   if (!pending) await snapshot(node, tag)
   for (let round = first; round < first + maxRounds; round++) {
     L.rounds = round
@@ -1407,25 +1499,30 @@ async function paragraphLoop(node, task) {
     const wout = await role('writer', wi, [
       ['Paragraph', node.id + (newDraft ? ', for ' + node.file + ': it is not in the file yet, the engine places your draft there' : ', in ' + where(node))],
       ['Goal of the paragraph', field(node, 'goal')],
+      ...briefOf(node),
+      ['Run-in heading (the engine writes it above the marker line; never write it yourself)', runIn(node) || (newDraft ? 'none' : null)],
       ['Chosen angle', angleText(node)],
       ...context(node),
       ['Sentence plan (role, topic, stress, goal), in order', sentencePlan(node, ['role', 'topic', 'stress', 'goal'])],
       ['User requests, verbatim', round === first ? task.requests : null],
       ['User terms to keep verbatim', task.terms], ['Tokens the user removed, not to be re-added', task.removed],
       ['User-written sentences', task.userSentences], ['User decisions already made', task.decisions],
-      ['Round', newDraft ? 'first draft of a new paragraph: return the whole paragraph as LaTeX in the field draft (one paragraph, no blank line, no marker line); edit no file' : 'round ' + round],
+      ['Round', newDraft ? 'first draft of a new paragraph: return the paragraph\'s prose as LaTeX in the field draft (one paragraph, no blank line); the engine writes ' +
+        'the run-in heading and the marker line above it, so the draft has no heading, \\label, marker or other % line, and no word count: those go in report; edit no file' : 'round ' + round],
       ['Items to apply, nothing else', items.length ? items.map(e => (e.id ? e.id + ': ' : '') + e.text + (e.fix ? ' (fix: ' + e.fix + ')' : '')) : null],
       ['Settled in the ledger, not to be undone', round > 1 ? settled : null],
       ['Scope', newDraft ? 'Write only this paragraph; no file is edited in this round. Do not compile or commit.'
         : 'Edit only this paragraph in ' + node.file + '. No other paragraph, no other file. Do not compile or commit.'],
-    ], newDraft ? 'Return the draft, one line per request or item with how it was resolved, the word counts before and after, and anything you parked for a neighbour.'
-      : 'Edit the file in place, then return one line per request or item with how it was resolved, the word counts before and after, and anything you parked for a neighbour.',
+    ], newDraft ? 'Return the draft (prose only), one line per request or item with how it was resolved, the word counts before and after, anything you parked for a neighbour, and in report everything else you have to say.'
+      : 'Edit the file in place (the paragraph\'s prose only: leave its marker line and the heading above it as they are), then return one line per request or item with how it was resolved, the word counts before and after, anything you parked for a neighbour, and in report everything else you have to say.',
     { label: 'writer ' + node.id + ' r' + round, phase: 'Write', schema: WRITER_OUT,
-      dry: p => { if (/frozen sentence changed/.test(p) && /restored verbatim: % CHECK/.test(p)) log('writer told to restore ' + node.id); return Object.assign({ requests: [], words_before: 0, words_after: 120 }, newDraft ? { draft: 'Dry draft of ' + node.id + '.' } : {}) } })
+      dry: p => { if (/frozen sentence changed/.test(p) && /restored verbatim: % CHECK/.test(p)) log('writer told to restore ' + node.id); return Object.assign({ requests: [], words_before: 0, words_after: 120, report: '' }, newDraft ? { draft: (A.dryDrafts || {})[node.id] || 'Dry draft of ' + node.id + '.' } : {}) } })
+    if (wout.report) reports.push('r' + round + ': ' + wout.report)
     node.status = 'written'
     if (newDraft) {
-      // the draft enters the file now, with its marker line; the checks below read it there
-      const draft = String(wout.draft || '').split('\n').filter(l => !/^\s*%\s*plan:/.test(l)).join('\n').trim()
+      // the draft enters the file now, with its marker line; the checks below read it there. Nothing is stripped from
+      // it: a draft that is not prose only is refused by placeDraft
+      const draft = String(wout.draft || '').trim()
       const why = !draft ? 'the writer returned no draft' : /\n\s*\n/.test(draft) ? 'the draft has a blank line, it is more than one paragraph' : await placeDraft(node, draft)
       if (why) {
         status = 'check-failed'
@@ -1460,7 +1557,7 @@ async function paragraphLoop(node, task) {
         : brief_spec(desc('critic', s, node, extra))
       const ci = await relay(spec, node.id, 'critic ' + s + ' ' + node.id, 'Check')
       const r = await role('critic', ci, [
-        ['Paragraph', node.id + ', in ' + where(node)], ['Goal of the paragraph', field(node, 'goal')], ...context(node),
+        ['Paragraph', node.id + ', in ' + where(node)], ['Goal of the paragraph', field(node, 'goal')], ...briefOf(node), ...context(node),
         ['Sentence plan (give the id as target when an item concerns one planned sentence)', sentencePlan(node, ['id', 'role', 'topic', 'stress'])],
         ['User-written sentences', task.userSentences], ['User decisions already made', task.decisions],
         ['Ledger', round > 1 ? ledger : null],
@@ -1491,6 +1588,8 @@ async function paragraphLoop(node, task) {
     // the voice norms are binding and measured by code: each flag goes to the writer, a user-written sentence's too
     const ownWords = task.userSentences && task.userSentences.length
       ? '; on a user-written sentence keep the user\'s words and meet the limit by the smallest change (split the sentence, move a clause)' : ''
+    // a run of words shared with an included paper is text the document may not reuse: the writer rewords it
+    for (const v of mech.verbatim) forced.push({ source: 'checks', severity: 'BLOCKING', text: 'verbatim text from an included paper, reword it in your own words: ' + v })
     for (const f of mech.voice_flags) forced.push({ source: 'voice-check', severity: 'BLOCKING', text: 'voice norm crossed, bring it within the norm: ' + f + ownWords })
     // per-sentence checks, only when a sentence keeps failing after round one
     if (round > 1) {
@@ -1530,13 +1629,14 @@ async function paragraphLoop(node, task) {
   L.deliveries = L.deliveries.concat(deliveries.filter(d => d.node === node.id).map(d => ({ label: d.label, request: d.request, hash: d.hash })))
   // one revision record per loop (docs/store.md)
   addRevision(node.id, { mode, from: first, to: L.rounds, status: node.status, open: L.open, requests: task.requests || [] })
-  return { id: node.id, status: node.status, rounds: L.rounds, from: first, open: L.open }
+  return Object.assign({ id: node.id, status: node.status, rounds: L.rounds, from: first, open: L.open }, reports.length ? { writer_report: reports } : {})
 }
 
-// a new ledger entry, numbered after the file's L1..L<base> and this run's
+// a new ledger entry, numbered after the file's L1..L<base> and this run's; target: the child or sentence it names
+// (a unit check routes an item to the paragraph by it)
 function record(id, item, round, outcome, reason) {
   const L = ledgerOf(id)
-  const e = { id: 'L' + (ledgerBase(id) + L.entries.length + 1), round, source: item.source, severity: item.severity, sentence: item.sentence, text: item.text, outcome, reason, fix: item.fix }
+  const e = { id: 'L' + (ledgerBase(id) + L.entries.length + 1), round, source: item.source, severity: item.severity, sentence: item.sentence, target: item.target, text: item.text, outcome, reason, fix: item.fix }
   L.entries.push(e)
   return e
 }
@@ -1597,19 +1697,29 @@ async function blind(node, mode) {
 
 // ---------------------------------------------------------------- unit check for document, part, section
 
+// Once all children of a unit are written, one critic (step rules at the unit: for a section or subsection the
+// critique's text/unit/section.md, the parent review) and the blind reader read the assembled unit; their items go
+// back to the paragraphs they name through the revise path. A section or subsection gets one review and at most one
+// revision round; a part or document up to MAX_ROUNDS. A done unit is never checked, a done paragraph never revised.
+const BRIEF_KEYS = ['goal', 'role', 'narrative', 'heading', 'carries', 'budget', 'facts', 'exclude']
 async function unitCheck(node) {
   const L = ledgerOf(node.id)
+  if (isDone(node)) { refuseDone(node, 'not checked'); return { id: node.id, status: 'refused-done', rounds: L.rounds } }
   const first = L.rounds + 1
   const record = status => { L.status = status; addRevision(node.id, { mode: 'unit-check', from: first, to: L.rounds, status, open: [], requests: [] }) }
-  for (let round = first; round < first + MAX_ROUNDS; round++) {      // MAX_ROUNDS rounds per run, as a paragraph's loop
+  const reviews = node.unit === 'section' ? 1 : MAX_ROUNDS
+  for (let round = first; round < first + reviews; round++) {
     L.rounds = round
     const ci = await relay(brief_spec(desc('critic', 'rules', node)), node.id, 'critic unit ' + node.id, 'Check')
+    const nested = liveChildren(node).some(c => c.unit !== 'paragraph')
     const r = await role('critic', ci, [
-      ['Unit', node.unit + ' ' + node.id + ', ' + unitWhere(node)], ['Goal', field(node, 'goal')], ['Chosen angle', angleText(node)], ...context(node),
-      ['Children in order', childFields(node, ['goal', 'role', 'narrative'])],
+      ['Unit', node.unit + ' ' + node.id + ', ' + unitWhere(node)], ['Goal', field(node, 'goal')], ['Chosen angle', angleText(node)],
+      ['Word budget of the unit', field(node, 'budget')], ...context(node),
+      ['Children in order, with the brief each got (carries, budget, facts, exclude) and its run-in heading', childFields(node, BRIEF_KEYS)],
+      ['Paragraphs in order, with their briefs', nested ? leaves(node).map(l => fields(l, BRIEF_KEYS)) : null],
       ['Ledger', ledgerView(node.id)],
-    ], 'Do not edit. Return items tagged BLOCKING or TASTE; give the paragraph node id as target for each.',
-    { label: 'critic unit ' + node.id + ' r' + round, phase: 'Check', schema: ITEMS, dry: () => ({ items: [] }) })
+    ], 'Read the children together against the unit\'s goal and the briefs they got. Do not edit. Return items tagged BLOCKING or TASTE; give the paragraph node id as target for each.',
+    { label: 'critic unit ' + node.id + ' r' + round, phase: 'Check', schema: ITEMS, dry: () => ({ items: (A.dryUnitItems || {})[node.id] || [] }) })
     const b = await blind(node, 'draft')
     const found = r.items.concat(b.forWriter.map(t => ({ source: 'blind', severity: 'BLOCKING', text: t })))
       .concat(b.forPlanner.map(x => ({ source: 'blind', severity: 'BLOCKING', text: 'plan: ' + x.text, target: x.target })))
@@ -1624,7 +1734,13 @@ async function unitCheck(node) {
       if (!byLeaf.has(leaf)) byLeaf.set(leaf, [])
       byLeaf.get(leaf).push(e)
     }
-    await lanes([...byLeaf.keys()], p => paragraphLoop(p, { mode: 'revise', items: byLeaf.get(p), maxRounds: 1, scale: 'batch' }))
+    const revised = await lanes([...byLeaf.keys()], p => paragraphLoop(p, { mode: 'revise', items: byLeaf.get(p), maxRounds: 1, scale: 'batch' }))
+    // a section's one revision round ends its check: done when every revised paragraph converged
+    if (reviews === 1) {
+      const st = revised.every(x => x && x.status === 'done') ? 'done' : 'cap'
+      node.status = st; record(st)
+      return { id: node.id, status: st, rounds: round, revised: revised.filter(Boolean).map(x => x.id) }
+    }
   }
   node.status = 'cap'
   record('cap')
@@ -1641,6 +1757,9 @@ async function lanes(nodes, fn) {
 
 // ---------------------------------------------------------------- the walk
 
+// a paragraph whose loop stopped failed in this run (draft refused, checks or a critic failed) is taken up by the next
+// run, not by the next wave of this one: the same brief would fail the same way
+const failedThisRun = new Set()
 function leaves(node) { return node.unit === 'paragraph' ? [node] : liveChildren(node).flatMap(leaves) }
 
 function frontier(node, acts) {
@@ -1651,7 +1770,7 @@ function frontier(node, acts) {
   else if (node.status === 'variants-requested') acts.push({ kind: 'variants', node })
   // 'decomposed' is set and placed within one wave; found on load, the run that made it stopped before placing, so decompose again
   else if (node.status === 'angle-chosen' || node.status === 'decomposed') acts.push({ kind: node.unit === 'paragraph' ? 'plan-paragraph' : 'decompose', node })
-  else if (['plan-checked', 'critic-failed', 'check-failed'].includes(node.status) && node.unit === 'paragraph') acts.push({ kind: 'write', node })
+  else if (['plan-checked', 'critic-failed', 'check-failed'].includes(node.status) && node.unit === 'paragraph' && !failedThisRun.has(node.id)) acts.push({ kind: 'write', node })
   else if (node.status === 'scaffolded') {
     const kids = liveChildren(node)      // a dropped child is not walked
     for (const c of kids) frontier(c, acts)
@@ -1728,7 +1847,12 @@ async function walk(root, summary) {
       }
       // written: the paragraph's plan status becomes trial (deskTrial), in its lane, before the wave saves
       return paragraphLoop(n, { mode: 'draft', scale: fileWork.length > 1 ? 'batch' : 'single', requests: A.requests, terms: A.terms })
-        .then(async r => { await deskTrial(n); return r })
+        .then(async r => {
+          if (r.status === 'check-failed' || r.status === 'critic-failed') failedThisRun.add(n.id)
+          // a refused first draft wrote nothing: the paragraph is not on trial
+          if (r.rounds > 0) await deskTrial(n)
+          return r
+        })
     })
     summary.paragraphs.push(...done.filter(Boolean))
     if (waveNulls && !waveResults) halt(NOTHING_MSG)   // a wave whose agents all returned nothing
@@ -1809,7 +1933,8 @@ async function rootFields(LEVEL, existing) {
   const f = { unit: LEVEL, goal: A.goal, goal_source: 'user', status: 'goal-set', file: placed ? existing.file : A.file, heading: A.heading, after: A.afterNode,
     part_role: LEVEL === 'part' ? undefined : (A.descriptor || {}).part_role, genre: A.genre || d.genre,
     role: LEVEL === 'part' ? d.part_role : LEVEL === 'paragraph' ? d.paragraph_role : undefined,
-    shape: LEVEL === 'paragraph' ? d.shape : undefined, math: A.math || d.math === 'yes' || undefined }
+    shape: LEVEL === 'paragraph' ? d.shape : undefined, math: A.math || d.math === 'yes' || undefined,
+    budget: A.budget == null ? undefined : Number(A.budget) }
   for (const k of Object.keys(f)) if (f[k] === undefined) delete f[k]
   return f
 }
@@ -1938,14 +2063,15 @@ async function finish(node, waiting, summary) {
 
 // ---------------------------------------------------------------- run
 if (A.selfTest && A.selfTest.resave) { STATE = await load(A.selfTest.units || [], A.selfTest.partial || []); if (A.selfTest.mutate) A.selfTest.mutate(STATE, { copyGoalKey }); await save('self-test'); return { unsaved, agents: spent, summary: toStore() } }
-// a new section under args.parent with the given paragraph goals: its plan nodes made, then (selfTest.draft: one text per
+// a new section under args.parent with the given paragraphs (goals, or goal fields): its plan nodes made, then (selfTest.draft: one text per
 // paragraph) the drafts placed, saved, with the real commands
 if (A.selfTest && A.selfTest.place) {
   STATE = await load([], [A.parent])
   const node = Object.assign({ title: A.heading, plan_status: 'trial', unit: 'section', goal: A.goal, goal_source: 'user', status: 'decomposed', file: A.file, heading: A.heading, after: A.afterNode })
   const err = await createRoot(node, STATE.nodes.get(A.parent))
   if (err) return { error: err }
-  node.children = A.selfTest.place.map((goal, k) => ({ id: node.id + '/' + (k + 1), unit: 'paragraph', goal, goal_source: 'parent', status: 'goal-set', file: A.file }))
+  // a paragraph is its goal, or {goal, heading, ...}: its goal fields
+  node.children = A.selfTest.place.map((g, k) => Object.assign({ id: node.id + '/' + (k + 1), unit: 'paragraph', goal_source: 'parent', status: 'goal-set', file: A.file }, typeof g === 'string' ? { goal: g } : g))
   const r = await scaffold(node)
   const placed = []
   for (const [k, text] of (A.selfTest.draft || []).entries()) if (node.children[k]) placed.push(await placeDraft(node.children[k], text))

@@ -40,8 +40,12 @@ example paper.
                                                    (write-paragraph.js)
             "genre": "thesis",                     the loops' genre arg
             "bib": ["/path/to/refs.bib"],          optional: the loops' bib arg
-            "terms": "/path/to/terms.md"           optional: the loops' termsFile arg (the
+            "terms": "/path/to/terms.md",          optional: the loops' termsFile arg (the
                                                    names every object must keep)
+            "verbatim_gate": "/path/to/gate.sh",   optional: the loops' verbatimGate arg, the
+                                                   script that flags text copied from the papers
+            "papers": "/path/to/papers"            optional: the loops' papers arg (the gate's
+                                                   folder of paper PDFs)
           },                                       (its root is writing_root, plansDir plan_dir,
                                                    texRoot latex_root, each with links resolved)
           "plan_sync": {},                           optional: plan sync after saves, commits and

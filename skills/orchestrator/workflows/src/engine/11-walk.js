@@ -1,5 +1,8 @@
 // ---------------------------------------------------------------- the walk
 
+// a paragraph whose loop stopped failed in this run (draft refused, checks or a critic failed) is taken up by the next
+// run, not by the next wave of this one: the same brief would fail the same way
+const failedThisRun = new Set()
 function leaves(node) { return node.unit === 'paragraph' ? [node] : liveChildren(node).flatMap(leaves) }
 
 function frontier(node, acts) {
@@ -10,7 +13,7 @@ function frontier(node, acts) {
   else if (node.status === 'variants-requested') acts.push({ kind: 'variants', node })
   // 'decomposed' is set and placed within one wave; found on load, the run that made it stopped before placing, so decompose again
   else if (node.status === 'angle-chosen' || node.status === 'decomposed') acts.push({ kind: node.unit === 'paragraph' ? 'plan-paragraph' : 'decompose', node })
-  else if (['plan-checked', 'critic-failed', 'check-failed'].includes(node.status) && node.unit === 'paragraph') acts.push({ kind: 'write', node })
+  else if (['plan-checked', 'critic-failed', 'check-failed'].includes(node.status) && node.unit === 'paragraph' && !failedThisRun.has(node.id)) acts.push({ kind: 'write', node })
   else if (node.status === 'scaffolded') {
     const kids = liveChildren(node)      // a dropped child is not walked
     for (const c of kids) frontier(c, acts)
@@ -87,7 +90,12 @@ async function walk(root, summary) {
       }
       // written: the paragraph's plan status becomes trial (deskTrial), in its lane, before the wave saves
       return paragraphLoop(n, { mode: 'draft', scale: fileWork.length > 1 ? 'batch' : 'single', requests: A.requests, terms: A.terms })
-        .then(async r => { await deskTrial(n); return r })
+        .then(async r => {
+          if (r.status === 'check-failed' || r.status === 'critic-failed') failedThisRun.add(n.id)
+          // a refused first draft wrote nothing: the paragraph is not on trial
+          if (r.rounds > 0) await deskTrial(n)
+          return r
+        })
     })
     summary.paragraphs.push(...done.filter(Boolean))
     if (waveNulls && !waveResults) halt(NOTHING_MSG)   // a wave whose agents all returned nothing

@@ -70,11 +70,12 @@ function partRoleOf(node) {
   return r ? r.part_role : undefined
 }
 
+// a node's genre (paper, thesis, kappa): its own, else its document context's, else args.genre
+const genreOf = node => node.genre || ctxOf(node).genre || A.genre
 const noPartRole = new Set()
 function desc(actor, step, node, extra) {
   const d = { actor, step, unit: node.unit }
   if (actor === 'blind-reader') return d                 // the reader's descriptor never carries more
-  const ctx = ctxOf(node)
   const anc = ancestors(node)
   const parent = anc[anc.length - 1]
   if (node.unit !== 'document') d.position = positionOf(node)
@@ -86,7 +87,7 @@ function desc(actor, step, node, extra) {
   }
   if (node.unit === 'paragraph') { d.paragraph_role = node.role; d.shape = node.shape }
   if (node.unit === 'sentence') { d.sentence_role = node.role; d.paragraph_role = parent && parent.role; d.shape = parent && parent.shape }
-  d.genre = node.genre || ctx.genre || A.genre
+  d.genre = genreOf(node)
   if (node.math || anc.some(n => n.math && n.unit === 'paragraph')) d.math = 'yes'
   return Object.assign(d, extra || {})
 }

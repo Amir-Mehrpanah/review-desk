@@ -221,8 +221,9 @@ await check('heading: a section without one gets it from the decomposition; the 
   const w = await run('write-section', Object.assign({}, a, { unit: 'ch-s1', dryRunStore: res.store, dryRunChoices: { '*': 0 }, dryPrompts: true }))
   assert.equal(w.res.status, 'done', JSON.stringify(w.res.notes))
   const ins = prompts(w.lines, 'place ch-s1-p1')[0], ins2 = prompts(w.lines, 'place ch-s1-p2')[0]
-  assert.match(ins, /insert .*sec\/m\.tex' '--end' --line '\\subsection\{Dry section heading\}' --line '\\label\{sec:dry-section-heading\}' --line '' --line '% plan: ch-s1-p1' --line 'Dry draft of ch-s1-p1\.'/, ins)
-  assert.match(ins2, /insert .*sec\/m\.tex' '--after-node' 'ch-s1-p1' --line '% plan: ch-s1-p2' --line 'Dry draft of ch-s1-p2\.'\n/, ins2)
+  assert.match(ins, /insert .*sec\/m\.tex' '--end' --line '\\subsection\{Dry section heading\}' --line '\\label\{sec:dry-section-heading\}' --line '' --line '% plan: ch-s1-p1' --text 'Dry draft of ch-s1-p1\.'\n/, ins)
+  // P:S-14: the untitled opener has no run-in heading; a later paragraph of a section of several gets its \paragraph line above its marker
+  assert.match(ins2, /insert .*sec\/m\.tex' '--after-node' 'ch-s1-p1' --line '\\paragraph\{Dry heading 2\.\}' --line '% plan: ch-s1-p2' --text 'Dry draft of ch-s1-p2\.'\n/, ins2)
   assert.equal(S(w.res, 'ch-s1').goal.heading_placed, true)
   assert.equal(S(w.res, 'ch-s1').goal.label, 'sec:dry-section-heading')
   const r3 = await run('write-section', Object.assign({}, a, { heading: 'Data Modalities' }))
@@ -955,6 +956,193 @@ await check('semi-real: every manifest and every role brief resolved by the real
   const liar = async (prompt, o) => { const r = await agent(prompt, o); return o.label.startsWith('critic angles') ? Object.assign(r, { relay_hash: 'ffffffffffffffff' }) : r }
   await assert.rejects(run('write-section', Object.assign({}, sr, { descriptor: { part_role: 'method', position: 'body' } }), liar), /the rules of "critic angles ch-s1" are not the resolved ones/)
   console.log('     relay requests: ' + seen.join(' | '))
+})
+
+
+// a section of three paragraphs (sectionLevels 1) carried to the point where its paragraphs are written: the args of the run that writes them
+async function sectionReady(extra) {
+  const a = Object.assign({}, base, { parent: 'ch', goal: 'Name the modalities', file: 'sec/m.tex', descriptor: { part_role: 'introduction', position: 'body' } }, extra)
+  const r1 = await run('write-section', a)
+  const r2 = await run('write-section', Object.assign({}, a, { unit: 'ch-s1', dryRunStore: r1.res.store, dryRunChoices: { 'ch-s1': 0 } }))
+  return Object.assign({}, a, { unit: 'ch-s1', dryRunStore: r2.res.store, dryRunChoices: { '*': 0 } })
+}
+
+await check('voice genre: the check measures with --genre kappa or thesis, a paper with none; wfstore.py passes it to unit_check.py', async () => {
+  for (const [genre, want] of [['kappa', / --voice --genre kappa\n/], ['thesis', / --voice --genre thesis\n/], ['paper', / --voice\n/]]) {
+    const { res, lines } = await run('revise-paragraph', Object.assign({}, base, places, { genre, dryPrompts: true, paragraphs: [{ unit: 'a-p1', descriptor: { paragraph_role: 'result', shape: 'point-last', position: 'body' } }] }))
+    const ps = prompts(lines, 'checks a-p1')
+    assert.ok(ps.length && ps.every(p => want.test(p)), genre + ': ' + ps[0])
+    assert.equal(res.status, 'done')
+  }
+  // the same paragraph: two consecutive sentences over 30 words are flagged by the paper norms, not by the kappa's
+  const tmp = mkdtempSync(join(tmpdir(), 'wf-genre-'))
+  writeFileSync(join(tmp, 'r.bib'), '')
+  writeFileSync(join(tmp, 'v.tex'), '% plan: v1\nWe study one method in this section and we describe how it behaves on the data that we use for all of the experiments in the thesis and in the papers that it includes here.\n' +
+    'We then compare it with the earlier approach, which needs far more memory and time on the larger sets that we consider here in the later chapters of this thesis and its papers.\n')
+  const v = extra => JSON.parse(execFileSync('python3', ['-I', WFSTORE, 'check', join(tmp, 'v.tex'), '--node', 'v1', join(tmp, 'none.tex'), join(tmp, 'snap/v1.r1.tex'), '--bib', join(tmp, 'r.bib'), '--voice', ...extra]).toString())
+  assert.ok(v([]).voice_flags.some(f => /two consecutive sentences over 30 words/.test(f)), JSON.stringify(v([]).voice_flags))
+  assert.deepEqual(v(['--genre', 'paper']).voice_flags, v([]).voice_flags, 'a paper passes no genre')
+  assert.deepEqual(v(['--genre', 'kappa']).voice_flags, [], 'the kappa norms')
+  assert.deepEqual(v(['--genre', 'thesis']).voice_flags, [])
+  assert.equal(spawnSync('python3', ['-I', WFSTORE, 'check', join(tmp, 'v.tex'), '--node', 'v1', join(tmp, 'none.tex'), join(tmp, 'snap/v1.r2.tex'), '--bib', join(tmp, 'r.bib'), '--voice', '--genre', 'poem']).status, 2)
+  rmSync(tmp, { recursive: true })
+})
+
+await check('brief fields: the decomposition returns carries, budget, facts, exclude (and a paragraph\'s heading), kept in goal data; the writer and critics get them with the parent\'s goal', async () => {
+  const a = await sectionReady({ dryPrompts: true, budget: 300 })
+  const { res, lines } = await run('write-section', a)
+  assert.equal(res.status, 'done', JSON.stringify(res.notes))
+  const g = W(res, 'ch-s1-p2').goal
+  // the decomposition's fields are in the goal data of the child (set by run 2, so read from the store of that run)
+  const p2 = a.dryRunStore.nodes.find(n => n.id === 'ch-s1-p2')
+  assert.equal(p2.goal.heading, 'Dry heading 2.')
+  assert.ok(['budget', 'carries', 'exclude', 'facts'].every(k => p2.text_keys.includes(k) || k === 'exclude'), JSON.stringify(p2.text_keys))
+  assert.equal(g.status, 'done')
+  const w = prompts(lines, 'writer ch-s1-p2 r1')[0]
+  assert.match(w, /Goal of the parent section ch-s1:\n/, w)
+  assert.match(w, /Brief from the parent \(carries[^\n]*\):\n\{[\s\S]*"goal_data": "\/tmp\/plans\/ch-s1-p2\.goal\.json"[\s\S]*"goal\.carries"[\s\S]*"goal\.budget"[\s\S]*"goal\.facts"/, w)
+  assert.match(w, /Run-in heading \(the engine writes it above the marker line; never write it yourself\):\n\\paragraph\{Dry heading 2\.\}/)
+  assert.match(prompts(lines, 'writer ch-s1-p1 r1')[0], /Run-in heading [^\n]*:\nnone\n/, 'the opener has none')
+  assert.match(prompts(lines, 'critic rules ch-s1-p2 r1')[0], /Brief from the parent/)
+  // the decomposition schema asks for them; the planner is told the unit's budget
+  const r1 = await run('write-section', Object.assign({}, base, { parent: 'ch', goal: 'Name the modalities', file: 'sec/m.tex', budget: 300, descriptor: { part_role: 'introduction', position: 'body' } }))
+  const r2 = await run('write-section', Object.assign({}, base, { unit: 'ch-s1', dryRunStore: r1.res.store, dryRunChoices: { 'ch-s1': 0 }, dryPrompts: true }))
+  const dp = prompts(r2.lines, 'planner decompose ch-s1 r1')[0]
+  assert.equal(W(r1.res, 'ch-s1').goal.budget, 300, 'args.budget is the root unit\'s')
+  assert.match(dp, /Word budget of this section \(the children's budgets add up to it\):\n\{[^}]*"goal\.budget"/, dp)
+  assert.match(dp, /the part of this unit's goal it carries, its word budget, the facts it may use with their sources and the points it must not make with their homes, and its run-in heading/)
+  const set = W(r2.res, 'ch-s1-p1').goal
+  assert.deepEqual([set.carries, set.budget, set.facts, set.exclude], ['dry part 1', 80, [{ fact: 'dry fact', source: 'dry2020' }], []])
+  assert.equal(W(r2.res, 'ch-s1-p3').goal.heading, 'Dry heading 3.')
+  assert.equal(W(r2.res, 'ch-s1-p1').goal.heading, undefined)
+})
+
+await check('P:S-14 headings on real files: one paragraph alone has no \\paragraph line; with several each headed one gets it above its marker, the opener none; above a bare marker once', async () => {
+  const P = project()
+  const texFile = join(P.tex, 'sec/x.tex')
+  const args = (place, draft, heading) => Object.assign({}, P.args, { parent: 'ch', goal: 'A section.', file: 'sec/x.tex', heading, afterNode: 'ch-p1', selfTest: { place, draft } })
+  const one = await run('write-section', args([{ goal: 'Alone.', heading: 'Lone heading.' }], ['Only paragraph.'], 'One'), fileAgent().agent)
+  assert.deepEqual(one.res.placed, [null])
+  assert.match(readFileSync(texFile, 'utf8'), /\\label\{sec:one\}\n\n% plan: ch-s1-p1\nOnly paragraph\.\n/)
+  assert.doesNotMatch(readFileSync(texFile, 'utf8'), /\\paragraph/)
+  const two = await run('write-section', args([{ goal: 'Opener.' }, { goal: 'Second.', heading: 'Second item.' }], ['Opening text.', 'Second text.'], 'Two'), fileAgent().agent)
+  assert.deepEqual(two.res.placed, [null, null])
+  assert.match(readFileSync(texFile, 'utf8'), /\\label\{sec:two\}\n\n% plan: ch-s2-p1\nOpening text\.\n\n\\paragraph\{Second item\.\}\n% plan: ch-s2-p2\nSecond text\.\n/, readFileSync(texFile, 'utf8'))
+  rmSync(P.tmp, { recursive: true })
+  // a bare marker: the heading goes directly above it, and only once
+  const Q = project()
+  writeFileSync(join(Q.plans, 'ch-p3.md'), md('ch-p3', 'ch', 'order: 3\nplace: marker\n'))
+  writeFileSync(join(Q.plans, 'ch-p3.goal.json'), JSON.stringify({ version: 1, node: 'ch-p3', goal: { unit: 'paragraph', heading: 'Third item.' } }))
+  const tex = join(Q.tex, 'sec/x.tex')
+  writeFileSync(tex, readFileSync(tex, 'utf8') + '\n% plan: ch-p3\n\nAfter.\n')
+  const b = await run('write-paragraph', Object.assign({}, Q.args, { unit: 'ch-p3', selfTest: { bare: 'Third text.' } }), fileAgent().agent)
+  assert.equal(b.res.error, null)
+  assert.ok(readFileSync(tex, 'utf8').endsWith('Second paragraph.\n\n\\paragraph{Third item.}\n% plan: ch-p3\nThird text.\n\nAfter.\n'), readFileSync(tex, 'utf8'))
+  writeFileSync(tex, readFileSync(tex, 'utf8').replace('Third text.\n', ''))
+  const again = JSON.parse(sh('python3 -I ' + WFSTORE + ' insert ' + tex + " --below-marker ch-p3 --above '\\paragraph{Third item.}' --text 'New.'").out)
+  assert.equal(again.ok, true, again.error)
+  assert.equal(readFileSync(tex, 'utf8').split('\\paragraph{Third item.}').length, 2, 'one heading line')
+  rmSync(Q.tmp, { recursive: true })
+})
+
+await check('parent review: once a section\'s paragraphs are written one unit critic reads it, its items go to the named paragraphs, one revision round; a done paragraph is not revised', async () => {
+  const item = { severity: 'BLOCKING', text: 'dry unit item: p2 repeats p1', target: 'ch-s1-p2' }
+  const a = await sectionReady({ dryUnitItems: { 'ch-s1': [item] }, maxRounds: 2, dryPrompts: true })
+  const { res, lines } = await run('write-section', a)
+  assert.equal(res.status, 'done', JSON.stringify(res.notes))
+  assert.equal(lines.filter(l => / critic unit ch-s1 r\d$/.test(l)).length, 1, 'one unit critic')
+  const cu = prompts(lines, 'critic unit ch-s1 r1')[0]
+  assert.match(cu, /relay\.py resolve academic-critique actor=critic step=rules unit=section /)
+  assert.match(cu, /Children in order, with the brief each got/)
+  // the item goes back to ch-s1-p2 through the revise path, one round, and to no other paragraph
+  assert.deepEqual(lines.filter(l => /^\[dry \d+\] writer ch-s1-p2 r\d$/.test(l)).map(l => l.split(' ').pop()), ['r1', 'r2'])
+  assert.match(prompts(lines, 'writer ch-s1-p2 r2')[0], /relay\.py resolve academic-writing actor=writer step=revise /)
+  assert.match(prompts(lines, 'writer ch-s1-p2 r2')[0], /Items to apply, nothing else:\n\[[\s\S]*dry unit item: p2 repeats p1/)
+  assert.ok(!lines.some(l => / writer ch-s1-p[13] r2$/.test(l)))
+  assert.deepEqual(res.progress.units.map(u => [u.id, u.status, u.revised]), [['ch-s1', 'done', ['ch-s1-p2']]])
+  // a done paragraph named by the review is never revised
+  const store = JSON.parse(JSON.stringify(a.dryRunStore))
+  store.nodes.find(n => n.id === 'ch-s1-p2').plan_status = 'done'
+  const d = await run('write-section', Object.assign({}, a, { dryRunStore: store, dryPrompts: false }))
+  assert.ok(d.lines.some(l => / critic unit ch-s1 r1$/.test(l)), 'the section is reviewed')
+  assert.ok(!d.lines.some(l => / writer ch-s1-p2 /.test(l)))
+  assert.ok(d.res.notes.some(n => /ch-s1-p2: plan status done/.test(n)), JSON.stringify(d.res.notes))
+})
+
+await check('writer output: prose and report apart; a draft with a % line, marker, heading, \\label or Word count line is refused, the file untouched', async () => {
+  const a = await sectionReady({ dryPrompts: true })
+  const { res, lines } = await run('write-section', Object.assign({}, a, { dryDrafts: { 'ch-s1-p1': 'Good sentence.\nWord count: 80 (budget 80).', 'ch-s1-p2': '% plan: ch-s1-p2\nText.', 'ch-s1-p3': 'Text.\n\\label{x}' } }))
+  for (const k of [1, 2, 3]) assert.ok(!lines.some(l => l.endsWith(' place ch-s1-p' + k)), 'no insert for p' + k)
+  assert.deepEqual(res.progress.paragraphs.map(p => p.status), ['check-failed', 'check-failed', 'check-failed'])
+  assert.ok(res.notes.some(n => /ch-s1-p1: the first draft was not placed .*a "Word count" line/.test(n)), JSON.stringify(res.notes))
+  assert.ok(res.notes.some(n => /ch-s1-p2: .*a `% plan:` marker line/.test(n)))
+  assert.ok(res.notes.some(n => /ch-s1-p3: .*a \\label line/.test(n)))
+  const w = prompts(lines, 'writer ch-s1-p1 r1')[0]
+  assert.match(w, /no heading, \\label, marker or other % line, and no word count: those go in report/)
+  // the lowest layer: wfstore.py insert refuses a --text line that is not prose, and writes the engine's own lines
+  const tmp = mkdtempSync(join(tmpdir(), 'wf-draft-'))
+  const f = join(tmp, 'x.tex')
+  writeFileSync(f, 'Before.\n')
+  for (const bad of ['% note', '% plan: q', '\\section{S}', '\\subsection{S}', '\\paragraph{P.}', '\\label{l}', 'Word count: 12']) {
+    const r = JSON.parse(sh('python3 -I ' + WFSTORE + ' insert ' + f + ' --end --line \'% plan: q\' --text \'Fine.\' --text ' + "'" + bad + "'").out)
+    assert.deepEqual([r.ok, /not prose only/.test(r.error)], [false, true], bad)
+  }
+  assert.equal(readFileSync(f, 'utf8'), 'Before.\n')
+  const ok = JSON.parse(sh('python3 -I ' + WFSTORE + ' insert ' + f + ' --end --line \'% plan: q\' --text \'Fine, 100\\% so.\'').out)
+  assert.equal(ok.ok, true)
+  assert.equal(readFileSync(f, 'utf8'), 'Before.\n\n% plan: q\nFine, 100\\% so.\n')
+  rmSync(tmp, { recursive: true })
+})
+
+await check('verbatim check: the check runs args.verbatimGate with args.papers, each shared run goes to the writer as a BLOCKING item; no gate, skipped and reported; papers alone refused', async () => {
+  const hit = '13 words shared with A.pdf: "the method attributes the prediction to the input features that change it the most"'
+  const a = Object.assign({}, base, places, { verbatimGate: 'scripts/gate.sh', papers: '/data/papers', dryVerbatim: hit, dryPrompts: true, paragraphs: [
+    { unit: 'a-p1', descriptor: { paragraph_role: 'result', shape: 'point-last', position: 'body' } }] })
+  const { res, lines } = await run('revise-paragraph', a)
+  const ps = prompts(lines, 'checks a-p1')
+  assert.ok(ps.length && ps.every(p => p.includes(" --verbatim-gate '/tmp/project/scripts/gate.sh' --papers '/data/papers'\n")), ps[0])
+  const w2 = prompts(lines, 'writer a-p1 r2')
+  assert.equal(w2.length, 1, 'the run goes back to the writer')
+  assert.ok(w2[0].includes(JSON.stringify('verbatim text from an included paper, reword it in your own words: ' + hit).slice(1, -1)), w2[0].slice(w2[0].indexOf('Items to apply'), w2[0].indexOf('Items to apply') + 600))
+  assert.ok(!prompts(lines, 'filter a-p1 r1').some(p => p.includes('the method attributes')), 'past the filter')
+  assert.ok(!res.notes.some(n => /verbatim check skipped/.test(n)))
+  const off = await run('revise-paragraph', Object.assign({}, a, { verbatimGate: undefined, papers: undefined }))
+  assert.ok(prompts(off.lines, 'checks a-p1').every(p => !p.includes('--verbatim-gate')))
+  assert.equal(off.res.notes.filter(n => /verbatim check skipped/.test(n)).length, 1, JSON.stringify(off.res.notes))
+  await assert.rejects(run('revise-paragraph', Object.assign({}, a, { verbatimGate: undefined })), /args\.papers .* args\.verbatimGate/)
+  // wfstore.py check calls the gate with a main file that inputs only the paragraph, and reads its hit lines
+  const tmp = mkdtempSync(join(tmpdir(), 'wf-verbatim-'))
+  writeFileSync(join(tmp, 'r.bib'), '')
+  writeFileSync(join(tmp, 'gate.sh'), '#!/usr/bin/env bash\n# stand-in gate: MAIN [PAPERS]; a hit when the paragraph says "copied"\n' +
+    'f="$(dirname "$1")/chapters/paragraph.tex"; [ -d "${2:-/nonexistent}" ] || { echo "gate: no paper PDFs in ${2:-}" >&2; exit 2; }\n' +
+    'grep -q copied "$f" && { echo "gate: 1 verbatim run(s)"; echo "chapters/paragraph.tex:1: 12 words shared with p.pdf: \\"copied words\\""; exit 2; }\necho clean\n')
+  sh('chmod +x ' + join(tmp, 'gate.sh'))
+  mkdirSync(join(tmp, 'papers'))
+  writeFileSync(join(tmp, 'v.tex'), '% plan: v1\nThis was copied from a paper.\n')
+  writeFileSync(join(tmp, 'w.tex'), '% plan: v1\nThis is our own text.\n')
+  const c = (file, extra) => JSON.parse(execFileSync('python3', ['-I', WFSTORE, 'check', join(tmp, file), '--node', 'v1', join(tmp, 'none.tex'), join(tmp, 'snap/v1.r1.tex'), '--bib', join(tmp, 'r.bib'), ...extra]).toString())
+  const g = ['--verbatim-gate', join(tmp, 'gate.sh'), '--papers', join(tmp, 'papers')]
+  assert.deepEqual(c('v.tex', g).verbatim, ['12 words shared with p.pdf: "copied words"'])
+  assert.deepEqual([c('w.tex', g).verbatim, c('w.tex', g).verbatim_skipped], [[], ''])
+  assert.match(c('v.tex', []).verbatim_skipped, /no --verbatim-gate/)
+  const bad = c('v.tex', ['--verbatim-gate', join(tmp, 'gate.sh'), '--papers', join(tmp, 'none')])
+  assert.deepEqual([bad.found, /no paper PDFs/.test(bad.error)], [false, true], bad.error)
+  rmSync(tmp, { recursive: true })
+})
+
+await check('P:S-14 at decomposition: a unit of several paragraphs whose later child has no heading goes back to the planner with the missing heading as an item', async () => {
+  const a = Object.assign({}, base, { parent: 'ch', goal: 'Name the modalities', file: 'sec/m.tex', descriptor: { part_role: 'introduction', position: 'body' }, dryNoHeading: [3], dryPrompts: true })
+  const r1 = await run('write-section', a)
+  const r2 = await run('write-section', Object.assign({}, a, { unit: 'ch-s1', dryRunStore: r1.res.store, dryRunChoices: { 'ch-s1': 0 } }))
+  const d2 = prompts(r2.lines, 'planner decompose ch-s1 r2')
+  assert.equal(d2.length, 1, 'a second decomposition round')
+  assert.match(d2[0], /paragraph 3 of 3 \(\\"dry goal paragraph 3\\"\) has no heading/, d2[0].slice(d2[0].indexOf('Problems with'), d2[0].indexOf('Problems with') + 600))
+  assert.doesNotMatch(d2[0], /paragraph 1 of 3/, 'the opener needs none')
+  assert.deepEqual(['ch-s1-p1', 'ch-s1-p2', 'ch-s1-p3'].map(id => W(r2.res, id).goal.heading), [undefined, 'Dry heading 2.', 'Dry heading 3.'])
+  // a single paragraph needs none: no second round
+  const one = await run('write-section', Object.assign({}, a, { dryRunFanout: { paragraph: 1 }, dryNoHeading: [1] }))
+  const o2 = await run('write-section', Object.assign({}, a, { dryRunFanout: { paragraph: 1 }, unit: 'ch-s1', dryRunStore: one.res.store, dryRunChoices: { 'ch-s1': 0 } }))
+  assert.equal(prompts(o2.lines, 'planner decompose ch-s1 r2').length, 0)
 })
 
 console.log(failures ? failures + ' failed' : 'all passed')

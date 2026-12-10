@@ -1249,8 +1249,8 @@ class Handler(BaseHTTPRequestHandler):
     @staticmethod
     def write_request(project, entry, node_id, goal, config_path):
         """WRITE_REQUEST for the node: the script and its args from the project's config
-        (writing.scripts, writing.genre, writing.bib, writing.terms; writing_root, plan_dir, latex_root),
-        each path with its links resolved, and a new nonce."""
+        (writing.scripts, writing.genre, writing.bib, writing.terms, writing.verbatim_gate, writing.papers;
+        writing_root, plan_dir, latex_root), each path with its links resolved, and a new nonce."""
         writing = entry.get("writing") or {}
         if not writing.get("scripts") or not writing.get("genre") or not entry.get("writing_root"):
             raise HttpError(400, "Write paragraph needs the project's writing_root and its writing entry "
@@ -1262,6 +1262,9 @@ class Handler(BaseHTTPRequestHandler):
             args["bib"] = writing["bib"]
         if writing.get("terms"):
             args["termsFile"] = os.path.realpath(os.path.expanduser(writing["terms"]))
+        for key, arg in (("verbatim_gate", "verbatimGate"), ("papers", "papers")):   # the loop's verbatim check
+            if writing.get(key):
+                args[arg] = os.path.realpath(os.path.expanduser(writing[key]))
         args["nonce"] = util.new_id("n")
         return WRITE_REQUEST.format(node=node_id, script=os.path.join(writing["scripts"], "write-paragraph.js"),
                                     args=json.dumps(args, ensure_ascii=False))

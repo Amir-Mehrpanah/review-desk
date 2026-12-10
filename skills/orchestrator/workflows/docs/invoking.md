@@ -14,7 +14,11 @@ tree, required), `texRoot` (the LaTeX root every `file` is relative to, as in th
 `termsFile`, `bib` (list of .bib paths; default: the .bib files the main file declares with `\bibliography{...}` or
 `\addbibresource{...}`, never every .bib under `texRoot`), `main` (the main .tex file relative to `texRoot`, read
 for its bibliography when `bib` is not given; default: the one .tex directly in `texRoot` with `\documentclass`, and
-the check fails when there is not exactly one), `wfstore` (a command), `voice`
+the check fails when there is not exactly one), `wfstore` (a command), `verbatimGate` (the project's
+verbatim gate script, called `SCRIPT MAIN.tex [PAPERS_DIR]` with exit 0 clean and 2 with `chapters/F:L: N words shared
+with P: "..."` lines; relative to `root`; each paragraph check runs it on the paragraph, and each shared run goes to
+the writer as a BLOCKING item; without it the check is skipped and the run notes say so), `papers` (the gate's
+papers folder; default the gate's own; refused without `verbatimGate`), `voice`
 (default true: the mechanical check also measures each paragraph against the voice norms), `sectionLevels` (how deep
 sections nest: 2, the default, plans a section as subsections and each subsection as paragraphs; 1 plans a section
 as paragraphs; 3 adds subsubsections), `headingCommands` (overrides by level, keys `part`, `section`, `subsection`,
@@ -27,7 +31,8 @@ loop that converges stops earlier), `nonce` (required: new for each run; it owns
 A unit is a plan node id. Existing unit: `unit`; one without goal data also needs `goal` and, for a part or
 section, `file` and `label` (the `\label` of its heading). New unit: `parent` (the plan node it goes under), `goal`
 (verbatim), and below document level `file`; optional `heading`, `afterNode` (the plan id of the paragraph to
-insert after; else the end of the file), `math`, `descriptor` (`paragraph_role`, `shape`, `genre`, and `part_role`
+insert after; else the end of the file), `math`, `budget` (the new or goal-less unit's word budget, which its
+decomposition divides among its children), `descriptor` (`paragraph_role`, `shape`, `genre`, and `part_role`
 as a record; a classify step fills only a missing role or shape). The result names the new `unit`;
 resume with it. `revise-paragraph`: `paragraphs: [{unit, purpose?, requests?, previous?, descriptor?}]`, or `unit`;
 `requests` verbatim.

@@ -1,13 +1,14 @@
 // ---------------------------------------------------------------- run
 if (A.selfTest && A.selfTest.resave) { STATE = await load(A.selfTest.units || [], A.selfTest.partial || []); if (A.selfTest.mutate) A.selfTest.mutate(STATE, { copyGoalKey }); await save('self-test'); return { unsaved, agents: spent, summary: toStore() } }
-// a new section under args.parent with the given paragraph goals: its plan nodes made, then (selfTest.draft: one text per
+// a new section under args.parent with the given paragraphs (goals, or goal fields): its plan nodes made, then (selfTest.draft: one text per
 // paragraph) the drafts placed, saved, with the real commands
 if (A.selfTest && A.selfTest.place) {
   STATE = await load([], [A.parent])
   const node = Object.assign({ title: A.heading, plan_status: 'trial', unit: 'section', goal: A.goal, goal_source: 'user', status: 'decomposed', file: A.file, heading: A.heading, after: A.afterNode })
   const err = await createRoot(node, STATE.nodes.get(A.parent))
   if (err) return { error: err }
-  node.children = A.selfTest.place.map((goal, k) => ({ id: node.id + '/' + (k + 1), unit: 'paragraph', goal, goal_source: 'parent', status: 'goal-set', file: A.file }))
+  // a paragraph is its goal, or {goal, heading, ...}: its goal fields
+  node.children = A.selfTest.place.map((g, k) => Object.assign({ id: node.id + '/' + (k + 1), unit: 'paragraph', goal_source: 'parent', status: 'goal-set', file: A.file }, typeof g === 'string' ? { goal: g } : g))
   const r = await scaffold(node)
   const placed = []
   for (const [k, text] of (A.selfTest.draft || []).entries()) if (node.children[k]) placed.push(await placeDraft(node.children[k], text))

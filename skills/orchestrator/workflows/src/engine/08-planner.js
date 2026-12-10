@@ -81,6 +81,25 @@ async function proposeAngles(node, variant) {
   node.status = 'angles-proposed'
 }
 
+// the goal-tree schema's brief fields of a child (academic-writing planner/goal-tree.schema.json)
+const BRIEF_PROPS = {
+  carries: { type: 'string', description: 'which part of the parent\'s goal this child carries (P:G-12)' },
+  budget: { type: 'integer', minimum: 1, description: 'word budget; the children\'s budgets add up to the parent\'s (P:S-17)' },
+  facts: { type: 'array', description: 'the facts this child may use, each with its source (P:G-11); a fact not listed is not the child\'s to use',
+    items: { type: 'object', required: ['fact', 'source'], properties: { fact: STR, source: { type: 'string', description: 'a citation key, an included paper or a node id' } } } },
+  exclude: { type: 'array', description: 'points this child must not make, each with its home (P:G-11)',
+    items: { type: 'object', required: ['point', 'home'], properties: { point: STR, home: { type: 'string', description: 'id of the node that makes the point in full' } } } },
+}
+// the brief a node got from its parent, for its writer and critics: the parent's goal and the node's brief fields
+function briefOf(node, extra) {
+  const p = parentOf.get(node.id)
+  return [
+    ['Goal of the parent ' + (p ? p.unit + ' ' + p.id : ''), p ? field(p, 'goal') : null],
+    ['Brief from the parent (carries: the part of the parent\'s goal it carries; budget: words; facts: the only facts it may use, with sources; ' +
+      'exclude: points it must not make, with their homes' + (extra ? '; ' + extra : '') + ')', fields(node, ['carries', 'budget', 'facts', 'exclude'])],
+  ]
+}
+
 function childSchema(unit, dims) {
   const roleDim = { part: 'part_role', paragraph: 'paragraph_role', sentence: 'sentence_role' }[unit]
   const props = {
@@ -92,6 +111,14 @@ function childSchema(unit, dims) {
   if (roleDim) { props.role = { enum: dims[roleDim] }; req.push('role') }
   if (unit === 'paragraph') { props.shape = { enum: dims.shape }; req.push('shape') }
   if (unit === 'part' || unit === 'section') { props.heading = { type: 'string' }; req.push('heading') }
+  // the brief a parent gives each child (planner/consult.md, P:G-11, P:G-12, P:S-17): the goal-tree schema's fields
+  if (unit !== 'sentence') {
+    Object.assign(props, BRIEF_PROPS)
+    req.push('carries', 'budget', 'facts', 'exclude')
+  }
+  if (unit === 'paragraph') props.heading = { type: 'string', description: 'the paragraph\'s run-in \\paragraph{} heading, as its text only, ' +
+    'no LaTeX command; the engine places it above the paragraph. Required on every paragraph but the first when this unit has more than ' +
+    'one; leave it out on the untitled opener and on the one paragraph of a subsection (P:S-14)' }
   if (unit === 'part') { props.file = { type: 'string', description: 'LaTeX file of this part, relative to the project root' }; req.push('file') }
   if (unit === 'section') props.file = { type: 'string', description: 'only when this section gets its own file' }
   if (unit === 'sentence') { props.topic = { type: 'string' }; props.stress = { type: 'string' }; req.push('topic', 'stress') }
@@ -144,12 +171,17 @@ async function decompose(node) {
       ['Goal', field(node, 'goal')], ['Chosen angle' + (node.angle && node.angle.chosen === 'user' ? ' (the user\'s words)' : ''), angleText(node) || 'none: decompose from the goal'],
       ...context(node),
       ['Children this call returns', childKind(node)],
+      ['Word budget of this ' + levelOf(node) + ' (the children\'s budgets add up to it)', field(node, 'budget')],
+      ['Facts this ' + levelOf(node) + ' may use (give each child its share)', field(node, 'facts')],
+      ['Points this ' + levelOf(node) + ' must not make (no child makes them either)', field(node, 'exclude')],
       ['Children already written, kept as they are (do not return them; the new children follow them)', kept.length ? kept.map(c => ({ id: c.id, goal: field(c, 'goal') })) : null],
       ['Problems with the previous decomposition', feedback],
     ], 'Return the ' + (unit === 'section' && node.unit === 'section' ? 'subsections' : unit + 's') + ' that realise the angle, in order' + (needsHeading ? ', and a heading for this ' + node.unit : '') +
-      (unit !== 'sentence' ? '; and under points, for each point this unit argues in full, the child that is its home (a point already in the point homes by its point_id)' : '') + '.',
+      (unit !== 'sentence' ? '; for each child the part of this unit\'s goal it carries, its word budget, the facts it may use with their sources and the points it must not make with their homes' +
+        (unit === 'paragraph' ? ', and its run-in heading when it has one (every paragraph but the untitled opener has one when there are several)' : '') +
+        '; and under points, for each point this unit argues in full, the child that is its home (a point already in the point homes by its point_id)' : '') + '.',
     { label: 'planner decompose ' + node.id + ' r' + round, phase: 'Plan', schema,
-      dry: () => ({ heading: needsHeading ? 'Dry ' + node.unit + ' heading' : undefined, points: unit !== 'sentence' ? A.dryRunPoints : undefined, children: Array.from({ length: (A.dryRunFanout || {})[unit] || 3 }, (_, k) => dryChild(unit, k)) }) })
+      dry: p => ({ heading: needsHeading ? 'Dry ' + node.unit + ' heading' : undefined, points: unit !== 'sentence' ? A.dryRunPoints : undefined, children: Array.from({ length: (A.dryRunFanout || {})[unit] || 3 }, (_, k) => dryChild(unit, k, /has no heading/.test(p))) }) })
     if (needsHeading && out.heading) node.heading = out.heading
     // a sentence's id is its paragraph's plus .n<k>; a part, section or paragraph gets its plan id when it is made;
     // positions are read off the tree (positionOf), never stored
@@ -167,7 +199,8 @@ async function decompose(node) {
       ['Decomposition', node.children.map(c => Object.assign({}, c, { children: undefined, status: undefined }))],
     ], 'Check the decomposition against the goal, the angle and the point homes (those this decomposition returned are in set_this_run, homed in its children). Return items; BLOCKING only for what must change.',
     { label: 'critic plan ' + node.id + ' r' + round, phase: 'Plan', schema: ITEMS, dry: () => ({ items: [] }) })
-    const blocking = chk.items.filter(x => x.severity === 'BLOCKING')
+    // P:S-14 enforced here, not at placement: the missing headings go back to the planner with the critic's items
+    const blocking = chk.items.filter(x => x.severity === 'BLOCKING').concat(missingHeadings(node, fresh))
     node.plan_rounds = round
     if (!blocking.length) { node.status = 'plan-checked'; return }
     feedback = blocking.map(x => x.text)
@@ -177,8 +210,22 @@ async function decompose(node) {
   notes.push(node.id + ': decomposition kept after ' + MAX_ROUNDS + ' rounds with open items: ' + feedback.join(' | '))
 }
 
-function dryChild(unit, k) {
+// a unit with more than one paragraph child: every new paragraph child but the first (the untitled opener) needs a
+// heading, which the engine places above it (runIn); a kept child is done and not the planner's to change
+function missingHeadings(node, fresh) {
+  const paras = (node.children || []).filter(c => c.unit === 'paragraph')
+  if (paras.length < 2) return []
+  return paras.slice(1).filter(c => fresh.includes(c) && !String(c.heading || '').trim()).map(c => ({ severity: 'BLOCKING', rule: 'P:S-14',
+    text: 'paragraph ' + (paras.indexOf(c) + 1) + ' of ' + paras.length + ' ("' + String(c.goal || '').slice(0, 60) + '") has no heading: in a unit ' +
+      'of more than one paragraph every paragraph but the untitled opener has a run-in heading; give it one in its heading field' }))
+}
+
+function dryChild(unit, k, headingAsked) {
   const c = { goal: 'dry goal ' + unit + ' ' + (k + 1), narrative: 'dry' }
+  if (unit !== 'sentence') Object.assign(c, { carries: 'dry part ' + (k + 1), budget: 80, facts: [{ fact: 'dry fact', source: 'dry2020' }], exclude: [] })
+  // a paragraph after the first has a run-in heading (the first is the untitled opener); args.dryNoHeading lists the
+  // 1-based children left without one until the planner is told
+  if (unit === 'paragraph' && k > 0 && !(A.dryNoHeading && A.dryNoHeading.includes(k + 1) && !headingAsked)) c.heading = 'Dry heading ' + (k + 1) + '.'
   if (unit === 'part') { c.role = 'method'; c.heading = 'Part ' + (k + 1); c.file = 'dry/part' + (k + 1) + '.tex' }
   if (unit === 'section') c.heading = 'Section ' + (k + 1)
   if (unit === 'paragraph') { c.role = 'method'; c.shape = 'point-first' }

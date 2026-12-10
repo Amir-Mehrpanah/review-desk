@@ -36,7 +36,7 @@ tool); a node the desk's Create node made stays `backlog` until then. A refusal 
   | `marker` (file of `% plan: <id>`) | a paragraph is placed by its marker: the run refuses an unplaced unit; the file is the paragraph's lane and location |
   | `goal`: `unit`, `status` | the walk (`frontier`) and the level check |
   | `goal`: `role`, `shape`, `part_role`, `genre`, `math` | the relay descriptor of every brief; `part_role` of the enclosing part |
-  | `goal`: `heading`, `heading_placed`, `label`, `file`, `after` | a decomposition asks for a heading only when there is none; the scaffold writes a heading and places children after a label, a node or at the end of a file |
+  | `goal`: `heading`, `heading_placed`, `label`, `file`, `after` | a decomposition asks for a heading only when there is none; the scaffold writes a heading and places children after a label, a node or at the end of a file; a paragraph's `heading` is its run-in `\paragraph{}` heading, written above its marker when its unit has more than one paragraph |
   | `goal`: `goal_source` | which goal heading the planner's brief uses |
   | `goal`: `angle.chosen`, `handled_comments`, `variant_request` (`base_id`, `rejected`) | the angle choice: which angle was chosen, which review comments are handled, what a variant round varies |
   | `text_keys` | the other goal keys in the file: a brief names those it needs by file and key; a revision keeps a recorded goal |
@@ -79,7 +79,8 @@ tool); a node the desk's Create node made stays `backlog` until then. A refusal 
   unit, a paragraph included, is a plan node from `wfstore.py add-unit` and nothing in any .tex file; its goal stays in
   the plan data. The paragraph enters the file with its first draft (`wfstore.py insert`: marker line and draft
   together, after the previous sibling's paragraph or the section's `\label`; for a node whose marker is in the file
-  already, bare, the draft alone directly below it: `insert --below-marker`), and a heading and `\label` with the first
+  already, bare, the draft alone directly below it: `insert --below-marker`, its run-in heading by `--above`), the draft's
+  lines as `--text` (refused unless prose only), and a heading and `\label` with the first
   paragraph below it; only then `wfstore.py source` (a heading's label) and `wfstore.py marked` (`place: marker`) update the
   plan nodes. A node has no `place: marker` before its marker is in the file: the review desk archives a
   `place: marker` node whose marker is gone, and leaves one without it (checked with `plan sync --dry-run`).
@@ -91,6 +92,7 @@ tool); a node the desk's Create node made stays `backlog` until then. A refusal 
   guesses whether a lock is stale or times it out: when the named run is not running, run that command.
 - `<root>/writing/wf-run/snap/<node>.r<n>.tex`: the file after each writer round. `wfstore.py check --node ID` diffs
   the paragraph against the previous one (changed sentences, lines outside it, comment lines added or removed, new
-  cite keys missing from the document's bibliography (`bib`, else the .bib files the main file declares), words, and with `--voice` the FLAG items of `unit_check.py --unit paragraph` as
-  `voice_flags`) and writes the changed sentence pairs beside the snapshot; when the text
+  cite keys missing from the document's bibliography (`bib`, else the .bib files the main file declares), words, and with `--voice` the FLAG items of `unit_check.py --unit paragraph` (`--genre kappa|thesis` passed through from the node's genre; a paper passes none) as
+  `voice_flags`, and with `--verbatim-gate` the runs the paragraph shares with the papers as `verbatim`, else a
+  `verbatim_skipped` reason) and writes the changed sentence pairs beside the snapshot; when the text
   is frozen, one agent reads that file and names the changes no request or item asked for.

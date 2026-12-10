@@ -21,6 +21,7 @@ if (!Number.isInteger(MAX_ROUNDS) || MAX_ROUNDS < 1) throw new Error('args.maxRo
 // the units that pause for an angle choice; default document, part, section and paragraph
 const ASK = A.askAngles || ['document', 'part', 'section', 'paragraph']
 const VOICE = A.voice !== false
+if (A.papers && !A.verbatimGate) throw new Error('args.papers is the papers folder of the verbatim gate: give args.verbatimGate (the gate script) with it')
 const CHILD_UNIT = { document: 'part', part: 'section', section: 'paragraph', paragraph: 'sentence' }
 // a section may nest: one at nesting depth d (1 under a part or document, 2 under a section) decomposes into sections
 // while d < args.sectionLevels (default 2: section, then subsection), else into paragraphs; 1 = sections of paragraphs
