@@ -273,6 +273,7 @@ div.CodeMirror span.CodeMirror-nonmatchingbracket { color: var(--cm-nomatch); }
 /* comment highlights (js/commentmarks.js): the commented text, light blue; hover shows the thread */
 .rd-cmt { background: var(--cmt-bg); border-radius: 2px; cursor: pointer; }
 .rd-cmt:hover { background: var(--cmt-bg-hover); }
+.rd-cmt.active { background: var(--cmt-bg-hover); box-shadow: 0 1px 0 var(--accent); }   /* the selected comment, as .pin.active */
 .rd-cmt-icon { display: inline-block; width: 13px; height: 13px; margin: 0 1px; vertical-align: -2px; line-height: 0;
                color: var(--dot-resolved); cursor: pointer; }
 .rd-cmt-icon svg { width: 100%; height: 100%; display: block; }
@@ -382,6 +383,7 @@ ul.places { padding-left: 16px; }
 .msg-confirm button.danger { color: var(--err); border-color: var(--err); }
 /* drafts (main.js drafts): one's comment not posted yet: the comment glyph as an outline, blue */
 .rd-cmt-icon.draft { color: var(--dot); }
+.rd-cmt-icon.active { color: var(--accent); }   /* the selected comment, as .pin.active */
 .draft-icon { display: inline-block; width: 12px; height: 12px; margin-right: 3px; vertical-align: -2px; line-height: 0; color: var(--dot); }
 .draft-icon svg { width: 100%; height: 100%; display: block; }
 h2 .draft-icon { width: 14px; height: 14px; }

@@ -891,6 +891,8 @@ async function select(sel, opts = {}) {
   S.pinIdle = false;   // a click elsewhere on the PDF greys the selected comment's pin again
   keepPlace();
   render();
+  // selected from the source or the PDF: its row in the lists is scrolled into view
+  for (const row of document.querySelectorAll('#list .row.selected, #side-list .row.selected')) row.scrollIntoView({ block: 'nearest' });
   if (opts.stay) return;
   const t = sel.kind === 'thread' ? S.threads.find((x) => x.id === sel.id)
     : { anchor: { plan: { type: 'plan', node: sel.id }, hitl: { type: 'hitl', item: sel.id } }[sel.kind] };
@@ -938,6 +940,7 @@ async function goAnchor(t, go = {}) {   // go.stay (selecting an item): a hidden
 }
 
 function updatePins() {
+  if (commentMarks) commentMarks.select(!S.pinIdle && S.selected && S.selected.kind === 'thread' ? S.selected.id : null);
   if (!pdf) return;
   // every comment on source text or (made before comments in the PDF went on its words) a PDF
   // spot, the resolved ones too (a grey glyph), whatever the "open only" filter of the list; a
@@ -2292,6 +2295,11 @@ async function boot() {
     if (ev.target.closest('.pin, .change-bar, .status-mark, .gr-pdf, a, button')) return;
     const text = window.getSelection();
     if (text && !text.isCollapsed) return;
+    if (S.selected && S.selected.kind === 'thread' && !S.pinIdle) { S.pinIdle = true; updatePins(); }
+  });
+  // the same in the editor: a click away from the comment marks idles the selected comment's highlight
+  cm.getWrapperElement().addEventListener('click', (ev) => {
+    if (ev.target.closest('.rd-cmt, .rd-cmt-icon') || cm.somethingSelected()) return;
     if (S.selected && S.selected.kind === 'thread' && !S.pinIdle) { S.pinIdle = true; updatePins(); }
   });
   layout = new Layout($('panes'), {

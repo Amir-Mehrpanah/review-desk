@@ -69,6 +69,7 @@ export class CommentMarks {
 
   draw() {
     const { cm, S } = this.app;
+    if (this.active === undefined) this.active = null;
     for (const m of this.marks) m.clear();
     this.marks = [];
     if (!S.current || S.commentsHidden) return;   // the Comments toggle
@@ -77,14 +78,23 @@ export class CommentMarks {
       if (!r) continue;
       if (t.status === 'resolved' || t.status === 'draft') {
         const draft = t.status === 'draft', label = draft ? 'Draft comment' : 'Resolved comment';
-        const icon = h('span', { class: 'rd-cmt-icon' + (draft ? ' draft' : ''), role: 'img', 'aria-label': label,
+        const icon = h('span', { class: 'rd-cmt-icon' + (draft ? ' draft' : '') + (t.id === this.active ? ' active' : ''), role: 'img', 'aria-label': label,
           title: draft ? label : null, dataset: { thread: t.id } });
         icon.innerHTML = draft ? ICON_OUTLINE : ICON;
         this.marks.push(cm.setBookmark(r.to, { widget: icon, insertLeft: true }));
       } else {
-        this.marks.push(cm.markText(r.from, r.to, { className: 'rd-cmt', attributes: { 'data-thread': t.id } }));
+        this.marks.push(cm.markText(r.from, r.to, { className: 'rd-cmt' + (t.id === this.active ? ' active' : ''),
+          attributes: { 'data-thread': t.id } }));
       }
     }
+  }
+
+  // the selected comment (as its PDF pin, main.js updatePins): its highlight in the accent
+  // blue until a click elsewhere idles it; redrawn only when the selected one changes
+  select(id) {
+    if (id === this.active) return;
+    this.active = id;
+    this.draw();
   }
 
   // the pointer entered a mark or pin: the popover after DELAY ms, if it is still there

@@ -903,6 +903,7 @@ section('marks', 'comment highlights, resolved glyphs and PDF pins, their popove
   await answer(mine.id, ANSWER);
   // -- comment marks in the editor: light blue highlight, hover popover, click opens; resolved: grey comment glyph --
   const cmtSel = `.CodeMirror .rd-cmt[data-thread="${mine.id}"]`;
+  await page.click('.CodeMirror-line >> nth=0', { position: { x: 2, y: 2 } });   // the new comment is selected: idle it
   const hl = await page.evaluate(([sel, quote]) => {
     const els = [...document.querySelectorAll(sel)];
     const probe = document.createElement('span'); probe.style.backgroundColor = 'var(--cmt-bg)'; document.body.append(probe);
@@ -925,6 +926,12 @@ section('marks', 'comment highlights, resolved glyphs and PDF pins, their popove
   await page.waitForFunction((id) => (window.reviewDesk.S.selected || {}).id === id, mine.id, { timeout: 3000 }).catch(() => {});
   check('comment marks: a click on the highlight opens the thread in the sidebar',
     await page.evaluate((id) => (window.reviewDesk.S.selected || {}).id === id && !!document.querySelector(`#detail .thread[data-thread="${id}"]`), mine.id));
+  // the selected comment's highlight turns the accent blue, as its PDF pin; a click elsewhere in the editor idles it
+  const cmtOn = await page.$eval(cmtSel, (el) => el.classList.contains('active')).catch(() => null);
+  await page.click('.CodeMirror-line >> nth=0', { position: { x: 2, y: 2 } });
+  const cmtOff = await page.$eval(cmtSel, (el) => el.classList.contains('active')).catch(() => null);
+  check('comment marks: a click selects the highlight (accent, as the PDF pin); a click elsewhere in the editor idles it',
+    cmtOn === true && cmtOff === false, JSON.stringify({ cmtOn, cmtOff }));
   await page.click(`#detail .thread[data-thread="${mine.id}"] button:has-text("Resolve")`);
   const iconSel = `.CodeMirror .rd-cmt-icon[data-thread="${mine.id}"]`;
   await page.waitForSelector(iconSel, { timeout: 5000 }).catch(() => {});
@@ -946,6 +953,27 @@ section('marks', 'comment highlights, resolved glyphs and PDF pins, their popove
   check('comment marks: the resolved glyph shows the thread on hover and opens it on click',
     rpop.includes('Is this sentence needed here?') && /Resolved/.test(rpop) &&
     await page.evaluate((id) => (window.reviewDesk.S.selected || {}).id === id, mine.id), rpop.slice(0, 120));
+  // selected, the resolved glyph turns the accent blue as its pin does, and its row in the comments list (open only
+  // off) is highlighted and scrolled into view
+  await page.click('button[data-tab="comments"]').catch(() => {});
+  await page.evaluate(() => { const b = document.getElementById('open-only'); if (b.checked) b.click(); });
+  const rsel = mine.id;
+  await page.evaluate(() => {   // a short list with room above the row: the row must be scrolled to
+    const list = document.getElementById('side-list');
+    list.style.cssText = 'flex: none; height: 24px; padding-top: 400px; overflow: auto'; list.scrollTop = 0;
+  });
+  await page.evaluate(() => { window.reviewDesk.S.selected = null; });
+  await page.click(iconSel);
+  await page.waitForTimeout(300);
+  const rlook = await page.evaluate(([sel, id]) => {
+    const row = document.querySelector(`#side-list .thread-row[data-id="${id}"]`), list = document.getElementById('side-list');
+    const r = row && row.getBoundingClientRect(), l = list.getBoundingClientRect();
+    return { color: getComputedStyle(document.querySelector(sel)).color, row: !!row, selected: !!row && row.classList.contains('selected'),
+             visible: !!r && r.top >= l.top - 1 && r.bottom <= l.bottom + 1 };
+  }, [iconSel, rsel]);
+  const accentWant = await tokenColor('--accent');
+  check('a selected resolved comment: its glyph turns the accent blue, its comments-list row is highlighted and in view',
+    rlook.color === accentWant && rlook.row && rlook.selected && rlook.visible, JSON.stringify([rlook, accentWant]));
   // the PDF shows a source comment too: a pin after its first typeset line, grey once resolved
   const pdfPin = await page.evaluate((id) => {
     const { S } = window.reviewDesk, t = S.threads.find((x) => x.id === id), el = document.querySelector(`.pin[data-thread="${id}"]`);
