@@ -674,17 +674,15 @@ function planPlace(n) {
 }
 // a marker naming no plan node: "Create node <id>" (the check's parent; none: why not)
 const strayMarkers = () => ((S.planCheck || EMPTY_CHECK).conflicts).filter((c) => c.reason === 'a marker naming no plan node');
-// (a marker over nothing: the server writes the placeholder line below it, so the file must be saved)
+// (only the plan file is written: a bare marker stays bare, the place of a paragraph not written yet)
 async function createNode(c) {
   const id = c.nodes[0];
   const entry = S.docs.get(c.file);
   if (entry && entry.dirty) { say(`${c.file} has unsaved edits: save them first, then create the node`, true); return; }
   try {
-    const r = await api(`/api/p/${S.project}/plannode`, { action: 'create', file: c.file, line: c.line, node: id,
-                                                          sha: (S.planCheck || EMPTY_CHECK).shas[c.file] });
+    const r = await api(`/api/p/${S.project}/plannode`, { action: 'create', file: c.file, line: c.line, node: id });
     await afterPlanNode(r);
     say(`Created plan node ${id} under ${c.parent} (backlog), placed by its marker at ${c.file}:${c.line}` +
-        (r.file ? ', with a placeholder line below it for its paragraph' : '') +
         (r.bundle ? '' : ' (the plan pane updates when the running build ends)'));
   } catch (e) {
     say(e.message, true);
@@ -699,6 +697,7 @@ function goalChip(n) {
 }
 function placeChip(n) {
   const src = planPlace(n);
+  if (src && src.live && src.unwritten) return h('span', { class: 'chip', title: `Its marker at ${src.file}:${src.marker_line} is bare` }, 'not written yet');
   if (!src || !src.live || !(src.removed || src.conflict)) return null;
   return h('span', { class: 'chip warn', title: src.reason }, src.removed ? 'marker removed' : 'two nodes, one paragraph');
 }
@@ -1085,7 +1084,7 @@ function detailPlan(box, n) {
 // (goalView); the angles (anglesView: choosing one writes it into the goal data too);
 // "Ask Claude for angles" and "Write paragraph": each a Claude chat on the node with the
 // desk's fixed request (POST goal/<id>/angles or /write), shown with the node's comments.
-// Write paragraph needs a goal and the node's marker above a paragraph (its place on disk now).
+// Write paragraph needs a goal and the node's marker above a paragraph or bare (its place on disk now).
 function goalTab(n, src) {
   const g = goalOf(n);
   const goal = (g && g.goal) || {};
@@ -1110,7 +1109,7 @@ function goalTab(n, src) {
     const out = await act(`goal/${encodeURIComponent(n.id)}/${action}`, {});
     if (out) say(out.created ? `Asked Claude: ${what}` : `Already asked Claude: ${what}`);
   };
-  const why = !goal.goal ? 'Set the goal first' : !placed ? 'The node\'s marker must be above a paragraph (or a placeholder line)' : '';
+  const why = !goal.goal ? 'Set the goal first' : !placed ? 'The node\'s marker must be above a paragraph, or followed by a blank line for a paragraph not written yet' : '';
   box.append(h('div', { class: 'buttons goal-actions' },
     h('button', { type: 'button', class: 'ask-angles', disabled: !goal.goal, title: goal.goal ? 'A Claude chat on this node: propose angles for its goal' : 'Set the goal first',
       onclick: ask('angles', `angles for ${n.id}`) }, 'Ask Claude for angles'),

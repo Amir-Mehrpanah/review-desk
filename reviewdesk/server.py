@@ -840,7 +840,8 @@ class Handler(BaseHTTPRequestHandler):
             plan file and its goal data file, if it has one;
           {"action": "create", "file", "line", "node"}: the marker `% plan: <node>` at
             that line on disk, naming no plan node, gets its plan file
-            (planmarks.create_node: that id, backlog, under its section's node).
+            (planmarks.create_node: that id, backlog, under its section's node); no
+            source file is written, a bare marker stays bare.
         Nothing is guessed: a paragraph, parent or node that is not exactly so is a 409.
         Then the plan is read again into a new bundle. -> {"node", "file", "sha", "bundle"}"""
         body = self.read_json() or {}
@@ -875,25 +876,14 @@ class Handler(BaseHTTPRequestHandler):
                     path, line, node_id = str(body["file"]), int(body["line"]), str(body["node"])
                 except (KeyError, TypeError, ValueError):
                     raise HttpError(400, "file, line and node are required")
-                source, saved = self.app.source(project), {}
-
-                def save(new_text):   # a bare marker: its placeholder line, saved like a desk save
-                    if not source:
-                        raise HttpError(400, "the project's sources are not in a git repository the server knows (config), "
-                                             "so the desk cannot save the placeholder line")
-                    sha = got["texts"][path][1]
-                    if str(body.get("sha") or "") != sha:
-                        raise HttpError(409, "{} changed on disk since it was checked; reload it and try again".format(path))
-                    saved.update(source.save(path, new_text, sha))
-
                 try:
                     parent = planmarks.create_node(plan_dir, tree, got["names"], got["read"], path, line, node_id,
-                                                   got["main"], got["markers"], save=save)
+                                                   got["main"], got["markers"])
                 except planmarks.PlanNodeError as error:
                     raise HttpError(409, str(error))
-                self.log_message("plan node: %s created %s under %s for its marker at %s:%s%s", user.name, node_id, parent,
-                                 path, line, " (with its placeholder line)" if saved else "")
-                out = {"node": node_id, "file": path if saved else None, "sha": saved.get("sha")}
+                self.log_message("plan node: %s created %s under %s for its marker at %s:%s", user.name, node_id, parent,
+                                 path, line)
+                out = {"node": node_id, "file": None, "sha": None}
             else:
                 out = self.add_plan_node(project, got, body, user)
         out["bundle"] = self.reread_plan(entry, "plan node")
@@ -1214,7 +1204,8 @@ class Handler(BaseHTTPRequestHandler):
           POST goal/<id>/angles: ask Claude for angles (ANGLES_REQUEST);
           POST goal/<id>/write: ask Claude to run the write-paragraph loop for the node
             (WRITE_REQUEST, its args from the project's config): only for a node with a
-            goal whose marker is above a paragraph (its place on disk now, plan_check).
+            goal whose marker is above a paragraph or bare, a paragraph not written yet
+            (its place on disk now, plan_check).
             Each a Claude chat on the node (store.ask_loop). -> {"thread", "created"}"""
         node_id = rest[0]
         body = self.read_json() or {}   # read first: an unread body would spoil the connection's next request
@@ -1248,7 +1239,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             place = self.plan_check(project, directory, manifest)["out"]["nodes"].get(node_id) or {}
             if place.get("how") != "marker":
-                raise HttpError(409, "plan node {} is not placed by its marker above a paragraph ({}); nothing was asked".format(
+                raise HttpError(409, "plan node {} is not placed by its marker above a paragraph or bare ({}); nothing was asked".format(
                     node_id, place.get("reason") or "no marker names it"))
             text = self.write_request(project, entry, node_id, goal, config_path)
         thread, created = self.app.store(project).ask_loop(user.name, node_id, text, action)

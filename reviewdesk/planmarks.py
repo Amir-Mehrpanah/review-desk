@@ -27,26 +27,24 @@ one marker:
 - an unplanned paragraph: a paragraph with no marker above it; listed under
   the plan node whose section holds it (`section_node`);
 - two nodes on one paragraph: two or more markers above one paragraph, or a
-  marker that is not directly above a paragraph's first line, or one node id
-  on several marker lines, or a marker naming no plan node (that one with the
-  parent a Create node would put it under, `create_parent`);
+  marker that is neither directly above a paragraph's first line nor bare, or
+  one node id on several marker lines, or a marker naming no plan node (that
+  one with the parent a Create node would put it under, `create_parent`);
 - a removed marker: a node that is placed by a marker (`place: marker` in its
   front matter) and whose id is on no marker line.
 
 A bare marker is a marker line followed by a blank line or by nothing (the
-file's end): the place of a paragraph not written yet. Create node takes it:
-its paragraph is then the placeholder line PLACEHOLDER, written below the
-marker, which the writing loop's writer replaces (the loops' own placeholder,
-`wfstore.py insert --stub`, is a paragraph's goal as one line, or this word
-when it has none). It stays a conflict ("not followed by a paragraph") for a
-node that exists.
+file's end): the place of a paragraph not written yet, and no conflict. Its
+node is placed there, "not written yet" (Markers.place: "unwritten"), and the
+writing loop puts the node's first draft directly below the marker. Create
+node takes a bare marker like any other: it writes the plan file only.
 
 Nothing here writes a source file itself; `add_node` writes a new plan file
 and hands the source with the new marker to its caller's save (the desk's
-"Add node" and `review-desk plan add-node`); `create_node` writes the plan file
-of a marker's unknown id (the desk's "Create node" and `review-desk plan
-create-node`) and, for a bare marker, hands the source with the placeholder
-line to its caller's save. `write_node` is their one writer of plan files.
+"Add node" and `review-desk plan add-node`); `create_node` writes only the
+plan file of a marker's unknown id (the desk's "Create node" and
+`review-desk plan create-node`). `write_node` is their one writer of plan
+files.
 """
 import os
 import re
@@ -60,7 +58,6 @@ _LABELS = re.compile(r"(?:\\label\{[^{}]*\}\s*)+")
 # characters that are no typeset text of their own (a command, a group, an argument's brackets, math
 # shifts, a comment, an alignment tab, a tie, math-only characters)
 _NOT_TEXT = set("\\{}[]$%&~^_#")
-PLACEHOLDER = "paragraph"                  # a new paragraph's line below a bare marker (stubText of the loops)
 WORDS = 8                                   # the words of a paragraph shown (and put in a new node's title)
 
 
@@ -160,7 +157,7 @@ def scan(text, main=False):
 
 class Markers:
     """The markers of the source files: `by_id[id]` -> [{"file", "line", "paragraph"
-    (the paragraph dict or None)}]; `files[name]` -> (paragraphs, markers) of each
+    (the paragraph dict or None), "bare"}]; `files[name]` -> (paragraphs, markers) of each
     file that holds a marker (`main`: the main file, read with its preamble)."""
 
     def __init__(self, files, read_file, main=None):
@@ -175,12 +172,15 @@ class Markers:
             self.files[name] = (paragraphs, markers)
             for mark in markers:
                 para = paragraphs[mark["paragraph"]] if mark["paragraph"] is not None else None
-                self.by_id.setdefault(mark["id"], []).append({"file": name, "line": mark["line"], "paragraph": para})
+                self.by_id.setdefault(mark["id"], []).append({"file": name, "line": mark["line"], "paragraph": para,
+                                                              "bare": mark["bare"]})
 
     def place(self, node_id):
         """The node's place by its marker: {"file", "line", "end_line", "marker_line",
-        "how": "marker"}; {"how": "none", "reason", "conflict": True, ...} when its
-        marker is not on exactly one paragraph alone; None when no marker names it."""
+        "how": "marker"}; for a bare marker, the paragraph not written yet, the
+        marker's line as line and end_line and "unwritten": True; {"how": "none",
+        "reason", "conflict": True, ...} when its marker is on no paragraph alone
+        and not bare; None when no marker names it."""
         hits = self.by_id.get(node_id) or []
         if not hits:
             return None
@@ -190,6 +190,9 @@ class Markers:
                     "reason": "its marker occurs {} times ({})".format(len(hits), where)}
         hit = hits[0]
         para = hit["paragraph"]
+        if para is None and hit["bare"]:
+            return {"file": hit["file"], "line": hit["line"], "end_line": hit["line"], "marker_line": hit["line"],
+                    "how": "marker", "label": None, "unwritten": True, "reason": "not written yet"}
         if para is None:
             return {"how": "none", "missing": True, "conflict": True, "file": hit["file"], "label": None,
                     "reason": "its marker at {} is not directly above a paragraph's first line".format(where)}
@@ -252,7 +255,7 @@ def check(tree, files, read_file, main=None, markers=None):
                 conflicts.append({"file": name, "line": para["line"], "nodes": [m["id"] for m in para["markers"]],
                                   "reason": "two nodes on one paragraph"})
         for mark in marks:
-            if mark["paragraph"] is None:
+            if mark["paragraph"] is None and not mark["bare"]:
                 conflicts.append({"file": name, "line": mark["line"], "nodes": [mark["id"]],
                                   "reason": "a marker not followed by a paragraph"})
             if mark["id"] not in nodes:   # Create node: under `parent`, else `why` not
@@ -343,16 +346,15 @@ def create_parent(tree, index, markers, file_name, mark):
     return section_node(tree, index, file_name, para["line"])
 
 
-def create_node(plan_dir, tree, files, read_file, file_name, line, node_id, main=None, markers=None, save=None):
+def create_node(plan_dir, tree, files, read_file, file_name, line, node_id, main=None, markers=None):
     """Create node: the plan file of the id that the marker at line `line` of
     `file_name` names and that has no plan file: exactly that id, `place:
     marker`, status backlog, the id as its title, under the node whose section
-    holds the paragraph (create_parent). For a bare marker the text with the
-    placeholder line below it (insert_placeholder) goes to `save(new text)`
-    (when the save fails the plan file is removed again). `tree`: placed by
-    plantree.resolve_sources with the same `read_file`. PlanNodeError when that
-    line is not the marker `% plan: <node_id>`, create_parent gives no parent,
-    or the marker is bare and there is no `save`. -> the parent id"""
+    holds the paragraph (create_parent). No source file is written: a bare
+    marker stays bare, the place of a paragraph not written yet. `tree`: placed
+    by plantree.resolve_sources with the same `read_file`. PlanNodeError when
+    that line is not the marker `% plan: <node_id>` or create_parent gives no
+    parent. -> the parent id"""
     markers = markers or Markers(files, read_file, main)
     mark = next((m for m in (markers.files.get(file_name) or ((), ()))[1] if m["line"] == line), None)
     if mark is None or mark["id"] != node_id:
@@ -361,24 +363,8 @@ def create_node(plan_dir, tree, files, read_file, file_name, line, node_id, main
     parent, why = create_parent(tree, index, markers, file_name, mark)
     if not parent:
         raise PlanNodeError("no node {} is created: {}".format(node_id, why))
-    if mark["paragraph"] is None and save is None:
-        raise PlanNodeError("no node {} is created: its marker is followed by no paragraph, and the source cannot be saved "
-                            "with a placeholder line".format(node_id))
     write_node(plan_dir, tree, node_id, parent, file_name, "backlog", title=node_id)
-    if mark["paragraph"] is None:
-        try:
-            save(insert_placeholder(read_file(file_name), line))
-        except BaseException:
-            os.unlink(os.path.join(plan_dir, node_id + ".md"))
-            raise
     return parent
-
-
-def insert_placeholder(text, line):
-    """The text with the line PLACEHOLDER inserted below line `line` (1-based, a bare marker)."""
-    parts = text.split("\n")
-    end = "\r" if parts[line - 1].endswith("\r") else ""
-    return "\n".join(parts[:line] + [PLACEHOLDER + end] + parts[line:])
 
 
 def insert_marker(text, line, node_id):

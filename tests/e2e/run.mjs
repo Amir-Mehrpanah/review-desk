@@ -3480,7 +3480,7 @@ section('markers', 'plan markers: unplanned paragraphs, Add, Remove and Create n
     await page.waitForFunction((ids) => ids.every((i) => !window.reviewDesk.S.plan.nodes[i]),
       [agentNode, `${M.parent}-agent-empty`], { timeout: 15000 }).catch(() => {});
 
-    // e. a paragraph not written yet: a marker over a blank line. Create node writes its placeholder line; the node's
+    // e. a paragraph not written yet: a marker over a blank line. Create node writes only its plan file; the node's
     // Goal tab (under its comments) takes the goal into its goal data, asks Claude for angles, takes an
     // angle of one's own (chosen into the goal data), and Write paragraph posts the write-paragraph loop with the args
     // of the desk's config; a stub of the loop's end (the desk command the loop runs) puts the node on trial
@@ -3493,15 +3493,17 @@ section('markers', 'plan markers: unplanned paragraphs, Add, Remove and Create n
       await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, bare.join('\n'), { timeout: 15000 }).catch(() => {});
       await page.waitForSelector(`#list .conflict-row[data-marker="${gid}"] button.create-node`, { timeout: 20000 });
       await page.click(`#list .conflict-row[data-marker="${gid}"] button.create-node`);
-      const stub = bare.slice(); stub.splice(gat, 0, 'paragraph');
-      await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, stub.join('\n'), { timeout: 15000 }).catch(() => {});
       await page.waitForFunction((id) => { const c = window.reviewDesk.S.planCheck; return c && c.nodes[id] && c.nodes[id].how === 'marker'; },
         gid, { timeout: 15000 }).catch(() => {});
-      const createdBare = { text: fs.readFileSync(srcPath, 'utf8') === stub.join('\n'), editor: (await page.evaluate(() => window.reviewDesk.cm.getValue())) === stub.join('\n'),
+      await page.waitForSelector(`.plan-row[data-id="${gid}"]`, { timeout: 15000 }).catch(() => {});
+      const createdBare = { text: fs.readFileSync(srcPath, 'utf8') === bare.join('\n'), editor: (await page.evaluate(() => window.reviewDesk.cm.getValue())) === bare.join('\n'),
         plan: fs.existsSync(planFile(gid)) && /\nstatus: backlog\n/.test(fs.readFileSync(planFile(gid), 'utf8')),
-        place: await page.evaluate((id) => window.reviewDesk.S.planCheck.nodes[id], gid) };
-      check('Create node on a marker over a blank line writes the placeholder line below it and the plan file (backlog); the node is placed by its marker',
-        createdBare.text && createdBare.editor && createdBare.plan && createdBare.place.how === 'marker' && createdBare.place.line === gat + 1,
+        place: await page.evaluate((id) => window.reviewDesk.S.planCheck.nodes[id], gid),
+        conflicts: await page.evaluate((id) => window.reviewDesk.S.planCheck.conflicts.filter((c) => c.nodes.includes(id)).length, gid),
+        chip: await page.evaluate((id) => [...document.querySelectorAll(`.plan-row[data-id="${id}"] .chip`)].map((c) => c.textContent), gid) };
+      check('Create node on a marker over a blank line writes only the plan file (backlog), the source unchanged; the node is placed by its marker, not written yet, no conflict',
+        createdBare.text && createdBare.editor && createdBare.plan && createdBare.place.how === 'marker' && createdBare.place.unwritten &&
+          createdBare.place.line === gat && createdBare.conflicts === 0 && createdBare.chip.includes('not written yet'),
         JSON.stringify(createdBare));
       await page.click(`.plan-row[data-id="${gid}"]`);
       await page.waitForSelector('#detail .goal-tab');
@@ -3563,8 +3565,8 @@ section('markers', 'plan markers: unplanned paragraphs, Add, Remove and Create n
         (await page.locator(`#detail .thread[data-thread="${writeT.id}"] .request-chip`).count()) === 1 &&
         (await page.evaluate((id) => window.reviewDesk.S.plan.nodes[id].status, gid)) === 'backlog',
         JSON.stringify({ text: writeT.messages[0].text.slice(0, 400), got, want }));
-      // the loop's end, stubbed: the paragraph written over the placeholder, then the desk command the loop runs (deskTrial)
-      const written = stub.slice(); written[gat] = 'Two older works set the scene; neither checks the features a model uses.';
+      // the loop's end, stubbed: the paragraph written directly below its bare marker, then the desk command the loop runs (deskTrial)
+      const written = bare.slice(); written.splice(gat, 0, 'Two older works set the scene; neither checks the features a model uses.');
       fs.writeFileSync(srcPath, written.join('\n'));
       execFileSync(cli, ['--config', args.config, 'plan', 'status', args.project, gid, 'trial'], { stdio: 'pipe' });
       await page.waitForFunction((id) => { const s = document.querySelector(`.plan-row[data-id="${id}"] .status`); return s && s.textContent === '◐'; }, gid, { timeout: 30000 }).catch(() => {});

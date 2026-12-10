@@ -166,10 +166,13 @@ class PlaceTest(unittest.TestCase):
         nodes = tree()["nodes"]
         for node_id, reason in (("c1-scope-p1", "two nodes on one paragraph: c1-scope-p1, c1-scope-p2 above ch/intro.tex:14"),
                                 ("c1-scope-p2", "two nodes on one paragraph: c1-scope-p1, c1-scope-p2 above ch/intro.tex:14"),
-                                ("c1-stray", "its marker at ch/intro.tex:16 is not directly above a paragraph's first line"),
                                 ("c1-twice", "its marker occurs 2 times (ch/intro.tex:19, ch/intro.tex:21)")):
             src = nodes[node_id]["source"]
             self.assertEqual((src["how"], src["reason"], src["conflict"]), ("none", reason, True), node_id)
+        # a bare marker (followed by a blank line) is no conflict: the place of a paragraph not written yet
+        src = nodes["c1-stray"]["source"]
+        self.assertEqual((src["how"], src["line"], src["end_line"], src["marker_line"], src["unwritten"], src.get("conflict")),
+                         ("marker", 16, 16, 16, True, None))
 
 
 class CheckTest(unittest.TestCase):
@@ -182,8 +185,6 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(out["unplanned"][0]["words"], "Second paragraph has no marker.")
         self.assertEqual(sorted((c["line"], tuple(c["nodes"]), c["reason"]) for c in out["conflicts"]), [
             (14, ("c1-scope-p1", "c1-scope-p2"), "two nodes on one paragraph"),
-            (16, ("c1-stray",), "a marker not followed by a paragraph"),
-            (19, ("c1-twice",), "a marker not followed by a paragraph"),
             (19, ("c1-twice",), "one node on 2 markers"),
             (21, ("c1-twice",), "one node on 2 markers"),
             (23, ("c1-ghost",), "a marker naming no plan node"),

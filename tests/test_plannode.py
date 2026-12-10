@@ -202,40 +202,41 @@ class PlanNodeTest(helpers.ServerMixin, unittest.TestCase):
         self.assertIn("neither directly above a prose paragraph", out["error"])
         self.assertNotIn("01-intro-loose.md", os.listdir(self.plans))
 
-    def test_create_node_for_a_bare_marker_writes_its_placeholder_line(self):
+    def test_create_node_for_a_bare_marker_writes_only_its_plan_file(self):
         # a marker followed by a blank line: the place of a paragraph not written yet
         bare = INTRO + "\n% plan: 01-intro-next\n\nLast paragraph.\n"
         helpers.write(self.intro, bare)
         out = self.check()
         stray = [c for c in out["conflicts"] if c["reason"] == "a marker naming no plan node"]
         self.assertEqual([(c["line"], c["parent"], c["why"]) for c in stray], [(9, "01-intro", None)])
+        self.assertEqual([c for c in out["conflicts"] if c["reason"] != "a marker naming no plan node"], [])
         body = {"action": "create", "file": "sec/intro.tex", "line": 9, "node": "01-intro-next"}
-        status, got, _ = self.client.call("/api/p/demo/plannode", dict(body, sha="0" * 40))   # the file changed since
-        self.assertEqual(status, 409, got)
-        self.assertNotIn("01-intro-next.md", os.listdir(self.plans))
-        self.assertEqual(self.read(), bare)
-        status, got, _ = self.client.call("/api/p/demo/plannode", dict(body, sha=out["shas"]["sec/intro.tex"]))
+        status, got, _ = self.client.call("/api/p/demo/plannode", body)
         self.assertEqual(status, 200, got)
-        want = INTRO + "\n% plan: 01-intro-next\n" + planmarks.PLACEHOLDER + "\n\nLast paragraph.\n"
-        self.assertEqual(self.read(), want)
-        self.assertEqual((got["node"], got["file"]), ("01-intro-next", "sec/intro.tex"))
-        self.assertEqual(got["sha"], self.check()["shas"]["sec/intro.tex"])
+        self.assertEqual(self.read(), bare)                       # the source is not written
+        self.assertEqual((got["node"], got["file"], got["sha"]), ("01-intro-next", None, None))
         with open(os.path.join(self.plans, "01-intro-next.md"), encoding="utf-8") as handle:
             self.assertIn("parent: 01-intro\nstatus: backlog\ntitle: 01-intro-next\nplace: marker\n", handle.read())
-        place = self.check()["nodes"]["01-intro-next"]
-        self.assertEqual({k: place[k] for k in ("how", "marker_line", "line", "end_line")},
-                         {"how": "marker", "marker_line": 9, "line": 10, "end_line": 10})
-        # a bare marker of a node that exists stays a conflict: nothing is written for it
+        after = self.check()
+        self.assertEqual(after["conflicts"], [])
+        place = after["nodes"]["01-intro-next"]
+        self.assertEqual({k: place.get(k) for k in ("how", "marker_line", "line", "end_line", "unwritten", "missing", "conflict")},
+                         {"how": "marker", "marker_line": 9, "line": 9, "end_line": 9, "unwritten": True,
+                          "missing": None, "conflict": None})
+        # a bare marker of a node that exists: not written yet, no conflict
         helpers.write(self.intro, INTRO.replace("% plan: 01-intro-p1\nFirst paragraph.\n", "% plan: 01-intro-p1\n"))
-        self.assertTrue(self.check()["nodes"]["01-intro-p1"]["conflict"])
+        out = self.check()
+        self.assertEqual(out["conflicts"], [])
+        self.assertEqual({k: out["nodes"]["01-intro-p1"].get(k) for k in ("how", "unwritten", "conflict")},
+                         {"how": "marker", "unwritten": True, "conflict": None})
 
     def test_create_node_for_a_bare_marker_at_the_end_of_the_file(self):
         helpers.write(self.intro, INTRO + "\n% plan: 01-intro-end")
-        sha = self.check()["shas"]["sec/intro.tex"]
         status, got, _ = self.client.call("/api/p/demo/plannode", {"action": "create", "file": "sec/intro.tex", "line": 9,
-                                                                   "node": "01-intro-end", "sha": sha})
+                                                                   "node": "01-intro-end"})
         self.assertEqual(status, 200, got)
-        self.assertEqual(self.read(), INTRO + "\n% plan: 01-intro-end\n" + planmarks.PLACEHOLDER)
+        self.assertEqual(self.read(), INTRO + "\n% plan: 01-intro-end")
+        self.assertTrue(self.check()["nodes"]["01-intro-end"]["unwritten"])
 
     def cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
@@ -268,11 +269,12 @@ class PlanNodeTest(helpers.ServerMixin, unittest.TestCase):
         self.assertEqual((code, out, err), (0, "01-intro-new\n", ""))
         with open(os.path.join(self.plans, "01-intro-new.md"), encoding="utf-8") as handle:
             self.assertIn("parent: 01-intro\nstatus: backlog\ntitle: 01-intro-new\nplace: marker\n", handle.read())
-        # a bare marker: its placeholder line too
+        # a bare marker: only its plan file, the source stays as it is
         helpers.write(self.intro, self.read() + "\n% plan: 01-intro-bare\n")
+        before = self.read()
         self.assertEqual(self.cli("create-node", "demo", "--id", "01-intro-bare", "--file", "sec/intro.tex", "--line", "10"),
                          (0, "01-intro-bare\n", ""))
-        self.assertTrue(self.read().endswith("\n% plan: 01-intro-bare\n" + planmarks.PLACEHOLDER + "\n"))
+        self.assertEqual(self.read(), before)
         self.assertIn("01-intro-bare.md", os.listdir(self.plans))
 
 

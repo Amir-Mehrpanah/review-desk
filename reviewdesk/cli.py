@@ -17,8 +17,8 @@
     review-desk plan add-node PROJECT --file FILE --line N --parent ID
                                          a plan node and its marker for a paragraph; prints its id
     review-desk plan create-node PROJECT --id ID --file FILE --line N
-                                         the plan file of the id the marker at line N names (backlog)
-                                         (for a marker over nothing, also its placeholder line)
+                                         the plan file of the id the marker at line N names (backlog);
+                                         no source file is written
     review-desk plan goal PROJECT ID     the path of a plan node's goal data (ID.goal.json)
     review-desk plan status PROJECT ID STATUS
                                          a plan node's status (the plans tool, as the page's
@@ -499,8 +499,7 @@ def cmd_plan(args):
     markers = planmarks.Markers(names, read, project["main"])
     if creating:   # the desk's Create node: the marker's unknown id gets its plan file
         tree = plantree.resolve_sources(tree, read, files=names, main=project["main"], markers=markers)
-        planmarks.create_node(plan_dir, tree, names, read, args.file, args.line, args.node_id, project["main"], markers,
-                              save=lambda text: src.save(args.file, text, sha))
+        planmarks.create_node(plan_dir, tree, names, read, args.file, args.line, args.node_id, project["main"], markers)
         print(args.node_id)
         return
     node_id = planmarks.add_node(plan_dir, tree, set(markers.by_id) | set(tree["nodes"]), args.file, read(args.file),
