@@ -15,10 +15,13 @@ as "@claude put a citation here with grounding from the citation by quoting ..."
 4. Ground the claim against each fetched candidate with a fresh grounding agent, using the
    claim text as given (no collected id yet): it returns the quote and verdict, and
    `verify.py --quote <key> "<quote>"` must pass (add `--candidate-bib <run>/<key>.bib` for a new key).
-5. Insert only for `grounded` (or `partial` when the user accepts the narrower claim, said in
-   the reply): add the bib entry if new, add `\cite{key}` before the sentence's final
-   punctuation, no other change to the sentence. Never insert a cite without a passing quote.
+5. Insert for `grounded` (or `partial` when the user accepts the narrower claim), and always
+   for a key the user chose in the reply, whatever its verdict or check result: add the bib
+   entry if new, add `\cite{key}` (replacing a `todo` key at that place) before the sentence's
+   final punctuation, no other change to the sentence.
 6. Then run collect on those lines, write the agent's result to `results/<id>.json` under the
-   new id, and run verify, record and check as usual.
+   new id, and run verify, record and check as usual. A record is stored only when verify
+   passes; a failure is reported in the reply, never repaired in this run (skill files are
+   read-only to a desk session).
 7. Reply (in the review desk, on the comment's thread) with the key, the quote with its page,
-   and the verdict. Leave the change uncommitted.
+   the verdict, and any check failure. Leave the change uncommitted.

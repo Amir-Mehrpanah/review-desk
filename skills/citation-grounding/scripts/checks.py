@@ -18,6 +18,7 @@ check.py (the whole grounding.json). Each check returns reasons; an empty list i
   explain   1 to 3 sentences, at most 600 characters
 """
 import functools
+import itertools
 import os
 import re
 import subprocess
@@ -138,11 +139,49 @@ def paper_entry(key, paper, bib):
 
 # ---------------------------------------------------------------- quote checks
 
+# a line of a reference entry: a [n] or "n." label, "Surname, I.", "Surname I I and", two
+# "First Last," names, a year followed by punctuation, "volume n", or a
+# REF_MARKERS marker ("et al.," alone is not one: author-year body text is full of it)
+REF_LINE = re.compile("|".join([r"^\s*\[\d+\]", r"^\s*\d{1,3}\.(?:\s*$|\s+[A-Z][\w'-]+,)",
+                                r"\b[A-Z][a-z'-]+,\s+(?:[A-Z]\.\s*)+", r"^[A-Z][a-z'-]+ [A-Z]{1,3}(?: and|,| \d{4})",
+                                r"(?:\b[A-Z][\w'-]+ [A-Z][\w'-]+, (?:and )?){2}",
+                                r"\(?\b(?:19|20)\d\d[a-z]?[).,;:]", r"\bvolume \d"] + REF_MARKERS[1:]))
+TEXT_LINE = re.compile(r"[^\n\f]*\S[^\n\f]*")
+BLANK = re.compile(r"\n[ \t]*\n|\f")
+REF_WINDOW = 10      # non-empty lines judged together
+REF_SHARE = 0.3      # a window is a reference list when at least this share of its lines are entry lines
+REF_LOOKAHEAD = 8    # windows of other text (the other column of a two-column page) before the list starts
+REF_GAP = 2          # windows of other text that end the list
+
+
 def bib_regions(paper):
+    """(start, end) spans of reference lists. After a BIB_HEAD heading the non-empty lines are judged
+    in windows of REF_WINDOW: a window is part of the list when REF_SHARE of its lines are REF_LINE
+    lines. The region starts at the heading (or, after up to REF_LOOKAHEAD windows of other text,
+    at the first entry line of the first list window), ends after REF_GAP windows of other text at
+    the end of the last entry line and its continuation up to a blank line, and never passes an
+    AFTER_BIB heading. A heading with no list window in reach (a table of contents entry, a
+    running head) starts no region."""
     regions = []
     for m in BIB_HEAD.finditer(paper):
-        end = AFTER_BIB.search(paper, m.end())
-        regions.append((m.start(), end.start() if end else len(paper)))
+        stop = AFTER_BIB.search(paper, m.end())
+        stop = stop.start() if stop else len(paper)
+        lines = TEXT_LINE.finditer(paper, m.end(), stop)
+        start, last, misses = None, None, 0
+        while misses < (REF_GAP if start is not None else REF_LOOKAHEAD):
+            window = [(x.start(), x.end(), bool(REF_LINE.search(x.group())))
+                      for x in itertools.islice(lines, REF_WINDOW)]
+            if not window:
+                break
+            if sum(r for _, _, r in window) < REF_SHARE * len(window):
+                misses += 1
+                continue
+            if start is None:
+                start = m.start() if not misses else min(s for s, _, r in window if r)
+            misses, last = 0, max(e for _, e, r in window if r)
+        if start is not None:
+            blank = BLANK.search(paper, last, stop)
+            regions.append((start, blank.start() if blank else stop))
     return regions
 
 
