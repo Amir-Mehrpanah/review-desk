@@ -1,0 +1,1015 @@
+{
+  "skill": "academic-writing",
+  "contract": 1,
+  "description": "Rules and reader questions for planning, writing and blind-reading academic prose, by actor, unit, position and role. Critic checks live in academic-critique.",
+  "dimensions": {
+    "actor": {
+      "planner": "Sets a unit's goal and takeaway, proposes angles, breaks the unit into sub-units.",
+      "writer": "Writes or revises the text of one leaf unit.",
+      "critic": "Checks a plan or a text against its goal and the rules; returns issues, no rewrite.",
+      "blind-reader": "Reads the text with no goal, role or history and answers fixed questions."
+    },
+    "step": {
+      "angles": "Planner: state the unit's main takeaway, propose angles for the user to choose from, then stop.",
+      "decompose": "Planner: after the angle is chosen, produce the children.",
+      "draft": "Writer: write the unit from its goal.",
+      "revise": "Writer: change existing text under minimal-edit rules.",
+      "plan": "Critic: check a goal-tree node before anything under it is written.",
+      "rules": "Critic: check text against the general writing rules.",
+      "claims": "Critic: check every claim against its source or its evidence.",
+      "math": "Critic: verify formulas, constants and quantitative claims.",
+      "voice": "Critic: check text against the author's measured habits.",
+      "read": "Blind reader: answer the questions for the unit.",
+      "compare": "Blind reader, second call: compare the answers with the goal tree."
+    },
+    "unit": {
+      "document": "The whole paper, thesis or stand-alone chapter.",
+      "part": "A top-level division: a top-level section of a paper, a chapter of a thesis.",
+      "section": "A module inside a part; may nest.",
+      "paragraph": "One point.",
+      "sentence": "One topic, one action, one stress."
+    },
+    "position": {
+      "opening": "First child of its parent.",
+      "body": "Neither first nor last.",
+      "closing": "Last child of its parent.",
+      "sole": "Only child of its parent."
+    },
+    "parent_position": {
+      "opening": "The enclosing unit is the first child of its own parent.",
+      "body": "The enclosing unit is neither first nor last.",
+      "closing": "The enclosing unit is the last child.",
+      "sole": "The enclosing unit is an only child."
+    },
+    "part_role": {
+      "title": "The title.",
+      "abstract": "The whole story in brief, readable alone.",
+      "introduction": "Problem, why it matters, what is missing, what is contributed.",
+      "background": "What the reader must know that is not new here; notation, preliminaries, setup.",
+      "related-work": "What is known, how the works relate, where this one sits.",
+      "method": "The idea and why it should work; method, theory, derivation.",
+      "results": "Whether each claim is supported; experiments, evidence.",
+      "discussion": "What the results mean and how far they hold; limitations.",
+      "conclusion": "What the reader should remember.",
+      "appendix": "Detail most readers will not need."
+    },
+    "paragraph_role": {
+      "context": "Orients: the territory, why it matters, the problem and its objects.",
+      "gap": "States what is unknown, missing or wrong in what exists.",
+      "contribution": "States what this work does and finds.",
+      "roadmap": "Says what comes where.",
+      "prior-work": "Reports one theme of prior work and how this work differs.",
+      "definition": "Fixes objects, notation, setup or a new concept.",
+      "method": "Says what is done and why: a step, a derivation, a setup.",
+      "result": "Question, evidence, answer.",
+      "interpretation": "Says what a result or formal statement means.",
+      "limitation": "States a limit of the work and what is left open.",
+      "conclusion": "Restates what was done, answers the question, gives the consequence.",
+      "transition": "Hands over from one section to the next.",
+      "statement": "A formal statement: theorem, proposition, lemma, corollary, definition.",
+      "caption": "The caption of a figure or table."
+    },
+    "sentence_role": {
+      "claim": "Asserts a finding, an interpretation or a consequence.",
+      "evidence": "Supports a claim: a number, an observation, an example, a pointer to a figure or table.",
+      "definition": "Fixes, glosses or recalls a term or symbol.",
+      "prior-work": "Says what is known or what others did or claim.",
+      "link": "Navigates: transition, signpost, recap, pointer, lead-in, motivation of what follows.",
+      "action": "Says what this work does, chooses or uses, and why.",
+      "limit": "Says what is missing, uncertain or left open."
+    },
+    "shape": {
+      "point-first": "The paragraph's opening states its point.",
+      "point-last": "The paragraph's last sentence is its point.",
+      "list": "Parallel items of one kind."
+    },
+    "genre": {
+      "paper": "Conference or journal paper under a page limit.",
+      "thesis": "Thesis or book-length text.",
+      "kappa": "Summary chapter of a compilation thesis."
+    },
+    "math": {
+      "yes": "The unit contains formulas, theorems or proofs."
+    },
+    "voice": {
+      "author": "Apply the author's measured voice: the critic's voice step checks it; the writer receives only the standing wording rules."
+    },
+    "revise": {
+      "yes": "The text under review is a revision of existing text (critic)."
+    },
+    "run_step": {
+      "setup": "Orchestrating session: build the writing task record.",
+      "filter": "Orchestrating session: filter returned writing items.",
+      "report": "Orchestrating session: report a writing run.",
+      "checks": "Orchestrating session: the writing checks run on the changed text before the report."
+    }
+  },
+  "always": [],
+  "routes": [
+    {
+      "when": {
+        "actor": "planner"
+      },
+      "files": [
+        "planner/common.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "step": "angles"
+      },
+      "files": [
+        "planner/angles.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "document"
+      },
+      "files": [
+        "planner/unit/document.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "step": "decompose",
+        "unit": "document"
+      },
+      "files": [
+        "planner/unit/document-structure.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "part"
+      },
+      "files": [
+        "planner/unit/part.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "section"
+      },
+      "files": [
+        "planner/unit/section.md",
+        "planner/unit/section-layout.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "step": "decompose",
+        "unit": [
+          "document",
+          "part",
+          "section"
+        ]
+      },
+      "files": [
+        "planner/consult.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "paragraph"
+      },
+      "files": [
+        "planner/unit/paragraph.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "sentence"
+      },
+      "files": [
+        "planner/unit/sentence.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "title"
+      },
+      "files": [
+        "planner/role/part/title.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "abstract"
+      },
+      "files": [
+        "planner/role/part/abstract.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "introduction"
+      },
+      "files": [
+        "planner/role/part/introduction.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "background"
+      },
+      "files": [
+        "planner/role/part/background.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "related-work"
+      },
+      "files": [
+        "planner/role/part/related-work.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "method"
+      },
+      "files": [
+        "planner/role/part/method.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "results"
+      },
+      "files": [
+        "planner/role/part/results.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "discussion"
+      },
+      "files": [
+        "planner/role/part/discussion.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "conclusion"
+      },
+      "files": [
+        "planner/role/part/conclusion.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "appendix"
+      },
+      "files": [
+        "planner/role/part/appendix.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "paragraph",
+        "paragraph_role": "context"
+      },
+      "files": [
+        "planner/role/paragraph/context.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "paragraph",
+        "paragraph_role": "gap"
+      },
+      "files": [
+        "planner/role/paragraph/gap.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "paragraph",
+        "paragraph_role": "contribution"
+      },
+      "files": [
+        "planner/role/paragraph/contribution.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "paragraph",
+        "paragraph_role": "prior-work"
+      },
+      "files": [
+        "planner/role/paragraph/prior-work.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "paragraph",
+        "paragraph_role": "definition"
+      },
+      "files": [
+        "planner/role/paragraph/definition.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "paragraph",
+        "paragraph_role": "method"
+      },
+      "files": [
+        "planner/role/paragraph/method.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "paragraph",
+        "paragraph_role": "result"
+      },
+      "files": [
+        "planner/role/paragraph/result.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "paragraph",
+        "paragraph_role": "interpretation"
+      },
+      "files": [
+        "planner/role/paragraph/interpretation.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "paragraph",
+        "paragraph_role": "limitation"
+      },
+      "files": [
+        "planner/role/paragraph/limitation.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "paragraph",
+        "paragraph_role": "caption"
+      },
+      "files": [
+        "planner/role/paragraph/caption.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "step": "decompose",
+        "unit": [
+          "part",
+          "section"
+        ]
+      },
+      "files": [
+        "planner/position/paragraph-body.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "paragraph",
+        "position": "body"
+      },
+      "files": [
+        "planner/position/paragraph-body.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "unit": "paragraph",
+        "paragraph_role": "transition"
+      },
+      "files": [
+        "planner/role/paragraph/transition.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "genre": "paper"
+      },
+      "files": [
+        "planner/genre/paper.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "genre": "kappa"
+      },
+      "files": [
+        "planner/genre/kappa.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "planner",
+        "math": "yes"
+      },
+      "files": [
+        "planner/genre/math.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer"
+      },
+      "files": [
+        "writer/common.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "unit": [
+          "sentence",
+          "paragraph"
+        ]
+      },
+      "files": [
+        "writer/unit/sentence-order.md",
+        "writer/unit/sentence-core.md",
+        "writer/unit/sentence-words.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "unit": "sentence",
+        "position": [
+          "opening",
+          "sole"
+        ]
+      },
+      "files": [
+        "writer/position/sentence-opening.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "unit": "sentence",
+        "position": "body"
+      },
+      "files": [
+        "writer/position/sentence-body.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "unit": "sentence",
+        "position": [
+          "closing",
+          "sole"
+        ]
+      },
+      "files": [
+        "writer/position/sentence-closing.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "unit": "paragraph"
+      },
+      "files": [
+        "writer/unit/paragraph.md",
+        "writer/position/sentence-opening.md",
+        "writer/position/sentence-body.md",
+        "writer/position/sentence-closing.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "unit": "paragraph",
+        "position": [
+          "opening",
+          "sole"
+        ]
+      },
+      "files": [
+        "writer/position/paragraph-opening.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "unit": "paragraph",
+        "position": [
+          "closing",
+          "sole"
+        ]
+      },
+      "files": [
+        "writer/position/paragraph-closing.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "unit": "sentence",
+        "position": [
+          "opening",
+          "sole"
+        ],
+        "parent_position": [
+          "opening",
+          "sole"
+        ]
+      },
+      "files": [
+        "writer/position/paragraph-opening.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "unit": "sentence",
+        "position": [
+          "closing",
+          "sole"
+        ],
+        "parent_position": [
+          "closing",
+          "sole"
+        ]
+      },
+      "files": [
+        "writer/position/paragraph-closing.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "unit": "paragraph",
+        "position": "body"
+      },
+      "files": [
+        "writer/position/paragraph-body.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "unit": "sentence",
+        "position": [
+          "opening",
+          "closing",
+          "sole"
+        ],
+        "parent_position": "body"
+      },
+      "files": [
+        "writer/position/paragraph-body.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "shape": "point-first"
+      },
+      "files": [
+        "writer/shape/point-first.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "shape": "point-last"
+      },
+      "files": [
+        "writer/shape/point-last.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "shape": "list"
+      },
+      "files": [
+        "writer/shape/list.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "sentence_role": "claim"
+      },
+      "files": [
+        "writer/role/sentence/claim.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "sentence_role": "evidence"
+      },
+      "files": [
+        "writer/role/sentence/evidence.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "sentence_role": "definition"
+      },
+      "files": [
+        "writer/role/sentence/definition.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "sentence_role": "prior-work"
+      },
+      "files": [
+        "writer/role/sentence/prior-work.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "sentence_role": "link"
+      },
+      "files": [
+        "writer/role/sentence/link.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "sentence_role": "action"
+      },
+      "files": [
+        "writer/role/sentence/action.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "sentence_role": "limit"
+      },
+      "files": [
+        "writer/role/sentence/limit.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "paragraph_role": "context"
+      },
+      "files": [
+        "writer/role/paragraph/context.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "paragraph_role": "gap"
+      },
+      "files": [
+        "writer/role/paragraph/gap.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "paragraph_role": "contribution"
+      },
+      "files": [
+        "writer/role/paragraph/contribution.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "paragraph_role": "roadmap"
+      },
+      "files": [
+        "writer/role/paragraph/roadmap.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "paragraph_role": "prior-work"
+      },
+      "files": [
+        "writer/role/paragraph/prior-work.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "paragraph_role": "definition"
+      },
+      "files": [
+        "writer/role/paragraph/definition.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "paragraph_role": "method"
+      },
+      "files": [
+        "writer/role/paragraph/method.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "paragraph_role": "result"
+      },
+      "files": [
+        "writer/role/paragraph/result.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "paragraph_role": "interpretation"
+      },
+      "files": [
+        "writer/role/paragraph/interpretation.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "paragraph_role": "limitation"
+      },
+      "files": [
+        "writer/role/paragraph/limitation.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "paragraph_role": "conclusion"
+      },
+      "files": [
+        "writer/role/paragraph/conclusion.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "paragraph_role": "statement"
+      },
+      "files": [
+        "writer/role/paragraph/statement.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "paragraph_role": "caption"
+      },
+      "files": [
+        "writer/role/paragraph/caption.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "paragraph_role": "transition"
+      },
+      "files": [
+        "writer/role/paragraph/transition.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "part_role": "title"
+      },
+      "files": [
+        "writer/role/part/title.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "part_role": "abstract"
+      },
+      "files": [
+        "writer/role/part/abstract.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "genre": "paper"
+      },
+      "files": [
+        "writer/genre/paper.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "genre": "kappa"
+      },
+      "files": [
+        "writer/genre/kappa.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "math": "yes"
+      },
+      "files": [
+        "writer/genre/math.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "step": "draft"
+      },
+      "files": [
+        "writer/step/draft.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "writer",
+        "step": "revise"
+      },
+      "files": [
+        "writer/step/revise.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "blind-reader",
+        "step": "read",
+        "unit": "sentence"
+      },
+      "files": [
+        "blind-reader/sentence.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "blind-reader",
+        "step": "read",
+        "unit": "paragraph"
+      },
+      "files": [
+        "blind-reader/paragraph.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "blind-reader",
+        "step": "read",
+        "unit": "section"
+      },
+      "files": [
+        "blind-reader/section.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "blind-reader",
+        "step": "read",
+        "unit": "part"
+      },
+      "files": [
+        "blind-reader/part.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "blind-reader",
+        "step": "read",
+        "unit": "document"
+      },
+      "files": [
+        "blind-reader/document.md",
+        "blind-reader/document-miniatures.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "blind-reader",
+        "step": "compare"
+      },
+      "files": [
+        "blind-reader/compare.md"
+      ]
+    },
+    {
+      "when": {
+        "run_step": "setup"
+      },
+      "files": [
+        "run/setup.md"
+      ]
+    },
+    {
+      "when": {
+        "run_step": "filter"
+      },
+      "files": [
+        "run/filter.md"
+      ]
+    },
+    {
+      "when": {
+        "run_step": "checks"
+      },
+      "files": [
+        "run/checks.md"
+      ]
+    },
+    {
+      "when": {
+        "run_step": "report"
+      },
+      "files": [
+        "run/report.md"
+      ]
+    }
+  ],
+  "max_lines": 40,
+  "paired": "academic-critique"
+}

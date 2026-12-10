@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "angle.schema.json",
+  "title": "angle",
+  "description": "One way to present a unit's point, proposed by the planner in one round of the angles step.",
+  "type": "object",
+  "required": ["id", "round", "label", "axis", "summary", "foregrounds", "gives_up", "rank", "serves_takeaway"],
+  "additionalProperties": false,
+  "properties": {
+    "id":              { "type": "string", "description": "unique within the node, e.g. r1a, r2b" },
+    "round":           { "type": "integer", "minimum": 1, "description": "the round of generation that produced this angle" },
+    "label":           { "type": "string", "description": "three to six words" },
+    "axis":            { "type": "string", "description": "the axis on which this angle differs from the others of its round" },
+    "summary":         { "type": "string", "description": "one sentence: how the unit would run" },
+    "foregrounds":     { "type": "string", "description": "what it puts forward" },
+    "gives_up":        { "type": "string", "description": "what it gives up" },
+    "rank":            { "type": "integer", "minimum": 1, "description": "1 serves the node's takeaway most directly, within its round" },
+    "serves_takeaway": { "type": "string", "description": "one line: how this angle serves the node's main takeaway" },
+    "variant_of":      { "type": "string", "description": "later rounds: id of the angle this one varies" },
+    "change_applied":  { "type": "string", "description": "later rounds: the user's requested change, verbatim" }
+  }
+}

@@ -19,6 +19,12 @@ its own data in `var/`.
 - LuaLaTeX, only for warm builds and the two fast compile levels.
 - The Claude Code CLI (`claude`), only for `@claude` requests.
 - Node 18+ and `playwright-core`, only for the browser tests.
+- The Claude skills in `skills/` (orchestrator, relay, academic-writing,
+  academic-critique, citation-grounding, rigorous-math), only for the writing
+  loop and citation grounding. `skills/sync.sh install` copies them into
+  `~/.claude/skills`; `skills/sync.sh` copies the installed ones back here.
+  The list is derived: orchestrator, relay, and every skill the desk's code or
+  the workflow engine names.
 
 ## Quick start
 

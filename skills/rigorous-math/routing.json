@@ -1,0 +1,166 @@
+{
+  "skill": "rigorous-math",
+  "contract": 1,
+  "description": "Rules for proving, formalizing, planning proofs and verifying mathematical texts, with correctness established by tools: Lean 4 with Mathlib, SymPy, and seeded numerical counterexample search.",
+  "dimensions": {
+    "task": {
+      "prove": "Prove, show or derive a statement that is already formal.",
+      "formalize": "Turn an informal English claim into candidate formal statements, without proving them.",
+      "plan": "Decompose a statement too large to attack directly into lemmas and assumptions.",
+      "verify": "Check a supplied mathematical text (statements, proofs, assumptions, equations)."
+    },
+    "object": {
+      "identity": "An equality or symbolic step: expansion, derivative, series, integral, matrix identity.",
+      "bound": "An inequality or an asymptotic claim.",
+      "assumption": "A hypothesis whose defensibility is in question.",
+      "lemma": "A lemma, proposition or theorem together with its proof, to be checked in isolation."
+    },
+    "output": {
+      "formal": "The agent writes formal mathematical text itself (statements, derivations, proofs).",
+      "report": "The agent returns a verification report on a text."
+    },
+    "method": {
+      "lean": "The claim is to be checked by a Lean 4 proof against Mathlib (exact statements whose objects exist in Mathlib).",
+      "symbolic": "The claim is to be checked by SymPy (closed-form identities, derivatives or Hessians of explicit formulas, fixed dimension).",
+      "numeric": "The claim is to be tested by a seeded randomized and adversarial counterexample search (bounds, rates, claims about networks or distributions)."
+    }
+  },
+  "always": [
+    "core.md",
+    "route.md"
+  ],
+  "routes": [
+    {
+      "when": {
+        "task": "prove"
+      },
+      "files": [
+        "task/prove.md"
+      ]
+    },
+    {
+      "when": {
+        "task": "formalize"
+      },
+      "files": [
+        "task/formalize.md"
+      ]
+    },
+    {
+      "when": {
+        "task": "plan"
+      },
+      "files": [
+        "task/plan.md"
+      ]
+    },
+    {
+      "when": {
+        "task": "verify"
+      },
+      "files": [
+        "task/verify.md"
+      ]
+    },
+    {
+      "when": {
+        "task": [
+          "plan",
+          "verify"
+        ]
+      },
+      "files": [
+        "object/assumption.md"
+      ]
+    },
+    {
+      "when": {
+        "object": "assumption"
+      },
+      "files": [
+        "object/assumption.md"
+      ]
+    },
+    {
+      "when": {
+        "object": "identity"
+      },
+      "files": [
+        "object/identity.md"
+      ]
+    },
+    {
+      "when": {
+        "object": "bound"
+      },
+      "files": [
+        "object/bound.md"
+      ]
+    },
+    {
+      "when": {
+        "object": "lemma"
+      },
+      "files": [
+        "object/lemma.md"
+      ]
+    },
+    {
+      "when": {
+        "output": "formal"
+      },
+      "files": [
+        "output/formal.md",
+        "output/report.md"
+      ]
+    },
+    {
+      "when": {
+        "output": "report"
+      },
+      "files": [
+        "output/report.md"
+      ]
+    },
+    {
+      "when": {
+        "method": "lean"
+      },
+      "files": [
+        "method/lean.md",
+        "lean/statement.md",
+        "lean/search.md"
+      ]
+    },
+    {
+      "when": {
+        "method": "lean",
+        "task": [
+          "prove",
+          "verify",
+          "plan"
+        ]
+      },
+      "files": [
+        "lean/attempts.md"
+      ]
+    },
+    {
+      "when": {
+        "method": "symbolic"
+      },
+      "files": [
+        "method/symbolic.md"
+      ]
+    },
+    {
+      "when": {
+        "method": "numeric"
+      },
+      "files": [
+        "method/numeric.md"
+      ]
+    }
+  ],
+  "max_lines": 40
+}

@@ -1,0 +1,155 @@
+{
+  "skill": "orchestrator",
+  "contract": 1,
+  "description": "Generic procedure for an orchestrating agent that runs roles (planner, writer, critic, math check, blind reader) on a unit of work until it converges, and reports to the user.",
+  "dimensions": {
+    "step": {
+      "setup": "Turning the user's request into a task record before any role is briefed: purpose, requests, decisions, scope.",
+      "angles": "The planner has proposed or must propose angles for a unit, and the user's choice is needed before decomposition.",
+      "brief": "Briefing one role agent: filling its prompt and obtaining, through the relay, the rule text it receives.",
+      "filter": "Deciding which items returned by a critic, math check or other role survive, and recording each in the ledger.",
+      "converge": "Deciding after a round whether to send items back to the writer, stop, or restart the unit from its purpose.",
+      "blind": "Running a blind reader on the finished unit and acting on its answers compared with the goal.",
+      "checks": "Acting on the mechanical checks run before reporting: scope of the change, no commit, and the calling skill's checks.",
+      "report": "Writing the report of a finished run to the user.",
+      "variants": "Comparing two versions of a unit for the user.",
+      "fix": "An error made by an agent, a workflow or a tool is being fixed: finding its cause, placing the guard, searching for the same act elsewhere, accepting the fix."
+    },
+    "scale": {
+      "single": "The run covers one unit of work.",
+      "batch": "The run covers several units, in one file or across files."
+    },
+    "agents": {
+      "subagents": "Each role runs as a separate fresh agent spawned by the orchestrator or its workflow.",
+      "inline": "No subagents are available; the orchestrating agent runs every role itself as a labelled pass."
+    }
+  },
+  "always": [],
+  "routes": [
+    {
+      "when": {
+        "step": "setup"
+      },
+      "files": [
+        "step/setup.md"
+      ]
+    },
+    {
+      "when": {
+        "step": "angles"
+      },
+      "files": [
+        "step/angles.md"
+      ]
+    },
+    {
+      "when": {
+        "step": "brief"
+      },
+      "files": [
+        "step/brief.md",
+        "step/relay.md"
+      ]
+    },
+    {
+      "when": {
+        "step": "filter"
+      },
+      "files": [
+        "step/filter.md"
+      ]
+    },
+    {
+      "when": {
+        "step": [
+          "filter",
+          "converge"
+        ]
+      },
+      "files": [
+        "step/ledger.md"
+      ]
+    },
+    {
+      "when": {
+        "step": "converge"
+      },
+      "files": [
+        "step/converge.md"
+      ]
+    },
+    {
+      "when": {
+        "step": "blind"
+      },
+      "files": [
+        "step/blind.md"
+      ]
+    },
+    {
+      "when": {
+        "step": "checks"
+      },
+      "files": [
+        "step/checks.md"
+      ]
+    },
+    {
+      "when": {
+        "step": "report"
+      },
+      "files": [
+        "step/to-user.md"
+      ]
+    },
+    {
+      "when": {
+        "step": "fix"
+      },
+      "files": [
+        "step/fix.md"
+      ]
+    },
+    {
+      "when": {
+        "step": "variants"
+      },
+      "files": [
+        "step/variants.md"
+      ]
+    },
+    {
+      "when": {
+        "scale": "single"
+      },
+      "files": [
+        "scale/single.md"
+      ]
+    },
+    {
+      "when": {
+        "scale": "batch"
+      },
+      "files": [
+        "scale/batch.md"
+      ]
+    },
+    {
+      "when": {
+        "agents": "subagents"
+      },
+      "files": [
+        "agents/subagents.md"
+      ]
+    },
+    {
+      "when": {
+        "agents": "inline"
+      },
+      "files": [
+        "agents/inline.md"
+      ]
+    }
+  ],
+  "max_lines": 40
+}

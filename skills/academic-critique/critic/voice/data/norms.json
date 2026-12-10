@@ -1,0 +1,3015 @@
+{
+ "corpus": {
+  "papers": {
+   "A": {
+    "sentences": 180,
+    "words": 3883,
+    "paragraphs_all": 62,
+    "paragraphs_prose": 44,
+    "paragraphs_prose_non_abstract": 43,
+    "section_units": 13
+   },
+   "C": {
+    "sentences": 205,
+    "words": 4522,
+    "paragraphs_all": 82,
+    "paragraphs_prose": 73,
+    "paragraphs_prose_non_abstract": 72,
+    "section_units": 19
+   },
+   "D": {
+    "sentences": 196,
+    "words": 4005,
+    "paragraphs_all": 83,
+    "paragraphs_prose": 65,
+    "paragraphs_prose_non_abstract": 64,
+    "section_units": 13
+   },
+   "E": {
+    "sentences": 143,
+    "words": 2907,
+    "paragraphs_all": 36,
+    "paragraphs_prose": 33,
+    "paragraphs_prose_non_abstract": 32,
+    "section_units": 12
+   }
+  },
+  "pooled": {
+   "sentences": 724,
+   "words": 15317,
+   "paragraphs_all": 263,
+   "paragraphs_prose": 215,
+   "paragraphs_prose_non_abstract": 211,
+   "section_units": 57
+  },
+  "conventions": "main text, abstract through conclusion, no appendix; inline math and a display equation count as one word each, a citation as zero words; floats, captions, footnotes and proofs dropped; list items and theorem-like bodies are paragraphs of their own; paragraph statistics use prose paragraphs outside the abstract unless marked 'all'.",
+  "heuristics": "passive = a form of 'be', up to two adverbs, a past participle; 'we' = the pronoun anywhere in the sentence; connective = one of a fixed list at the start of the sentence, broad sense (includes This, These, As, To, In this)."
+ },
+ "threshold_rules": {
+  "p90max": "flag beyond the highest per-paper p90 of the metric",
+  "ratemax": "flag an event that occurs in at most the stated share of the papers' paragraphs",
+  "doc": "unit of 2000 words or more: flag a rate below 0.5 x the lowest paper or above 1.5 x the highest paper",
+  "section": "unit of 150 to 1999 words: flag a rate above the p90 over the 39 section units of 150 words or more",
+  "short": "a rate is not judged on a unit under 150 words; use the paragraph counts instead"
+ },
+ "sentence": {
+  "length": {
+   "mean": {
+    "A": 21.6,
+    "C": 22.1,
+    "D": 20.4,
+    "E": 20.3,
+    "pooled": 21.2
+   },
+   "median": {
+    "A": 20.0,
+    "C": 22,
+    "D": 20.0,
+    "E": 19,
+    "pooled": 20.0
+   },
+   "p10": {
+    "A": 11.0,
+    "C": 11.4,
+    "D": 11.0,
+    "E": 11.2,
+    "pooled": 11.0
+   },
+   "p90": {
+    "A": 34.0,
+    "C": 34.0,
+    "D": 30.0,
+    "E": 32.0,
+    "pooled": 32.0
+   },
+   "gt30": {
+    "A": [
+     26,
+     180
+    ],
+    "C": [
+     31,
+     205
+    ],
+    "D": [
+     18,
+     196
+    ],
+    "E": [
+     19,
+     143
+    ],
+    "pooled": [
+     94,
+     724
+    ]
+   },
+   "gt34": {
+    "A": [
+     16,
+     180
+    ],
+    "C": [
+     18,
+     205
+    ],
+    "D": [
+     10,
+     196
+    ],
+    "E": [
+     8,
+     143
+    ],
+    "pooled": [
+     52,
+     724
+    ]
+   },
+   "gt40": {
+    "A": [
+     7,
+     180
+    ],
+    "C": [
+     7,
+     205
+    ],
+    "D": [
+     2,
+     196
+    ],
+    "E": [
+     1,
+     143
+    ],
+    "pooled": [
+     17,
+     724
+    ]
+   },
+   "le12": {
+    "A": [
+     27,
+     180
+    ],
+    "C": [
+     31,
+     205
+    ],
+    "D": [
+     28,
+     196
+    ],
+    "E": [
+     21,
+     143
+    ],
+    "pooled": [
+     107,
+     724
+    ]
+   },
+   "flag": {
+    "rule": "p90max",
+    "over_words": 34,
+    "hard_over_words": 40
+   }
+  },
+  "commas": {
+   "mean": {
+    "A": 1.42,
+    "C": 1.55,
+    "D": 1.37,
+    "E": 1.38,
+    "pooled": 1.44
+   },
+   "p90": {
+    "A": 3.0,
+    "C": 3.0,
+    "D": 3.0,
+    "E": 3.0,
+    "pooled": 3.0
+   },
+   "ge4": {
+    "A": [
+     8,
+     180
+    ],
+    "C": [
+     14,
+     205
+    ],
+    "D": [
+     12,
+     196
+    ],
+    "E": [
+     8,
+     143
+    ],
+    "pooled": [
+     42,
+     724
+    ]
+   },
+   "flag": {
+    "rule": "p90max",
+    "at_least": 4
+   }
+  },
+  "passive": {
+   "share": {
+    "A": 0.3056,
+    "C": 0.2098,
+    "D": 0.1786,
+    "E": 0.2098,
+    "pooled": 0.2251
+   },
+   "count_of": {
+    "A": [
+     55,
+     180
+    ],
+    "C": [
+     43,
+     205
+    ],
+    "D": [
+     35,
+     196
+    ],
+    "E": [
+     30,
+     143
+    ],
+    "pooled": [
+     163,
+     724
+    ]
+   }
+  },
+  "we": {
+   "share": {
+    "A": 0.4056,
+    "C": 0.4488,
+    "D": 0.3163,
+    "E": 0.3986,
+    "pooled": 0.3923
+   },
+   "count_of": {
+    "A": [
+     73,
+     180
+    ],
+    "C": [
+     92,
+     205
+    ],
+    "D": [
+     62,
+     196
+    ],
+    "E": [
+     57,
+     143
+    ],
+    "pooled": [
+     284,
+     724
+    ]
+   },
+   "start_we": {
+    "A": 0.1333,
+    "C": 0.0927,
+    "D": 0.102,
+    "E": 0.1958,
+    "pooled": 0.1257
+   }
+  },
+  "connective_any": {
+   "A": 0.4389,
+   "C": 0.5073,
+   "D": 0.4745,
+   "E": 0.2448,
+   "pooled": 0.4296
+  },
+  "connective_narrow": {
+   "A": 0.1833,
+   "C": 0.1561,
+   "D": 0.1122,
+   "E": 0.0699,
+   "pooled": 0.134
+  },
+  "connective_This": {
+   "A": 0.0778,
+   "C": 0.1073,
+   "D": 0.0714,
+   "E": 0.0699,
+   "pooled": 0.0829
+  },
+  "connective_top_counts": {
+   "A": {
+    "This": [
+     14,
+     180
+    ],
+    "Therefore": [
+     11,
+     180
+    ],
+    "Finally": [
+     5,
+     180
+    ],
+    "In this": [
+     5,
+     180
+    ],
+    "Moreover": [
+     4,
+     180
+    ],
+    "However": [
+     4,
+     180
+    ],
+    "Note that": [
+     4,
+     180
+    ],
+    "Despite": [
+     3,
+     180
+    ],
+    "Hence": [
+     3,
+     180
+    ],
+    "Given": [
+     3,
+     180
+    ],
+    "While": [
+     2,
+     180
+    ],
+    "Thus": [
+     2,
+     180
+    ],
+    "Furthermore": [
+     2,
+     180
+    ],
+    "Since": [
+     2,
+     180
+    ],
+    "Although": [
+     2,
+     180
+    ],
+    "Nonetheless": [
+     2,
+     180
+    ]
+   },
+   "C": {
+    "This": [
+     22,
+     205
+    ],
+    "To": [
+     9,
+     205
+    ],
+    "However": [
+     8,
+     205
+    ],
+    "Thus": [
+     5,
+     205
+    ],
+    "As": [
+     5,
+     205
+    ],
+    "In this": [
+     5,
+     205
+    ],
+    "Since": [
+     5,
+     205
+    ],
+    "Specifically": [
+     4,
+     205
+    ],
+    "Nonetheless": [
+     4,
+     205
+    ],
+    "Given": [
+     4,
+     205
+    ],
+    "Finally": [
+     3,
+     205
+    ],
+    "These": [
+     3,
+     205
+    ],
+    "While": [
+     3,
+     205
+    ],
+    "Therefore": [
+     2,
+     205
+    ],
+    "Moreover": [
+     2,
+     205
+    ],
+    "To this end": [
+     2,
+     205
+    ]
+   },
+   "D": {
+    "This": [
+     14,
+     196
+    ],
+    "As": [
+     11,
+     196
+    ],
+    "While": [
+     7,
+     196
+    ],
+    "These": [
+     5,
+     196
+    ],
+    "Moreover": [
+     5,
+     196
+    ],
+    "In contrast": [
+     4,
+     196
+    ],
+    "To": [
+     4,
+     196
+    ],
+    "In this": [
+     3,
+     196
+    ],
+    "Since": [
+     3,
+     196
+    ],
+    "Also": [
+     3,
+     196
+    ],
+    "Then": [
+     3,
+     196
+    ],
+    "Finally": [
+     2,
+     196
+    ],
+    "Despite": [
+     2,
+     196
+    ],
+    "Although": [
+     2,
+     196
+    ],
+    "Specifically": [
+     2,
+     196
+    ],
+    "Hence": [
+     2,
+     196
+    ]
+   },
+   "E": {
+    "This": [
+     10,
+     143
+    ],
+    "However": [
+     3,
+     143
+    ],
+    "In this": [
+     3,
+     143
+    ],
+    "Finally": [
+     2,
+     143
+    ],
+    "Moreover": [
+     2,
+     143
+    ],
+    "Here": [
+     2,
+     143
+    ],
+    "Since": [
+     2,
+     143
+    ],
+    "Instead": [
+     1,
+     143
+    ],
+    "Similarly": [
+     1,
+     143
+    ],
+    "To": [
+     1,
+     143
+    ],
+    "If": [
+     1,
+     143
+    ],
+    "Despite": [
+     1,
+     143
+    ],
+    "Furthermore": [
+     1,
+     143
+    ],
+    "These": [
+     1,
+     143
+    ],
+    "For example": [
+     1,
+     143
+    ],
+    "Therefore": [
+     1,
+     143
+    ]
+   },
+   "pooled": {
+    "This": [
+     60,
+     724
+    ],
+    "As": [
+     18,
+     724
+    ],
+    "However": [
+     17,
+     724
+    ],
+    "In this": [
+     16,
+     724
+    ],
+    "Therefore": [
+     15,
+     724
+    ],
+    "To": [
+     15,
+     724
+    ],
+    "Moreover": [
+     13,
+     724
+    ],
+    "Finally": [
+     12,
+     724
+    ],
+    "While": [
+     12,
+     724
+    ],
+    "Since": [
+     12,
+     724
+    ],
+    "These": [
+     9,
+     724
+    ],
+    "Thus": [
+     8,
+     724
+    ],
+    "Given": [
+     7,
+     724
+    ],
+    "Despite": [
+     6,
+     724
+    ],
+    "Furthermore": [
+     6,
+     724
+    ],
+    "Nonetheless": [
+     6,
+     724
+    ]
+   }
+  },
+  "narrow_list": [
+   "However",
+   "Therefore",
+   "Thus",
+   "Hence",
+   "Moreover",
+   "Furthermore",
+   "Finally",
+   "Nonetheless",
+   "Specifically",
+   "In contrast",
+   "Next",
+   "In addition"
+  ],
+  "opener_kind": {
+   "A": {
+    "subject_first_or_other": [
+     134,
+     180
+    ],
+    "prepositional_phrase": [
+     26,
+     180
+    ],
+    "subordinate_clause": [
+     13,
+     180
+    ],
+    "participial_clause": [
+     6,
+     180
+    ],
+    "infinitive_clause": [
+     1,
+     180
+    ]
+   },
+   "C": {
+    "subject_first_or_other": [
+     139,
+     205
+    ],
+    "prepositional_phrase": [
+     36,
+     205
+    ],
+    "subordinate_clause": [
+     16,
+     205
+    ],
+    "infinitive_clause": [
+     9,
+     205
+    ],
+    "participial_clause": [
+     5,
+     205
+    ]
+   },
+   "D": {
+    "subject_first_or_other": [
+     134,
+     196
+    ],
+    "prepositional_phrase": [
+     29,
+     196
+    ],
+    "subordinate_clause": [
+     23,
+     196
+    ],
+    "participial_clause": [
+     6,
+     196
+    ],
+    "infinitive_clause": [
+     4,
+     196
+    ]
+   },
+   "E": {
+    "subject_first_or_other": [
+     108,
+     143
+    ],
+    "prepositional_phrase": [
+     29,
+     143
+    ],
+    "subordinate_clause": [
+     3,
+     143
+    ],
+    "participial_clause": [
+     2,
+     143
+    ],
+    "infinitive_clause": [
+     1,
+     143
+    ]
+   },
+   "pooled": {
+    "subject_first_or_other": [
+     515,
+     724
+    ],
+    "prepositional_phrase": [
+     120,
+     724
+    ],
+    "subordinate_clause": [
+     55,
+     724
+    ],
+    "participial_clause": [
+     19,
+     724
+    ],
+    "infinitive_clause": [
+     15,
+     724
+    ]
+   }
+  },
+  "hedges_per1k": {
+   "A": 12.62,
+   "C": 10.17,
+   "D": 10.49,
+   "E": 14.79,
+   "pooled": 11.75
+  },
+  "hedge_top_per1k": {
+   "A": {
+    "may": 2.06,
+    "can": 7.21,
+    "could": 0.52,
+    "suggest": 0.52,
+    "suggests": 0.52,
+    "suggested": 0.52,
+    "likely": 0.77
+   },
+   "C": {
+    "may": 1.77,
+    "can": 5.53,
+    "often": 1.33,
+    "typically": 0.88
+   },
+   "D": {
+    "may": 0.75,
+    "can": 4.74,
+    "often": 2.75,
+    "typically": 1.0
+   },
+   "E": {
+    "may": 0.69,
+    "can": 7.57,
+    "could": 0.69,
+    "suggests": 1.38,
+    "often": 3.44
+   },
+   "pooled": {
+    "may": 1.37,
+    "can": 6.14,
+    "often": 1.76,
+    "typically": 0.52
+   }
+  },
+  "hedged_sentences": {
+   "A": 0.2444,
+   "C": 0.2146,
+   "D": 0.1888,
+   "E": 0.2587,
+   "pooled": 0.2238
+  },
+  "boosters_per1k": {
+   "A": 1.8,
+   "C": 1.99,
+   "D": 3.25,
+   "E": 1.38,
+   "pooled": 2.15
+  },
+  "booster_never_counts": {
+   "A": {
+    "clearly": 0,
+    "obviously": 0,
+    "dramatically": 0
+   },
+   "C": {
+    "clearly": 0,
+    "obviously": 0,
+    "dramatically": 0
+   },
+   "D": {
+    "clearly": 0,
+    "obviously": 0,
+    "dramatically": 0
+   },
+   "E": {
+    "clearly": 0,
+    "obviously": 0,
+    "dramatically": 0
+   },
+   "pooled": {
+    "clearly": 0,
+    "obviously": 0,
+    "dramatically": 0
+   }
+  },
+  "question": {
+   "A": [
+    0,
+    180
+   ],
+   "C": [
+    2,
+    205
+   ],
+   "D": [
+    2,
+    196
+   ],
+   "E": [
+    0,
+    143
+   ],
+   "pooled": [
+    4,
+    724
+   ]
+  },
+  "citation": {
+   "A": 0.1944,
+   "C": 0.1366,
+   "D": 0.1888,
+   "E": 0.1888,
+   "pooled": 0.1754
+  }
+ },
+ "punctuation": {
+  "colon_per1k": {
+   "A": 3.09,
+   "C": 5.75,
+   "D": 6.49,
+   "E": 1.38,
+   "pooled": 4.44
+  },
+  "colon_per1k_by_class": {
+   "lead": {
+    "A": 2.06,
+    "C": 3.76,
+    "D": 2.5,
+    "E": 1.03,
+    "pooled": 2.48
+   },
+   "label": {
+    "A": 0.77,
+    "C": 0.88,
+    "D": 1.25,
+    "E": 0.0,
+    "pooled": 0.78
+   },
+   "mid": {
+    "A": 0.26,
+    "C": 1.11,
+    "D": 2.75,
+    "E": 0.34,
+    "pooled": 1.18
+   }
+  },
+  "colon_sentence_share": {
+   "A": 0.0667,
+   "C": 0.1268,
+   "D": 0.1327,
+   "E": 0.028,
+   "pooled": 0.0939
+  },
+  "colon_sentences_of": {
+   "A": [
+    12,
+    180
+   ],
+   "C": [
+    26,
+    205
+   ],
+   "D": [
+    26,
+    196
+   ],
+   "E": [
+    4,
+    143
+   ],
+   "pooled": [
+    68,
+    724
+   ]
+  },
+  "colon_sentence_share_by_class": {
+   "lead": {
+    "A": 0.0444,
+    "C": 0.0829,
+    "D": 0.051,
+    "E": 0.021,
+    "pooled": 0.0525
+   },
+   "label": {
+    "A": 0.0167,
+    "C": 0.0195,
+    "D": 0.0255,
+    "E": 0.0,
+    "pooled": 0.0166
+   },
+   "mid": {
+    "A": 0.0056,
+    "C": 0.0244,
+    "D": 0.0561,
+    "E": 0.007,
+    "pooled": 0.0249
+   }
+  },
+  "colon_classes": {
+   "lead": "before math, a display, an enumeration, a list or a statement that follows",
+   "label": "run-in label at the start of a sentence or list item",
+   "mid": "mid-sentence, introduces an elaboration of the clause before it"
+  },
+  "semicolon_per1k": {
+   "A": 0.52,
+   "C": 0.44,
+   "D": 1.5,
+   "E": 0.0,
+   "pooled": 0.65
+  },
+  "semicolon_sentence_share": {
+   "A": 0.0111,
+   "C": 0.0098,
+   "D": 0.0204,
+   "E": 0.0,
+   "pooled": 0.011
+  },
+  "semicolon_sentences_of": {
+   "A": [
+    2,
+    180
+   ],
+   "C": [
+    2,
+    205
+   ],
+   "D": [
+    4,
+    196
+   ],
+   "E": [
+    0,
+    143
+   ],
+   "pooled": [
+    8,
+    724
+   ]
+  },
+  "em_dash_per1k": {
+   "A": 0.0,
+   "C": 2.21,
+   "D": 5.24,
+   "E": 0.0,
+   "pooled": 2.02
+  },
+  "paren_nonref_per1k": {
+   "A": 6.7,
+   "C": 6.41,
+   "D": 8.24,
+   "E": 5.85,
+   "pooled": 6.86
+  },
+  "ie_per1k": {
+   "A": 1.55,
+   "C": 1.77,
+   "D": 0.25,
+   "E": 1.03,
+   "pooled": 1.18
+  },
+  "eg_per1k": {
+   "A": 0.77,
+   "C": 0.66,
+   "D": 1.5,
+   "E": 0.34,
+   "pooled": 0.85
+  },
+  "section_units": {
+   "units": 39,
+   "min_words": 150,
+   "colon_per1k": {
+    "p10": 0.0,
+    "median": 3.5,
+    "p90": 10.9,
+    "max": 25.1
+   },
+   "colon_mid_per1k": {
+    "p10": 0.0,
+    "median": 0.0,
+    "p90": 4.9,
+    "max": 8.3
+   },
+   "semicolon_per1k": {
+    "p10": 0.0,
+    "median": 0.0,
+    "p90": 2.5,
+    "max": 6.9
+   },
+   "share_sent_with_colon": {
+    "p10": 0.0,
+    "median": 0.1,
+    "p90": 0.2,
+    "max": 0.4
+   }
+  },
+  "paragraph_counts": {
+   "colon_any_ge2": {
+    "A": [
+     0,
+     62
+    ],
+    "C": [
+     1,
+     82
+    ],
+    "D": [
+     1,
+     83
+    ],
+    "E": [
+     0,
+     36
+    ],
+    "pooled": [
+     2,
+     263
+    ]
+   },
+   "colon_mid_ge2": {
+    "A": [
+     0,
+     62
+    ],
+    "C": [
+     0,
+     82
+    ],
+    "D": [
+     0,
+     83
+    ],
+    "E": [
+     0,
+     36
+    ],
+    "pooled": [
+     0,
+     263
+    ]
+   },
+   "semi_ge1": {
+    "A": [
+     2,
+     62
+    ],
+    "C": [
+     2,
+     82
+    ],
+    "D": [
+     4,
+     83
+    ],
+    "E": [
+     0,
+     36
+    ],
+    "pooled": [
+     8,
+     263
+    ]
+   },
+   "semi_ge2": {
+    "A": [
+     0,
+     62
+    ],
+    "C": [
+     0,
+     82
+    ],
+    "D": [
+     1,
+     83
+    ],
+    "E": [
+     0,
+     36
+    ],
+    "pooled": [
+     1,
+     263
+    ]
+   },
+   "dash_ge3": {
+    "A": [
+     0,
+     62
+    ],
+    "C": [
+     1,
+     82
+    ],
+    "D": [
+     1,
+     83
+    ],
+    "E": [
+     0,
+     36
+    ],
+    "pooled": [
+     2,
+     263
+    ]
+   }
+  },
+  "flags": {
+   "paragraph": {
+    "colons_ge": 2,
+    "mid_colons_ge": 2,
+    "semicolons_ge": 2,
+    "em_dashes_gt": 2,
+    "rule": "ratemax"
+   },
+   "section": {
+    "colon_per1k_gt": 10.9,
+    "mid_colon_per1k_gt": 4.9,
+    "semicolon_per1k_gt": 2.5,
+    "colon_sentence_share_gt": 0.3,
+    "rule": "section"
+   },
+   "document": {
+    "colon_per1k": {
+     "rule": "doc",
+     "low": 0.69,
+     "high": 9.735
+    },
+    "mid_colon_per1k": {
+     "rule": "doc",
+     "low": 0.13,
+     "high": 4.125
+    },
+    "lead_colon_per1k": {
+     "rule": "doc",
+     "low": 0.515,
+     "high": 5.64
+    },
+    "colon_sentence_share": {
+     "rule": "doc",
+     "low": 0.014,
+     "high": 0.1991
+    },
+    "semicolon_per1k": {
+     "rule": "doc",
+     "low": null,
+     "high": 2.25
+    },
+    "em_dash_per1k": {
+     "rule": "doc",
+     "low": null,
+     "high": 7.86
+    }
+   }
+  }
+ },
+ "paragraph": {
+  "prose": {
+   "A": {
+    "paragraphs": 43,
+    "sent_mean": 3.21,
+    "sent_median": 3,
+    "sent_p90": 5.0,
+    "words_median": 62,
+    "words_p90": 108.0,
+    "words_max": 188,
+    "single": [
+     7,
+     43
+    ],
+    "gt5_sents": [
+     2,
+     43
+    ],
+    "gt110_words": [
+     3,
+     43
+    ],
+    "run_in_head": [
+     15,
+     43
+    ],
+    "mean_len_gt25": [
+     9,
+     43
+    ],
+    "mean_len_p90": 28.8,
+    "colon_mid_ge2": [
+     0,
+     43
+    ],
+    "colon_any_ge2": [
+     0,
+     43
+    ],
+    "semi_ge1": [
+     0,
+     43
+    ],
+    "semi_ge2": [
+     0,
+     43
+    ],
+    "dash_ge3": [
+     0,
+     43
+    ],
+    "multi_sentence": 36,
+    "passive_over_third": [
+     12,
+     36
+    ],
+    "narrow_over_third": [
+     6,
+     36
+    ],
+    "same_conn_twice": [
+     2,
+     36
+    ],
+    "same_conn_twice_excl_This": [
+     1,
+     36
+    ],
+    "additive_ge2": [
+     0,
+     36
+    ],
+    "two_fronted_mid": [
+     2,
+     28
+    ]
+   },
+   "C": {
+    "paragraphs": 72,
+    "sent_mean": 2.53,
+    "sent_median": 2.0,
+    "sent_p90": 4.0,
+    "words_median": 52.0,
+    "words_p90": 86.9,
+    "words_max": 158,
+    "single": [
+     13,
+     72
+    ],
+    "gt5_sents": [
+     3,
+     72
+    ],
+    "gt110_words": [
+     3,
+     72
+    ],
+    "run_in_head": [
+     0,
+     72
+    ],
+    "mean_len_gt25": [
+     24,
+     72
+    ],
+    "mean_len_p90": 31.8,
+    "colon_mid_ge2": [
+     0,
+     72
+    ],
+    "colon_any_ge2": [
+     1,
+     72
+    ],
+    "semi_ge1": [
+     1,
+     72
+    ],
+    "semi_ge2": [
+     0,
+     72
+    ],
+    "dash_ge3": [
+     1,
+     72
+    ],
+    "multi_sentence": 59,
+    "passive_over_third": [
+     18,
+     59
+    ],
+    "narrow_over_third": [
+     12,
+     59
+    ],
+    "same_conn_twice": [
+     3,
+     59
+    ],
+    "same_conn_twice_excl_This": [
+     0,
+     59
+    ],
+    "additive_ge2": [
+     0,
+     59
+    ],
+    "two_fronted_mid": [
+     3,
+     29
+    ]
+   },
+   "D": {
+    "paragraphs": 64,
+    "sent_mean": 2.36,
+    "sent_median": 2.0,
+    "sent_p90": 4.0,
+    "words_median": 46.5,
+    "words_p90": 77.0,
+    "words_max": 99,
+    "single": [
+     17,
+     64
+    ],
+    "gt5_sents": [
+     0,
+     64
+    ],
+    "gt110_words": [
+     0,
+     64
+    ],
+    "run_in_head": [
+     21,
+     64
+    ],
+    "mean_len_gt25": [
+     19,
+     64
+    ],
+    "mean_len_p90": 30.7,
+    "colon_mid_ge2": [
+     0,
+     64
+    ],
+    "colon_any_ge2": [
+     0,
+     64
+    ],
+    "semi_ge1": [
+     3,
+     64
+    ],
+    "semi_ge2": [
+     1,
+     64
+    ],
+    "dash_ge3": [
+     1,
+     64
+    ],
+    "multi_sentence": 47,
+    "passive_over_third": [
+     10,
+     47
+    ],
+    "narrow_over_third": [
+     6,
+     47
+    ],
+    "same_conn_twice": [
+     1,
+     47
+    ],
+    "same_conn_twice_excl_This": [
+     0,
+     47
+    ],
+    "additive_ge2": [
+     2,
+     47
+    ],
+    "two_fronted_mid": [
+     5,
+     27
+    ]
+   },
+   "E": {
+    "paragraphs": 32,
+    "sent_mean": 3.97,
+    "sent_median": 3.0,
+    "sent_p90": 6.0,
+    "words_median": 75.0,
+    "words_p90": 132.2,
+    "words_max": 164,
+    "single": [
+     1,
+     32
+    ],
+    "gt5_sents": [
+     8,
+     32
+    ],
+    "gt110_words": [
+     7,
+     32
+    ],
+    "run_in_head": [
+     15,
+     32
+    ],
+    "mean_len_gt25": [
+     7,
+     32
+    ],
+    "mean_len_p90": 27.3,
+    "colon_mid_ge2": [
+     0,
+     32
+    ],
+    "colon_any_ge2": [
+     0,
+     32
+    ],
+    "semi_ge1": [
+     0,
+     32
+    ],
+    "semi_ge2": [
+     0,
+     32
+    ],
+    "dash_ge3": [
+     0,
+     32
+    ],
+    "multi_sentence": 31,
+    "passive_over_third": [
+     4,
+     31
+    ],
+    "narrow_over_third": [
+     1,
+     31
+    ],
+    "same_conn_twice": [
+     0,
+     31
+    ],
+    "same_conn_twice_excl_This": [
+     0,
+     31
+    ],
+    "additive_ge2": [
+     0,
+     31
+    ],
+    "two_fronted_mid": [
+     4,
+     23
+    ]
+   },
+   "pooled": {
+    "paragraphs": 211,
+    "sent_mean": 2.83,
+    "sent_median": 3,
+    "sent_p90": 5.0,
+    "words_median": 55,
+    "words_p90": 99.0,
+    "words_max": 188,
+    "single": [
+     38,
+     211
+    ],
+    "gt5_sents": [
+     13,
+     211
+    ],
+    "gt110_words": [
+     13,
+     211
+    ],
+    "run_in_head": [
+     51,
+     211
+    ],
+    "mean_len_gt25": [
+     59,
+     211
+    ],
+    "mean_len_p90": 31.0,
+    "colon_mid_ge2": [
+     0,
+     211
+    ],
+    "colon_any_ge2": [
+     1,
+     211
+    ],
+    "semi_ge1": [
+     4,
+     211
+    ],
+    "semi_ge2": [
+     1,
+     211
+    ],
+    "dash_ge3": [
+     2,
+     211
+    ],
+    "multi_sentence": 173,
+    "passive_over_third": [
+     44,
+     173
+    ],
+    "narrow_over_third": [
+     25,
+     173
+    ],
+    "same_conn_twice": [
+     6,
+     173
+    ],
+    "same_conn_twice_excl_This": [
+     1,
+     173
+    ],
+    "additive_ge2": [
+     2,
+     173
+    ],
+    "two_fronted_mid": [
+     14,
+     107
+    ]
+   }
+  },
+  "all": {
+   "A": {
+    "paragraphs": 62,
+    "sent_mean": 2.9,
+    "single": [
+     14,
+     62
+    ],
+    "run_in_head": [
+     15,
+     62
+    ]
+   },
+   "C": {
+    "paragraphs": 82,
+    "sent_mean": 2.5,
+    "single": [
+     16,
+     82
+    ],
+    "run_in_head": [
+     0,
+     82
+    ]
+   },
+   "D": {
+    "paragraphs": 83,
+    "sent_mean": 2.36,
+    "single": [
+     24,
+     83
+    ],
+    "run_in_head": [
+     24,
+     83
+    ]
+   },
+   "E": {
+    "paragraphs": 36,
+    "sent_mean": 3.97,
+    "single": [
+     1,
+     36
+    ],
+    "run_in_head": [
+     16,
+     36
+    ]
+   },
+   "pooled": {
+    "paragraphs": 263,
+    "sent_mean": 2.75,
+    "single": [
+     55,
+     263
+    ],
+    "run_in_head": [
+     55,
+     263
+    ]
+   }
+  },
+  "spread_3plus": {
+   "A": {
+    "paragraphs": 28,
+    "passive": {
+     "p10": 0.1,
+     "median": 0.3,
+     "p90": 0.7,
+     "max": 0.75
+    },
+    "narrow": {
+     "p10": 0.0,
+     "median": 0.2,
+     "p90": 0.4,
+     "max": 0.67
+    },
+    "conn": {
+     "p10": 0.2,
+     "median": 0.4,
+     "p90": 0.7,
+     "max": 0.8
+    },
+    "we": {
+     "p10": 0.0,
+     "median": 0.3,
+     "p90": 0.8,
+     "max": 0.8
+    },
+    "hedge": {
+     "p10": 0.0,
+     "median": 11.8,
+     "p90": 26.3,
+     "max": 34.48
+    },
+    "mean_len": {
+     "p10": 14.8,
+     "median": 21.4,
+     "p90": 27.6,
+     "max": 39.0
+    },
+    "long30": {
+     "p10": 0.0,
+     "median": 0.5,
+     "p90": 1.3,
+     "max": 3
+    },
+    "commas": {
+     "p10": 0.6,
+     "median": 1.4,
+     "p90": 2.0,
+     "max": 2.67
+    },
+    "fronted": {
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 0.6,
+     "max": 0.75
+    },
+    "passive_gt_half": [
+     6,
+     28
+    ],
+    "narrow_gt_half": [
+     1,
+     28
+    ],
+    "long30_ge2": [
+     3,
+     28
+    ],
+    "fronted_gt_half": [
+     3,
+     28
+    ],
+    "we_zero": [
+     9,
+     28
+    ]
+   },
+   "C": {
+    "paragraphs": 29,
+    "passive": {
+     "p10": 0.0,
+     "median": 0.3,
+     "p90": 0.7,
+     "max": 0.75
+    },
+    "narrow": {
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 0.5,
+     "max": 0.67
+    },
+    "conn": {
+     "p10": 0.3,
+     "median": 0.6,
+     "p90": 0.9,
+     "max": 1.0
+    },
+    "we": {
+     "p10": 0.0,
+     "median": 0.4,
+     "p90": 1.0,
+     "max": 1.0
+    },
+    "hedge": {
+     "p10": 0.0,
+     "median": 13.5,
+     "p90": 24.1,
+     "max": 44.78
+    },
+    "mean_len": {
+     "p10": 16.7,
+     "median": 22.6,
+     "p90": 25.2,
+     "max": 29.67
+    },
+    "long30": {
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 1.0,
+     "max": 2
+    },
+    "commas": {
+     "p10": 0.6,
+     "median": 1.3,
+     "p90": 2.1,
+     "max": 3.0
+    },
+    "fronted": {
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 0.5,
+     "max": 1.0
+    },
+    "passive_gt_half": [
+     6,
+     29
+    ],
+    "narrow_gt_half": [
+     3,
+     29
+    ],
+    "long30_ge2": [
+     2,
+     29
+    ],
+    "fronted_gt_half": [
+     3,
+     29
+    ],
+    "we_zero": [
+     6,
+     29
+    ]
+   },
+   "D": {
+    "paragraphs": 27,
+    "passive": {
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 0.4,
+     "max": 0.5
+    },
+    "narrow": {
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 0.4,
+     "max": 0.5
+    },
+    "conn": {
+     "p10": 0.3,
+     "median": 0.5,
+     "p90": 1.0,
+     "max": 1.0
+    },
+    "we": {
+     "p10": 0.0,
+     "median": 0.2,
+     "p90": 0.7,
+     "max": 1.0
+    },
+    "hedge": {
+     "p10": 0.0,
+     "median": 10.1,
+     "p90": 32.9,
+     "max": 52.63
+    },
+    "mean_len": {
+     "p10": 15.4,
+     "median": 19.3,
+     "p90": 24.5,
+     "max": 29.0
+    },
+    "long30": {
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 1.0,
+     "max": 1
+    },
+    "commas": {
+     "p10": 0.7,
+     "median": 1.2,
+     "p90": 2.5,
+     "max": 3.0
+    },
+    "fronted": {
+     "p10": 0.0,
+     "median": 0.5,
+     "p90": 0.7,
+     "max": 1.0
+    },
+    "passive_gt_half": [
+     0,
+     27
+    ],
+    "narrow_gt_half": [
+     0,
+     27
+    ],
+    "long30_ge2": [
+     0,
+     27
+    ],
+    "fronted_gt_half": [
+     5,
+     27
+    ],
+    "we_zero": [
+     12,
+     27
+    ]
+   },
+   "E": {
+    "paragraphs": 23,
+    "passive": {
+     "p10": 0.0,
+     "median": 0.2,
+     "p90": 0.5,
+     "max": 0.67
+    },
+    "narrow": {
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 0.3,
+     "max": 0.4
+    },
+    "conn": {
+     "p10": 0.0,
+     "median": 0.2,
+     "p90": 0.5,
+     "max": 0.8
+    },
+    "we": {
+     "p10": 0.1,
+     "median": 0.3,
+     "p90": 0.7,
+     "max": 1.0
+    },
+    "hedge": {
+     "p10": 0.0,
+     "median": 16.1,
+     "p90": 32.2,
+     "max": 38.1
+    },
+    "mean_len": {
+     "p10": 15.7,
+     "median": 19.6,
+     "p90": 25.8,
+     "max": 31.33
+    },
+    "long30": {
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 1.8,
+     "max": 2
+    },
+    "commas": {
+     "p10": 0.5,
+     "median": 1.4,
+     "p90": 2.0,
+     "max": 2.33
+    },
+    "fronted": {
+     "p10": 0.0,
+     "median": 0.2,
+     "p90": 0.6,
+     "max": 1.0
+    },
+    "passive_gt_half": [
+     3,
+     23
+    ],
+    "narrow_gt_half": [
+     0,
+     23
+    ],
+    "long30_ge2": [
+     3,
+     23
+    ],
+    "fronted_gt_half": [
+     3,
+     23
+    ],
+    "we_zero": [
+     2,
+     23
+    ]
+   },
+   "pooled": {
+    "paragraphs": 107,
+    "passive": {
+     "p10": 0.0,
+     "median": 0.2,
+     "p90": 0.7,
+     "max": 0.75
+    },
+    "narrow": {
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 0.4,
+     "max": 0.67
+    },
+    "conn": {
+     "p10": 0.2,
+     "median": 0.4,
+     "p90": 0.8,
+     "max": 1.0
+    },
+    "we": {
+     "p10": 0.0,
+     "median": 0.3,
+     "p90": 0.8,
+     "max": 1.0
+    },
+    "hedge": {
+     "p10": 0.0,
+     "median": 12.2,
+     "p90": 29.6,
+     "max": 52.63
+    },
+    "mean_len": {
+     "p10": 15.4,
+     "median": 20.7,
+     "p90": 26.0,
+     "max": 39.0
+    },
+    "long30": {
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 1.0,
+     "max": 3
+    },
+    "commas": {
+     "p10": 0.7,
+     "median": 1.3,
+     "p90": 2.0,
+     "max": 3.0
+    },
+    "fronted": {
+     "p10": 0.0,
+     "median": 0.2,
+     "p90": 0.7,
+     "max": 1.0
+    },
+    "passive_gt_half": [
+     15,
+     107
+    ],
+    "narrow_gt_half": [
+     4,
+     107
+    ],
+    "long30_ge2": [
+     8,
+     107
+    ],
+    "fronted_gt_half": [
+     14,
+     107
+    ],
+    "we_zero": [
+     29,
+     107
+    ]
+   }
+  },
+  "flags": {
+   "sentences_gt": 6,
+   "words_gt": 132,
+   "mean_len_gt": 27.6,
+   "passive_share_gt": 0.7,
+   "narrow_share_gt": 0.5,
+   "fronted_body_share_gt": 0.7,
+   "hedge_per1k_gt": 33,
+   "two_consecutive_gt30": true,
+   "two_consecutive_le12": true,
+   "same_connective_twice": true,
+   "additive_chain_ge": 2,
+   "rule": "p90max for shares and sizes, ratemax for events"
+  }
+ },
+ "positions": {
+  "A": {
+   "first": {
+    "n": 36,
+    "len_mean": 24.9,
+    "le12": [
+     2,
+     36
+    ],
+    "gt30": [
+     8,
+     36
+    ],
+    "hedge_per1k": 10.0,
+    "passive": [
+     12,
+     36
+    ],
+    "we": [
+     16,
+     36
+    ],
+    "start_we": [
+     4,
+     36
+    ],
+    "subject_first": [
+     18,
+     36
+    ],
+    "conn": [
+     15,
+     36
+    ],
+    "cite": [
+     12,
+     36
+    ],
+    "colon": [
+     4,
+     36
+    ]
+   },
+   "mid": {
+    "n": 59,
+    "len_mean": 19.9,
+    "le12": [
+     11,
+     59
+    ],
+    "gt30": [
+     7,
+     59
+    ],
+    "hedge_per1k": 13.6,
+    "passive": [
+     19,
+     59
+    ],
+    "we": [
+     23,
+     59
+    ],
+    "start_we": [
+     10,
+     59
+    ],
+    "subject_first": [
+     45,
+     59
+    ],
+    "conn": [
+     28,
+     59
+    ],
+    "cite": [
+     12,
+     59
+    ],
+    "colon": [
+     2,
+     59
+    ]
+   },
+   "last": {
+    "n": 36,
+    "len_mean": 20.2,
+    "le12": [
+     7,
+     36
+    ],
+    "gt30": [
+     4,
+     36
+    ],
+    "hedge_per1k": 13.7,
+    "passive": [
+     9,
+     36
+    ],
+    "we": [
+     17,
+     36
+    ],
+    "start_we": [
+     5,
+     36
+    ],
+    "subject_first": [
+     31,
+     36
+    ],
+    "conn": [
+     17,
+     36
+    ],
+    "cite": [
+     6,
+     36
+    ],
+    "colon": [
+     1,
+     36
+    ]
+   },
+   "sole": {
+    "n": 7,
+    "len_mean": 24.7,
+    "le12": [
+     1,
+     7
+    ],
+    "gt30": [
+     2,
+     7
+    ],
+    "hedge_per1k": 17.3,
+    "passive": [
+     3,
+     7
+    ],
+    "we": [
+     4,
+     7
+    ],
+    "start_we": [
+     2,
+     7
+    ],
+    "subject_first": [
+     4,
+     7
+    ],
+    "conn": [
+     1,
+     7
+    ],
+    "cite": [
+     0,
+     7
+    ],
+    "colon": [
+     1,
+     7
+    ]
+   }
+  },
+  "C": {
+   "first": {
+    "n": 59,
+    "len_mean": 23.4,
+    "le12": [
+     9,
+     59
+    ],
+    "gt30": [
+     11,
+     59
+    ],
+    "hedge_per1k": 11.6,
+    "passive": [
+     13,
+     59
+    ],
+    "we": [
+     28,
+     59
+    ],
+    "start_we": [
+     5,
+     59
+    ],
+    "subject_first": [
+     30,
+     59
+    ],
+    "conn": [
+     28,
+     59
+    ],
+    "cite": [
+     11,
+     59
+    ],
+    "colon": [
+     7,
+     59
+    ]
+   },
+   "mid": {
+    "n": 51,
+    "len_mean": 21.5,
+    "le12": [
+     7,
+     51
+    ],
+    "gt30": [
+     7,
+     51
+    ],
+    "hedge_per1k": 13.7,
+    "passive": [
+     16,
+     51
+    ],
+    "we": [
+     21,
+     51
+    ],
+    "start_we": [
+     4,
+     51
+    ],
+    "subject_first": [
+     42,
+     51
+    ],
+    "conn": [
+     32,
+     51
+    ],
+    "cite": [
+     9,
+     51
+    ],
+    "colon": [
+     4,
+     51
+    ]
+   },
+   "last": {
+    "n": 59,
+    "len_mean": 20.6,
+    "le12": [
+     14,
+     59
+    ],
+    "gt30": [
+     6,
+     59
+    ],
+    "hedge_per1k": 10.7,
+    "passive": [
+     12,
+     59
+    ],
+    "we": [
+     23,
+     59
+    ],
+    "start_we": [
+     6,
+     59
+    ],
+    "subject_first": [
+     44,
+     59
+    ],
+    "conn": [
+     36,
+     59
+    ],
+    "cite": [
+     3,
+     59
+    ],
+    "colon": [
+     7,
+     59
+    ]
+   },
+   "sole": {
+    "n": 13,
+    "len_mean": 26.1,
+    "le12": [
+     1,
+     13
+    ],
+    "gt30": [
+     4,
+     13
+    ],
+    "hedge_per1k": 5.9,
+    "passive": [
+     1,
+     13
+    ],
+    "we": [
+     8,
+     13
+    ],
+    "start_we": [
+     2,
+     13
+    ],
+    "subject_first": [
+     6,
+     13
+    ],
+    "conn": [
+     4,
+     13
+    ],
+    "cite": [
+     5,
+     13
+    ],
+    "colon": [
+     4,
+     13
+    ]
+   }
+  },
+  "D": {
+   "first": {
+    "n": 47,
+    "len_mean": 21.2,
+    "le12": [
+     7,
+     47
+    ],
+    "gt30": [
+     3,
+     47
+    ],
+    "hedge_per1k": 14.1,
+    "passive": [
+     4,
+     47
+    ],
+    "we": [
+     12,
+     47
+    ],
+    "start_we": [
+     4,
+     47
+    ],
+    "subject_first": [
+     27,
+     47
+    ],
+    "conn": [
+     21,
+     47
+    ],
+    "cite": [
+     10,
+     47
+    ],
+    "colon": [
+     6,
+     47
+    ]
+   },
+   "mid": {
+    "n": 40,
+    "len_mean": 19.9,
+    "le12": [
+     6,
+     40
+    ],
+    "gt30": [
+     4,
+     40
+    ],
+    "hedge_per1k": 12.5,
+    "passive": [
+     10,
+     40
+    ],
+    "we": [
+     12,
+     40
+    ],
+    "start_we": [
+     4,
+     40
+    ],
+    "subject_first": [
+     25,
+     40
+    ],
+    "conn": [
+     22,
+     40
+    ],
+    "cite": [
+     8,
+     40
+    ],
+    "colon": [
+     5,
+     40
+    ]
+   },
+   "last": {
+    "n": 47,
+    "len_mean": 19.8,
+    "le12": [
+     6,
+     47
+    ],
+    "gt30": [
+     4,
+     47
+    ],
+    "hedge_per1k": 7.5,
+    "passive": [
+     7,
+     47
+    ],
+    "we": [
+     16,
+     47
+    ],
+    "start_we": [
+     4,
+     47
+    ],
+    "subject_first": [
+     33,
+     47
+    ],
+    "conn": [
+     28,
+     47
+    ],
+    "cite": [
+     11,
+     47
+    ],
+    "colon": [
+     5,
+     47
+    ]
+   },
+   "sole": {
+    "n": 17,
+    "len_mean": 27.9,
+    "le12": [
+     0,
+     17
+    ],
+    "gt30": [
+     6,
+     17
+    ],
+    "hedge_per1k": 2.1,
+    "passive": [
+     3,
+     17
+    ],
+    "we": [
+     12,
+     17
+    ],
+    "start_we": [
+     3,
+     17
+    ],
+    "subject_first": [
+     10,
+     17
+    ],
+    "conn": [
+     7,
+     17
+    ],
+    "cite": [
+     4,
+     17
+    ],
+    "colon": [
+     3,
+     17
+    ]
+   }
+  },
+  "E": {
+   "first": {
+    "n": 31,
+    "len_mean": 21.1,
+    "le12": [
+     5,
+     31
+    ],
+    "gt30": [
+     6,
+     31
+    ],
+    "hedge_per1k": 12.3,
+    "passive": [
+     4,
+     31
+    ],
+    "we": [
+     17,
+     31
+    ],
+    "start_we": [
+     9,
+     31
+    ],
+    "subject_first": [
+     23,
+     31
+    ],
+    "conn": [
+     4,
+     31
+    ],
+    "cite": [
+     6,
+     31
+    ],
+    "colon": [
+     1,
+     31
+    ]
+   },
+   "mid": {
+    "n": 64,
+    "len_mean": 19.3,
+    "le12": [
+     10,
+     64
+    ],
+    "gt30": [
+     6,
+     64
+    ],
+    "hedge_per1k": 17.8,
+    "passive": [
+     14,
+     64
+    ],
+    "we": [
+     18,
+     64
+    ],
+    "start_we": [
+     7,
+     64
+    ],
+    "subject_first": [
+     49,
+     64
+    ],
+    "conn": [
+     17,
+     64
+    ],
+    "cite": [
+     18,
+     64
+    ],
+    "colon": [
+     2,
+     64
+    ]
+   },
+   "last": {
+    "n": 31,
+    "len_mean": 22.5,
+    "le12": [
+     2,
+     31
+    ],
+    "gt30": [
+     5,
+     31
+    ],
+    "hedge_per1k": 8.6,
+    "passive": [
+     10,
+     31
+    ],
+    "we": [
+     16,
+     31
+    ],
+    "start_we": [
+     7,
+     31
+    ],
+    "subject_first": [
+     22,
+     31
+    ],
+    "conn": [
+     10,
+     31
+    ],
+    "cite": [
+     3,
+     31
+    ],
+    "colon": [
+     1,
+     31
+    ]
+   },
+   "sole": {
+    "n": 1,
+    "len_mean": 35,
+    "le12": [
+     0,
+     1
+    ],
+    "gt30": [
+     1,
+     1
+    ],
+    "hedge_per1k": 0.0,
+    "passive": [
+     0,
+     1
+    ],
+    "we": [
+     1,
+     1
+    ],
+    "start_we": [
+     0,
+     1
+    ],
+    "subject_first": [
+     1,
+     1
+    ],
+    "conn": [
+     1,
+     1
+    ],
+    "cite": [
+     0,
+     1
+    ],
+    "colon": [
+     0,
+     1
+    ]
+   }
+  },
+  "pooled": {
+   "first": {
+    "n": 173,
+    "len_mean": 22.7,
+    "le12": [
+     23,
+     173
+    ],
+    "gt30": [
+     28,
+     173
+    ],
+    "hedge_per1k": 12.0,
+    "passive": [
+     33,
+     173
+    ],
+    "we": [
+     73,
+     173
+    ],
+    "start_we": [
+     22,
+     173
+    ],
+    "subject_first": [
+     98,
+     173
+    ],
+    "conn": [
+     68,
+     173
+    ],
+    "cite": [
+     39,
+     173
+    ],
+    "colon": [
+     18,
+     173
+    ]
+   },
+   "mid": {
+    "n": 214,
+    "len_mean": 20.1,
+    "le12": [
+     34,
+     214
+    ],
+    "gt30": [
+     24,
+     214
+    ],
+    "hedge_per1k": 14.6,
+    "passive": [
+     59,
+     214
+    ],
+    "we": [
+     74,
+     214
+    ],
+    "start_we": [
+     25,
+     214
+    ],
+    "subject_first": [
+     161,
+     214
+    ],
+    "conn": [
+     99,
+     214
+    ],
+    "cite": [
+     47,
+     214
+    ],
+    "colon": [
+     13,
+     214
+    ]
+   },
+   "last": {
+    "n": 173,
+    "len_mean": 20.6,
+    "le12": [
+     29,
+     173
+    ],
+    "gt30": [
+     19,
+     173
+    ],
+    "hedge_per1k": 10.1,
+    "passive": [
+     38,
+     173
+    ],
+    "we": [
+     72,
+     173
+    ],
+    "start_we": [
+     22,
+     173
+    ],
+    "subject_first": [
+     130,
+     173
+    ],
+    "conn": [
+     91,
+     173
+    ],
+    "cite": [
+     23,
+     173
+    ],
+    "colon": [
+     14,
+     173
+    ]
+   },
+   "sole": {
+    "n": 38,
+    "len_mean": 26.9,
+    "le12": [
+     2,
+     38
+    ],
+    "gt30": [
+     13,
+     38
+    ],
+    "hedge_per1k": 5.9,
+    "passive": [
+     7,
+     38
+    ],
+    "we": [
+     25,
+     38
+    ],
+    "start_we": [
+     7,
+     38
+    ],
+    "subject_first": [
+     21,
+     38
+    ],
+    "conn": [
+     13,
+     38
+    ],
+    "cite": [
+     9,
+     38
+    ],
+    "colon": [
+     8,
+     38
+    ]
+   }
+  }
+ },
+ "misc": {
+  "thm_body_sentences": 55,
+  "thm_body_we": [
+   6,
+   55
+  ],
+  "abstract_sentences": 26,
+  "abstract_cite_or_ref": [
+   0,
+   26
+  ],
+  "abstract_first_we_sentence": {
+   "A": 3,
+   "C": 3,
+   "D": 2,
+   "E": 4
+  },
+  "where_capital_after_display": 2,
+  "two_consecutive_gt30_in_par": [
+   3,
+   177
+  ],
+  "two_consecutive_le12_in_par": [
+   6,
+   177
+  ],
+  "fig_tab_subject_start": 0
+ },
+ "genre_kappa": {
+  "source": "the author's kappa sections reviewed and marked done: 4 files, 206 sentences, 4,749 words, 55 paragraphs (unit_check conventions)",
+  "rule": "p90max over the four files for sizes; an event seen in more than 5% of the files' paragraphs is not flagged",
+  "measured": {
+   "sentence_length": {
+    "mean": 23.1,
+    "median": 22,
+    "p90_by_file": [
+     33,
+     30,
+     36,
+     31
+    ],
+    "max": 69
+   },
+   "paragraph_words": {
+    "median": 82,
+    "p90_by_file": [
+     108,
+     96,
+     187,
+     130
+    ],
+    "max": 195
+   },
+   "paragraph_sentences": {
+    "median": 4,
+    "p90_by_file": [
+     5,
+     5,
+     7,
+     6
+    ],
+    "max": 7
+   },
+   "paragraph_mean_len_p90_by_file": [
+    28.8,
+    21.4,
+    30.7,
+    23.0
+   ],
+   "two_consecutive_gt30": [
+    5,
+    48
+   ],
+   "two_consecutive_le12": [
+    2,
+    48
+   ],
+   "shares": {
+    "we": [
+     45,
+     206
+    ],
+    "sentence_initial_connective": [
+     56,
+     206
+    ],
+    "narrow_connective": [
+     11,
+     206
+    ],
+    "colon": [
+     1,
+     206
+    ],
+    "passive": [
+     68,
+     206
+    ]
+   },
+   "hedges_per1k": 11.6,
+   "opener_mean_words": 21.1,
+   "closer_mean_words": 23.5,
+   "single_sentence_paragraphs": [
+    7,
+    55
+   ]
+  },
+  "overrides": {
+   "sentence_over_words": 36,
+   "paragraph_sentences_gt": 7,
+   "paragraph_words_gt": 187,
+   "paragraph_mean_len_gt": 30.7,
+   "two_consecutive_gt30": false,
+   "document_low_bounds": false,
+   "semicolon_per1k_high": 2.5
+  }
+ }
+}

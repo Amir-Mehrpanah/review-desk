@@ -1,0 +1,25 @@
+# Plan critic: every node
+
+Checks for a plan: asked of the goal-tree node and its children before anything under it is written, and of the assembled text once it exists. Default tag in brackets. The node holds a goal, angles, the chosen angle and children.
+
+- `C:G-1` [BLOCKING] Is the goal one sentence saying what the reader knows or believes after the unit, taken from the parent's decomposition (the root's goal quotes the user), with any sharpening shown? Flag a topic in place of a goal, two goals, or an unshown change. (design)
+- `C:G-3` [BLOCKING] Does the angles step first state the unit's main takeaway in one sentence, drawn from the motivation of the document or chapter and consistent with the parent's goal; does each angle carry a label, its axis, one sentence of how the unit would run, what it puts forward and what it gives up; and are the angles ranked by how directly each serves that takeaway, with the reason? Flag a missing takeaway or field, and a ranking by anything else. (user)
+- `C:G-4` [BLOCKING] First round: are the angles genuinely different ideas (a different point of entry, organising contrast or order of evidence), each on a named axis? Flag a set of angles that differ only in wording: they are one angle. Later round, after the user liked an angle and asked for a change: is each angle a close variant that applies the change and keeps the rest? Flag a variant that drops what the user kept or ignores the change. (user)
+- `C:G-2` [BLOCKING] Did the angles step return its angles and stop? Flag a planner that picked an angle or decomposed before the user chose. (user)
+- `C:G-5` [BLOCKING] Is the user's choice, or the user's own angle, stored verbatim before any decomposition, and do the children realise that angle? Flag a paraphrased choice or children that follow another angle. (user)
+- `C:G-6` [BLOCKING] Does each child have a one-sentence goal, a position, a role and, for a paragraph, a shape? Flag any missing field. (design)
+- `C:G-7` [BLOCKING] Do the children's goals together cover the parent's goal and nothing else? Flag a part of the goal no child carries, and a child that serves another goal. (design)
+- `C:G-9` [BLOCKING] Does the node validate against the goal-tree schema, with nothing written outside it? Flag extra fields or free text. (design)
+- `C:G-10` [TASTE] When no decomposition passed the unit's tests, did the planner return to the angles step and name the failed test? Flag a forced decomposition. (Halmos)
+- `C:ST-0` [BLOCKING] Root only: is the reader fixed, in general terms and as one person, with what they know and how patient they are? Flag a missing or generic reader. (Halmos; Schimel)
+- `C:ST-8` [TASTE] Is a rejected plan replaced by a fresh one rather than patched, and is the outline settled before prose? Flag patching of a plan that failed its goal. (Whitesides; Halmos)
+- `C:ST-10` [TASTE] Is anything planned that the goal does not need (detail that discourages as much as too little)? Flag it for cutting. (Halmos; Nanda)
+- `C:X-1` [BLOCKING] Can the unit's single point be stated in one sentence, with no child serving a different point? Flag a second point. (Gopen-Swan; Mensh-Kording)
+- `C:X-4` [TASTE] Does the planned closing answer what the planned opening raises and say something the opening could not? Flag an ending that repeats the opening. (Schimel; Mensh-Kording)
+- `C:X-5` [TASTE] Is any subject other than the central idea planned in two separated places? Flag the split and name where it belongs. (Mensh-Kording; Halmos)
+- `C:X-13` [BLOCKING] Does any child plan a point that the point homes place in another node, or that a sibling also plans, beyond a cross-reference of at most one clause to its home? Is each point this unit argues in full given one child as its home in the returned homes? Flag the repeat with the home it belongs to, and a point argued in full with no home. (user)
+- `C:X-8` [TASTE] Is anything important planned for a place readers treat as minor (mid-paragraph, an aside, method detail in results)? Flag it. (Gopen-Swan; Schimel)
+- `C:X-10` [TASTE] Is the order logical rather than the story of how the work was done? Flag a chronological order that is not the logic. (Peyton Jones; Mensh-Kording)
+- `C:X-11` [BLOCKING] Does any child raise a question that is answered only much later without a promise, or never? Flag it. (Halmos; Lipton)
+- `C:PL-14` [TASTE] For each child, can the plan say what goes wrong if it is cut? Flag a child with no answer. (Nanda)
+- `C:PL-15` [TASTE] Is the order the chronology of discovery when chronology is not the logic? Flag it. (Peyton Jones; Widom)

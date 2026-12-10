@@ -1,0 +1,72 @@
+{
+ "reference_corpus": "the author's four papers A, C, D, E; main text from abstract through conclusion, no appendix",
+ "papers": {
+  "A": {
+   "venue": "ECCV 2024",
+   "arxiv": "2508.10595",
+   "source": "main.tex, from \\begin{abstract} to the acknowledgements"
+  },
+  "C": {
+   "venue": "ICCV 2025",
+   "arxiv": "2508.10490",
+   "source": "sec_narr_2: 0_abstract, 1_intro_Hossein, 2_related_work, 3_ef, 4_gap, 5_impelmentation_details, 6_limitations_future_work, 7_conclusion",
+   "note": "the introduction file was shaped by a co-author; it is included"
+  },
+  "D": {
+   "venue": "ICML 2026",
+   "arxiv": "2605.29983",
+   "source": "sections: 0_abstract to 6_conclusion"
+  },
+  "E": {
+   "venue": "CVPR 2027 submission",
+   "source": "secs: abs, int, rel, note, meth, empirics, limit, conc",
+   "note": "the paper states that its grammar was cleaned with an LLM; it is included"
+  }
+ },
+ "not_in_corpus": "the ICCV 2025 workshop position paper (B)",
+ "sizes": {
+  "A": {
+   "sentences": 180,
+   "words": 3883,
+   "paragraphs_all": 62,
+   "paragraphs_prose": 44,
+   "section_units": 13
+  },
+  "C": {
+   "sentences": 205,
+   "words": 4522,
+   "paragraphs_all": 82,
+   "paragraphs_prose": 73,
+   "section_units": 19
+  },
+  "D": {
+   "sentences": 196,
+   "words": 4005,
+   "paragraphs_all": 83,
+   "paragraphs_prose": 65,
+   "section_units": 13
+  },
+  "E": {
+   "sentences": 143,
+   "words": 2907,
+   "paragraphs_all": 36,
+   "paragraphs_prose": 33,
+   "section_units": 12
+  },
+  "pooled": {
+   "sentences": 724,
+   "words": 15317,
+   "paragraphs_all": 263,
+   "paragraphs_prose": 215,
+   "section_units": 57
+  }
+ },
+ "conventions": "main text, abstract through conclusion, no appendix; inline math and a display equation count as one word each, a citation as zero words; floats, captions, footnotes and proofs dropped; list items and theorem-like bodies are paragraphs of their own; paragraph statistics use prose paragraphs outside the abstract unless marked 'all'.",
+ "heuristics": "passive = a form of 'be', up to two adverbs, a past participle; 'we' = the pronoun anywhere in the sentence; connective = one of a fixed list at the start of the sentence, broad sense (includes This, These, As, To, In this).",
+ "labels": "paragraph roles, paragraph opening and closing functions and sentence roles were assigned by one reader to every paragraph and sentence; treat a labelled rate as a norm with about 5 points of error and a split with n under 25 as an indication",
+ "files": {
+  "norms.json": "measured statistics per paper and pooled, with thresholds and the rule that set each",
+  "unit_check.py": "measures a unit and compares it with norms.json (python3 -I unit_check.py FILE [--unit U] [--json])",
+  "sources.json": "this file"
+ }
+}

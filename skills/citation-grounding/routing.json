@@ -1,0 +1,33 @@
+{
+  "skill": "citation-grounding",
+  "contract": 1,
+  "description": "Ground each citation in the cited paper: collect cites, fetch papers, one agent per citation quotes and judges, scripts check every quote and record, the review desk draws the icons.",
+  "dimensions": {
+    "actor": {
+      "orchestrator": "Runs the scripts, launches one grounding agent per citation, re-asks failures once, records and reports to the user.",
+      "grounder": "Judges one citation against one downloaded paper and writes the quote, verdict and explanation.",
+      "finder": "Proposes candidate papers (bib first, then search) for a claim the user wants a new citation for."
+    },
+    "step": {
+      "collect": "Listing the \\cite commands, keys and claims of the files or line ranges in scope.",
+      "fetch": "Downloading open-access copies of cited papers, checking they are the cited work, extracting their text.",
+      "ground": "Deciding whether a paper supports a claim and choosing the verbatim quote: grounded, partial or ungrounded.",
+      "verify": "Running the mechanical checks on agent results or on the stored records (quote found twice, right paper, right key, not stale).",
+      "record": "Merging verified records into cited_papers/grounding.json and running the whole-store check.",
+      "add": "The user asks for a new citation with grounding for a sentence: find, fetch, ground, then insert the cite."
+    }
+  },
+  "always": ["core.md"],
+  "routes": [
+    { "when": { "actor": "orchestrator" }, "files": ["actor/orchestrator.md"] },
+    { "when": { "actor": "grounder" }, "files": ["actor/grounder.md"] },
+    { "when": { "actor": "finder" }, "files": ["actor/finder.md"] },
+    { "when": { "step": "collect" }, "files": ["step/collect.md"] },
+    { "when": { "step": "fetch" }, "files": ["step/fetch.md"] },
+    { "when": { "step": "ground" }, "files": ["step/ground.md"] },
+    { "when": { "step": "verify" }, "files": ["step/verify.md"] },
+    { "when": { "step": "record" }, "files": ["step/record.md"] },
+    { "when": { "step": "add" }, "files": ["step/add.md"] }
+  ],
+  "max_lines": 40
+}

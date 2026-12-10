@@ -1,0 +1,279 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "goal-tree.schema.json",
+  "title": "goal-tree node",
+  "description": "One node of the goal tree: a unit of a document with its goal, takeaway, angles, narrative role among its siblings and children.",
+  "type": "object",
+  "required": [
+    "id",
+    "unit",
+    "goal",
+    "status"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": "string",
+      "description": "path id, e.g. d.p2.s1.g3.n2 (document, part, section, paragraph, sentence)"
+    },
+    "unit": {
+      "enum": [
+        "document",
+        "part",
+        "section",
+        "paragraph",
+        "sentence"
+      ]
+    },
+    "position": {
+      "enum": [
+        "opening",
+        "body",
+        "closing",
+        "sole"
+      ],
+      "description": "position among its siblings; absent for the root"
+    },
+    "role": {
+      "type": "string",
+      "description": "the part, paragraph or sentence role; absent for document and section"
+    },
+    "shape": {
+      "enum": [
+        "point-first",
+        "point-last",
+        "list"
+      ],
+      "description": "paragraph only"
+    },
+    "genre": {
+      "enum": [
+        "paper",
+        "thesis",
+        "kappa"
+      ],
+      "description": "root only; inherited by every node"
+    },
+    "math": {
+      "type": "boolean",
+      "description": "the unit contains formulas, theorems or proofs"
+    },
+    "reader": {
+      "type": "string",
+      "description": "root only: the intended reader"
+    },
+    "heading": {
+      "type": "string",
+      "description": "part and section: the heading; paragraph: the run-in \\paragraph{} heading, absent when the paragraph has none (P:S-14)"
+    },
+    "goal": {
+      "type": "string",
+      "description": "one sentence: what the reader knows or believes after the unit"
+    },
+    "carries": {
+      "type": "string",
+      "description": "which part of the parent's goal this unit carries (P:G-12); absent for the root"
+    },
+    "budget": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "word budget set by the parent; the children's budgets add up to it (P:S-17)"
+    },
+    "facts": {
+      "type": "array",
+      "description": "the facts this unit may use, set by the parent (P:G-11)",
+      "items": {
+        "type": "object",
+        "required": [
+          "fact",
+          "source"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "fact": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "a citation key, an included paper or a node id"
+          }
+        }
+      }
+    },
+    "exclude": {
+      "type": "array",
+      "description": "points this unit must not make, each with its home (P:G-11)",
+      "items": {
+        "type": "object",
+        "required": [
+          "point",
+          "home"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "point": {
+            "type": "string"
+          },
+          "home": {
+            "type": "string",
+            "description": "id of the node that makes the point in full"
+          }
+        }
+      }
+    },
+    "goal_source": {
+      "enum": [
+        "user",
+        "parent",
+        "sharpened"
+      ]
+    },
+    "takeaway": {
+      "type": "object",
+      "description": "the unit's main takeaway, stated before any angle is generated",
+      "required": [
+        "text",
+        "motivation"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "type": "string",
+          "description": "one sentence"
+        },
+        "motivation": {
+          "type": "string",
+          "description": "the motivation of the document or chapter it is derived from"
+        }
+      }
+    },
+    "angle_rounds": {
+      "type": "array",
+      "description": "every round of angle generation, in order",
+      "items": {
+        "type": "object",
+        "required": [
+          "round",
+          "kind",
+          "angles"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "round": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "kind": {
+            "enum": [
+              "explore",
+              "variants"
+            ],
+            "description": "explore: high-variance first round; variants: close variants of one angle"
+          },
+          "base": {
+            "type": "string",
+            "description": "variants only: id of the angle being varied"
+          },
+          "feedback": {
+            "type": "string",
+            "description": "variants only: the user's request, verbatim"
+          },
+          "angles": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 3,
+            "items": {
+              "$ref": "angle.schema.json"
+            }
+          }
+        }
+      }
+    },
+    "angle": {
+      "type": "object",
+      "description": "the chosen angle",
+      "required": [
+        "chosen",
+        "chosen_by"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "chosen": {
+          "type": "string",
+          "description": "an angle id, or 'own' when the chooser wrote a new angle"
+        },
+        "chosen_by": {
+          "enum": [
+            "user",
+            "orchestrator"
+          ],
+          "description": "orchestrator only when the user delegated the choice; never the planner"
+        },
+        "edited": {
+          "type": "boolean",
+          "description": "the chooser amended the chosen angle"
+        },
+        "text": {
+          "type": "string",
+          "description": "the chooser's words, verbatim, when edited or own"
+        }
+      }
+    },
+    "function": {
+      "enum": [
+        "preliminary",
+        "step",
+        "evidence",
+        "example",
+        "elaboration",
+        "counterpoint"
+      ],
+      "description": "the unit's job in its parent's line, relative to its siblings; set for every body paragraph"
+    },
+    "builds_on": {
+      "type": "string",
+      "description": "what the previous sibling established that this unit uses; absent for an opening or sole unit"
+    },
+    "prepares": {
+      "type": "string",
+      "description": "what the next sibling needs from this unit; absent for a closing or sole unit"
+    },
+    "supports": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "ids of the nodes, figures, theorems or included papers that carry the evidence for this node's claim"
+    },
+    "topic": {
+      "type": "string",
+      "description": "sentence only: whose story it tells"
+    },
+    "stress": {
+      "type": "string",
+      "description": "sentence only: what the reader should take from it"
+    },
+    "status": {
+      "enum": [
+        "goal-set",
+        "angles-proposed",
+        "angle-chosen",
+        "decomposed",
+        "plan-checked",
+        "written",
+        "checked",
+        "done"
+      ]
+    },
+    "text_ref": {
+      "type": "string",
+      "description": "file and location of the written text; leaves only"
+    },
+    "children": {
+      "type": "array",
+      "items": {
+        "$ref": "#"
+      }
+    }
+  }
+}

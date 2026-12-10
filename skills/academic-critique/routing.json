@@ -1,0 +1,1771 @@
+{
+  "skill": "academic-critique",
+  "contract": 1,
+  "description": "Critic checks and the author's measured voice norms for academic prose, by actor, unit, position and role.",
+  "dimensions": {
+    "actor": {
+      "planner": "Sets a unit's goal and takeaway, proposes angles, breaks the unit into sub-units.",
+      "writer": "Writes or revises the text of one leaf unit.",
+      "critic": "Checks a plan or a text against its goal and the rules; returns issues, no rewrite.",
+      "blind-reader": "Reads the text with no goal, role or history and answers fixed questions."
+    },
+    "step": {
+      "angles": "Planner: state the unit's main takeaway, propose angles for the user to choose from, then stop.",
+      "decompose": "Planner: after the angle is chosen, produce the children.",
+      "draft": "Writer: write the unit from its goal.",
+      "revise": "Writer: change existing text under minimal-edit rules.",
+      "plan": "Critic: check a goal-tree node before anything under it is written.",
+      "rules": "Critic: check text against the general writing rules.",
+      "claims": "Critic: check every claim against its source or its evidence.",
+      "math": "Critic: verify formulas, constants and quantitative claims.",
+      "voice": "Critic: check text against the author's measured habits.",
+      "read": "Blind reader: answer the questions for the unit.",
+      "compare": "Blind reader, second call: compare the answers with the goal tree."
+    },
+    "unit": {
+      "document": "The whole paper, thesis or stand-alone chapter.",
+      "part": "A top-level division: a top-level section of a paper, a chapter of a thesis.",
+      "section": "A module inside a part; may nest.",
+      "paragraph": "One point.",
+      "sentence": "One topic, one action, one stress."
+    },
+    "position": {
+      "opening": "First child of its parent.",
+      "body": "Neither first nor last.",
+      "closing": "Last child of its parent.",
+      "sole": "Only child of its parent."
+    },
+    "parent_position": {
+      "opening": "The enclosing unit is the first child of its own parent.",
+      "body": "The enclosing unit is neither first nor last.",
+      "closing": "The enclosing unit is the last child.",
+      "sole": "The enclosing unit is an only child."
+    },
+    "part_role": {
+      "title": "The title.",
+      "abstract": "The whole story in brief, readable alone.",
+      "introduction": "Problem, why it matters, what is missing, what is contributed.",
+      "background": "What the reader must know that is not new here; notation, preliminaries, setup.",
+      "related-work": "What is known, how the works relate, where this one sits.",
+      "method": "The idea and why it should work; method, theory, derivation.",
+      "results": "Whether each claim is supported; experiments, evidence.",
+      "discussion": "What the results mean and how far they hold; limitations.",
+      "conclusion": "What the reader should remember.",
+      "appendix": "Detail most readers will not need."
+    },
+    "paragraph_role": {
+      "context": "Orients: the territory, why it matters, the problem and its objects.",
+      "gap": "States what is unknown, missing or wrong in what exists.",
+      "contribution": "States what this work does and finds.",
+      "roadmap": "Says what comes where.",
+      "prior-work": "Reports one theme of prior work and how this work differs.",
+      "definition": "Fixes objects, notation, setup or a new concept.",
+      "method": "Says what is done and why: a step, a derivation, a setup.",
+      "result": "Question, evidence, answer.",
+      "interpretation": "Says what a result or formal statement means.",
+      "limitation": "States a limit of the work and what is left open.",
+      "conclusion": "Restates what was done, answers the question, gives the consequence.",
+      "transition": "Hands over from one section to the next.",
+      "statement": "A formal statement: theorem, proposition, lemma, corollary, definition.",
+      "caption": "The caption of a figure or table."
+    },
+    "sentence_role": {
+      "claim": "Asserts a finding, an interpretation or a consequence.",
+      "evidence": "Supports a claim: a number, an observation, an example, a pointer to a figure or table.",
+      "definition": "Fixes, glosses or recalls a term or symbol.",
+      "prior-work": "Says what is known or what others did or claim.",
+      "link": "Navigates: transition, signpost, recap, pointer, lead-in, motivation of what follows.",
+      "action": "Says what this work does, chooses or uses, and why.",
+      "limit": "Says what is missing, uncertain or left open."
+    },
+    "shape": {
+      "point-first": "The paragraph's opening states its point.",
+      "point-last": "The paragraph's last sentence is its point.",
+      "list": "Parallel items of one kind."
+    },
+    "genre": {
+      "paper": "Conference or journal paper under a page limit.",
+      "thesis": "Thesis or book-length text.",
+      "kappa": "Summary chapter of a compilation thesis."
+    },
+    "math": {
+      "yes": "The unit contains formulas, theorems or proofs."
+    },
+    "voice": {
+      "author": "Apply the author's measured voice: the critic's voice step checks it; the writer receives only the standing wording rules."
+    },
+    "revise": {
+      "yes": "The text under review is a revision of existing text (critic)."
+    },
+    "run_step": {
+      "setup": "Orchestrating session: build the writing task record.",
+      "filter": "Orchestrating session: filter returned writing items.",
+      "report": "Orchestrating session: report a writing run.",
+      "checks": "Orchestrating session: the writing checks run on the changed text before the report."
+    }
+  },
+  "always": [],
+  "routes": [
+    {
+      "when": {
+        "actor": "writer",
+        "voice": "author"
+      },
+      "files": [
+        "critic/voice/wording.md",
+        "critic/voice/punctuation.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic"
+      },
+      "files": [
+        "critic/protocol.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "claims"
+      },
+      "files": [
+        "critic/claims.md",
+        "critic/text/role/sentence/claim.md",
+        "critic/text/role/sentence/prior-work.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "math"
+      },
+      "files": [
+        "critic/math-check.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan"
+      },
+      "files": [
+        "critic/plan/common.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": "document"
+      },
+      "files": [
+        "critic/plan/unit/document.md",
+        "critic/plan/unit/document-structure.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": "part"
+      },
+      "files": [
+        "critic/plan/unit/part.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": "section"
+      },
+      "files": [
+        "critic/plan/unit/section.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": "section"
+      },
+      "files": [
+        "critic/plan/unit/section-layout.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": [
+          "document",
+          "part",
+          "section"
+        ]
+      },
+      "files": [
+        "critic/plan/consult.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "part",
+          "section"
+        ]
+      },
+      "files": [
+        "critic/text/unit/section.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": "paragraph"
+      },
+      "files": [
+        "critic/plan/unit/paragraph.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": "sentence"
+      },
+      "files": [
+        "critic/plan/unit/sentence.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "title"
+      },
+      "files": [
+        "critic/plan/role/part/title.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "abstract"
+      },
+      "files": [
+        "critic/plan/role/part/abstract.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "introduction"
+      },
+      "files": [
+        "critic/plan/role/part/introduction.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "background"
+      },
+      "files": [
+        "critic/plan/role/part/background.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "related-work"
+      },
+      "files": [
+        "critic/plan/role/part/related-work.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "method"
+      },
+      "files": [
+        "critic/plan/role/part/method.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "results"
+      },
+      "files": [
+        "critic/plan/role/part/results.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "discussion"
+      },
+      "files": [
+        "critic/plan/role/part/discussion.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "conclusion"
+      },
+      "files": [
+        "critic/plan/role/part/conclusion.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": [
+          "part",
+          "section"
+        ],
+        "part_role": "appendix"
+      },
+      "files": [
+        "critic/plan/role/part/appendix.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": "paragraph",
+        "paragraph_role": "context"
+      },
+      "files": [
+        "critic/plan/role/paragraph/context.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": "paragraph",
+        "paragraph_role": "gap"
+      },
+      "files": [
+        "critic/plan/role/paragraph/gap.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": "paragraph",
+        "paragraph_role": "contribution"
+      },
+      "files": [
+        "critic/plan/role/paragraph/contribution.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": "paragraph",
+        "paragraph_role": "prior-work"
+      },
+      "files": [
+        "critic/plan/role/paragraph/prior-work.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": "paragraph",
+        "paragraph_role": "definition"
+      },
+      "files": [
+        "critic/plan/role/paragraph/definition.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": "paragraph",
+        "paragraph_role": "method"
+      },
+      "files": [
+        "critic/plan/role/paragraph/method.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": "paragraph",
+        "paragraph_role": "result"
+      },
+      "files": [
+        "critic/plan/role/paragraph/result.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": "paragraph",
+        "paragraph_role": "interpretation"
+      },
+      "files": [
+        "critic/plan/role/paragraph/interpretation.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": "paragraph",
+        "paragraph_role": "limitation"
+      },
+      "files": [
+        "critic/plan/role/paragraph/limitation.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": "paragraph",
+        "paragraph_role": "caption"
+      },
+      "files": [
+        "critic/plan/role/paragraph/caption.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": [
+          "part",
+          "section"
+        ]
+      },
+      "files": [
+        "critic/plan/position/paragraph-body.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": "paragraph",
+        "position": "body"
+      },
+      "files": [
+        "critic/plan/position/paragraph-body.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": "paragraph",
+        "paragraph_role": "transition"
+      },
+      "files": [
+        "critic/plan/role/paragraph/transition.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": [
+          "document",
+          "part",
+          "section"
+        ],
+        "genre": "paper"
+      },
+      "files": [
+        "critic/plan/genre/paper.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": [
+          "document",
+          "part",
+          "section"
+        ],
+        "genre": "kappa"
+      },
+      "files": [
+        "critic/plan/genre/kappa.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": [
+          "plan",
+          "rules"
+        ],
+        "unit": [
+          "document",
+          "part",
+          "section"
+        ],
+        "math": "yes"
+      },
+      "files": [
+        "critic/plan/genre/math.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "genre": "paper"
+      },
+      "files": [
+        "critic/plan/genre/paper.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "genre": "kappa"
+      },
+      "files": [
+        "critic/plan/genre/kappa.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "plan",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "math": "yes"
+      },
+      "files": [
+        "critic/plan/genre/math.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules"
+      },
+      "files": [
+        "critic/text/common.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": "paragraph"
+      },
+      "files": [
+        "critic/text/unit/paragraph.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": "sentence"
+      },
+      "files": [
+        "critic/text/unit/sentence-order.md",
+        "critic/text/unit/sentence-core.md",
+        "critic/text/unit/sentence-words.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": "sentence",
+        "position": [
+          "opening",
+          "sole"
+        ]
+      },
+      "files": [
+        "critic/text/position/sentence-opening.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": "sentence",
+        "position": "body"
+      },
+      "files": [
+        "critic/text/position/sentence-body.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": "sentence",
+        "position": [
+          "closing",
+          "sole"
+        ]
+      },
+      "files": [
+        "critic/text/position/sentence-closing.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": "paragraph",
+        "position": [
+          "opening",
+          "sole"
+        ]
+      },
+      "files": [
+        "critic/text/position/paragraph-opening.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": "paragraph",
+        "position": [
+          "closing",
+          "sole"
+        ]
+      },
+      "files": [
+        "critic/text/position/paragraph-closing.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": "paragraph",
+        "position": "body"
+      },
+      "files": [
+        "critic/text/position/paragraph-body.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": "sentence",
+        "position": [
+          "opening",
+          "closing",
+          "sole"
+        ],
+        "parent_position": "body"
+      },
+      "files": [
+        "critic/text/position/paragraph-body.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "shape": "point-first"
+      },
+      "files": [
+        "critic/text/shape/point-first.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "shape": "point-last"
+      },
+      "files": [
+        "critic/text/shape/point-last.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "shape": "list"
+      },
+      "files": [
+        "critic/text/shape/list.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "sentence_role": "claim"
+      },
+      "files": [
+        "critic/text/role/sentence/claim.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "sentence_role": "evidence"
+      },
+      "files": [
+        "critic/text/role/sentence/evidence.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "sentence_role": "definition"
+      },
+      "files": [
+        "critic/text/role/sentence/definition.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "sentence_role": "prior-work"
+      },
+      "files": [
+        "critic/text/role/sentence/prior-work.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "sentence_role": "link"
+      },
+      "files": [
+        "critic/text/role/sentence/link.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "sentence_role": "action"
+      },
+      "files": [
+        "critic/text/role/sentence/action.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "sentence_role": "limit"
+      },
+      "files": [
+        "critic/text/role/sentence/limit.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "context"
+      },
+      "files": [
+        "critic/text/role/paragraph/context.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "gap"
+      },
+      "files": [
+        "critic/text/role/paragraph/gap.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "contribution"
+      },
+      "files": [
+        "critic/text/role/paragraph/contribution.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "roadmap"
+      },
+      "files": [
+        "critic/text/role/paragraph/roadmap.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "prior-work"
+      },
+      "files": [
+        "critic/text/role/paragraph/prior-work.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "definition"
+      },
+      "files": [
+        "critic/text/role/paragraph/definition.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "method"
+      },
+      "files": [
+        "critic/text/role/paragraph/method.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "result"
+      },
+      "files": [
+        "critic/text/role/paragraph/result.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "interpretation"
+      },
+      "files": [
+        "critic/text/role/paragraph/interpretation.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "limitation"
+      },
+      "files": [
+        "critic/text/role/paragraph/limitation.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "conclusion"
+      },
+      "files": [
+        "critic/text/role/paragraph/conclusion.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "statement"
+      },
+      "files": [
+        "critic/text/role/paragraph/statement.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "caption"
+      },
+      "files": [
+        "critic/text/role/paragraph/caption.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "transition"
+      },
+      "files": [
+        "critic/text/role/paragraph/transition.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "part_role": "title"
+      },
+      "files": [
+        "critic/text/role/part/title.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "part_role": "abstract"
+      },
+      "files": [
+        "critic/text/role/part/abstract.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "genre": "paper"
+      },
+      "files": [
+        "critic/text/genre/paper.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "genre": "kappa"
+      },
+      "files": [
+        "critic/text/genre/kappa.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "math": "yes"
+      },
+      "files": [
+        "critic/text/genre/math.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "rules",
+        "revise": "yes"
+      },
+      "files": [
+        "critic/text/step/revise.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author"
+      },
+      "files": [
+        "critic/voice/protocol.md",
+        "critic/voice/wording.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": [
+          "sentence",
+          "paragraph"
+        ]
+      },
+      "files": [
+        "critic/voice/sentence-shape.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": [
+          "paragraph",
+          "section",
+          "part",
+          "document"
+        ]
+      },
+      "files": [
+        "critic/voice/punctuation.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": [
+          "paragraph",
+          "section"
+        ]
+      },
+      "files": [
+        "critic/voice/paragraph.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": "sentence",
+        "position": "opening"
+      },
+      "files": [
+        "critic/voice/position/sentence-opening.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": "sentence",
+        "position": "body"
+      },
+      "files": [
+        "critic/voice/position/sentence-body.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": "sentence",
+        "position": "closing"
+      },
+      "files": [
+        "critic/voice/position/sentence-closing.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": "sentence",
+        "position": "sole"
+      },
+      "files": [
+        "critic/voice/position/sentence-sole.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": "section"
+      },
+      "files": [
+        "critic/voice/position/section-opening.md",
+        "critic/voice/position/section-closing.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": "paragraph",
+        "position": [
+          "opening",
+          "sole"
+        ]
+      },
+      "files": [
+        "critic/voice/position/section-opening.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": "paragraph",
+        "position": [
+          "closing",
+          "sole"
+        ]
+      },
+      "files": [
+        "critic/voice/position/section-closing.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": "sentence",
+        "position": [
+          "opening",
+          "sole"
+        ],
+        "parent_position": [
+          "opening",
+          "sole"
+        ]
+      },
+      "files": [
+        "critic/voice/position/section-opening.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": "sentence",
+        "position": [
+          "closing",
+          "sole"
+        ],
+        "parent_position": [
+          "closing",
+          "sole"
+        ]
+      },
+      "files": [
+        "critic/voice/position/section-closing.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "sentence_role": "claim"
+      },
+      "files": [
+        "critic/voice/role/sentence/claim.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "sentence_role": "evidence"
+      },
+      "files": [
+        "critic/voice/role/sentence/evidence.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "sentence_role": "definition"
+      },
+      "files": [
+        "critic/voice/role/sentence/definition.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "sentence_role": "prior-work"
+      },
+      "files": [
+        "critic/voice/role/sentence/prior-work.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "sentence_role": "link"
+      },
+      "files": [
+        "critic/voice/role/sentence/link.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "sentence_role": "action"
+      },
+      "files": [
+        "critic/voice/role/sentence/action.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "sentence_role": "limit"
+      },
+      "files": [
+        "critic/voice/role/sentence/limit.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "context"
+      },
+      "files": [
+        "critic/voice/role/paragraph/context.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "gap"
+      },
+      "files": [
+        "critic/voice/role/paragraph/gap.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "contribution"
+      },
+      "files": [
+        "critic/voice/role/paragraph/contribution.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "roadmap"
+      },
+      "files": [
+        "critic/voice/role/paragraph/roadmap.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "prior-work"
+      },
+      "files": [
+        "critic/voice/role/paragraph/prior-work.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "definition"
+      },
+      "files": [
+        "critic/voice/role/paragraph/definition.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "method"
+      },
+      "files": [
+        "critic/voice/role/paragraph/method.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "result"
+      },
+      "files": [
+        "critic/voice/role/paragraph/result.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "interpretation"
+      },
+      "files": [
+        "critic/voice/role/paragraph/interpretation.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "limitation"
+      },
+      "files": [
+        "critic/voice/role/paragraph/limitation.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "conclusion"
+      },
+      "files": [
+        "critic/voice/role/paragraph/conclusion.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "transition"
+      },
+      "files": [
+        "critic/voice/role/paragraph/transition.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "unit": [
+          "paragraph",
+          "sentence"
+        ],
+        "paragraph_role": "statement"
+      },
+      "files": [
+        "critic/voice/role/paragraph/statement.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "part_role": "abstract"
+      },
+      "files": [
+        "critic/voice/part/abstract.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "part_role": "introduction"
+      },
+      "files": [
+        "critic/voice/part/introduction.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "part_role": "related-work"
+      },
+      "files": [
+        "critic/voice/part/related-work.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "part_role": "background"
+      },
+      "files": [
+        "critic/voice/part/background.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "part_role": "method"
+      },
+      "files": [
+        "critic/voice/part/method.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "part_role": "results"
+      },
+      "files": [
+        "critic/voice/part/results.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "part_role": "discussion"
+      },
+      "files": [
+        "critic/voice/part/discussion.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "part_role": "conclusion"
+      },
+      "files": [
+        "critic/voice/part/discussion.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "math": "yes"
+      },
+      "files": [
+        "critic/voice/math.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "paragraph_role": [
+          "caption",
+          "result"
+        ]
+      },
+      "files": [
+        "critic/voice/floats.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "sentence_role": [
+          "evidence",
+          "link"
+        ]
+      },
+      "files": [
+        "critic/voice/floats.md"
+      ]
+    },
+    {
+      "when": {
+        "actor": "critic",
+        "step": "voice",
+        "voice": "author",
+        "genre": [
+          "thesis",
+          "kappa"
+        ]
+      },
+      "files": [
+        "critic/voice/genre-thesis-note.md"
+      ]
+    }
+  ],
+  "max_lines": 40,
+  "paired": "academic-writing"
+}
