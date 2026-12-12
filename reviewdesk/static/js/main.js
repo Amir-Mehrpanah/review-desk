@@ -986,7 +986,7 @@ async function pdfWords(a, b, opts = {}) {
 }
 
 // Redraw what shows the selection: the lists, the detail panel and the PDF pins.
-// force false (a poll): the detail panel waits while a box in it is in use (drawDetail).
+// force false (a poll): the detail panel waits while a confirmation or a composition holds it (busyTyping).
 function render(force = true) { drawList(); drawDetail(force); updatePins(); if (diffDesk) diffDesk.update(); /* diff gutter */
   if (statusMarks) statusMarks.update(); /* status marks */ }
 
@@ -1000,14 +1000,19 @@ function compose(sel) {
 }
 
 // ---- detail panel -----------------------------------------------------------
-// A text box of the detail panel in use (its caret) or a delete waiting for its
-// confirmation: a redraw now would disturb it. A draft in a box not in use is kept by
-// the redraw itself (draftKey).
+// A delete or Stop waiting for its confirmation, or an input method composing in a text box
+// of the detail panel: a redraw now would disturb it. A box merely in use does not hold the
+// redraw back: the redraw keeps its text, focus, caret, selection and scroll (drawDetail), so
+// Claude's answer shows while the caret rests in the reply box (where Ctrl+Enter leaves it).
+let composing = false;   // compositionstart .. compositionend in the detail panel (wire)
 function busyTyping() {
-  if ($('detail').querySelector('.msg-confirm')) return true;
-  return $('detail').contains(document.activeElement) && /TEXTAREA|INPUT/.test(document.activeElement.tagName);
+  return composing || !!$('detail').querySelector('.msg-confirm');
 }
 let detailBehind = false;   // a redraw of the detail panel skipped (busyTyping): done when that ends
+let redrawing = false;      // drawDetail taking the old boxes away: their blur is not the reviewer leaving
+// what held a redraw back ended (a confirmation answered or cancelled, a composition ended, the
+// focus gone): the redraw skipped meanwhile happens now, not at the next poll
+function catchUp() { setTimeout(() => { if (detailBehind && !busyTyping()) drawDetail(); }, 0); }
 
 // a text box of the detail panel, by the selection drawn, label and thread: what is
 // typed in it survives a redraw of the same selection (another box posted, a refresh)
@@ -1016,7 +1021,7 @@ function draftKey(el) {
   return JSON.stringify([$('detail').dataset.sel, el.getAttribute('aria-label'), thread && thread.dataset.thread]);
 }
 
-// force: redraw even while a box is in use (the user's own action). The scroll position
+// force: redraw even while held back (busyTyping; the user's own action). The scroll position
 // is kept when the selection drawn is the same one (a refresh), and starts at the top
 // only for another selection.
 function drawDetail(force) {
@@ -1026,8 +1031,12 @@ function drawDetail(force) {
   const scroll = box.dataset.sel === JSON.stringify(S.selected) ? box.scrollTop : 0;
   const boxes = () => box.querySelectorAll('textarea, input[type=text]');
   const drafts = new Map([...boxes()].filter((el) => el.value).map((el) => [draftKey(el), el.value]));
-  const focused = box.contains(document.activeElement) && draftKey(document.activeElement);
-  box.textContent = '';
+  const active = box.contains(document.activeElement) ? document.activeElement : null;
+  const focused = active && draftKey(active);
+  const caret = active && active.matches('textarea, input[type=text]')
+    ? [active.selectionStart, active.selectionEnd, active.selectionDirection, active.scrollTop] : null;
+  redrawing = true;
+  try { box.textContent = ''; } finally { redrawing = false; }
   box.dataset.sel = JSON.stringify(S.selected);
   const sel = S.selected;
   if (!sel) {
@@ -1050,7 +1059,9 @@ function drawDetail(force) {
     const key = draftKey(el);
     // a draft's box (data-draft) shows the server's text, which may be behind what was typed
     if ((!el.value || el.dataset.draft) && drafts.has(key)) el.value = drafts.get(key);
-    if (key === focused) el.focus();
+    if (key !== focused) continue;
+    el.focus({ preventScroll: true });   // the box in use: as it was, its caret and selection too
+    if (caret && caret[1] <= el.value.length) { el.setSelectionRange(caret[0], caret[1], caret[2] || 'none'); el.scrollTop = caret[3]; }
   }
   box.scrollTop = scroll;
 }
@@ -1300,7 +1311,7 @@ function composer(label, anchor, opts = {}) {
     dataset: draft ? { draft: draft.id } : {},
     oninput: () => { clearTimeout(w.timer); w.timer = setTimeout(() => save(false), DRAFT_WAIT); },
     // left for a button of its own form (post, delete, add as angle): that button's action deals with the text
-    onblur: (ev) => { if (!text.form.contains(ev.relatedTarget) && (w.timer || (w.id && !text.value.trim()))) save(true); },
+    onblur: (ev) => { if (!redrawing && !text.form.contains(ev.relatedTarget) && (w.timer || (w.id && !text.value.trim()))) save(true); },
     placeholder: opts.ask ? `Ask Claude about this… (${modelName(S.defaultModel)}; @claude, @opus or @fable picks another)` : 'Write a comment. Mention @claude, @opus or @fable to ask Claude.' },
     draft ? draft.messages[0].text : '');
   const form = h('form', { class: 'composer' + (opts.ask ? ' ask-claude' : '') + (opts.angle ? ' node-comment' : ''), onsubmit: async (ev) => {
@@ -1436,7 +1447,7 @@ function trashButton(t, m, msg) {
   btn.innerHTML = TRASH;
   btn.addEventListener('click', () => {
     if (msg.querySelector('.msg-confirm')) return;
-    const cancel = () => { row.remove(); btn.focus(); };
+    const cancel = () => { row.remove(); btn.focus(); catchUp(); };
     const yes = h('button', { type: 'button', class: 'danger', onclick: () => act(`comments/${t.id}/delete`, { message: m.id },
       () => say(answersTo(t, m.id).length ? "Message and Claude's answer deleted" : 'Message deleted')) }, 'Delete');
     const question = answersTo(t, m.id).length ? "Delete this message and Claude's answer?" : 'Delete this message?';
@@ -1529,7 +1540,7 @@ function swapKeepingScroll(old, fresh, put) {
 function askStop(chip, r, t) {
   if (chip.querySelector('.msg-confirm')) return;
   const stopBtn = chip.querySelector('.request-stop');
-  const cancel = () => { row.remove(); stopBtn.hidden = false; stopBtn.focus(); };
+  const cancel = () => { row.remove(); stopBtn.hidden = false; stopBtn.focus(); catchUp(); };
   const question = r.state === 'working' ? 'Stop Claude? Changes it already made stay.' : 'Cancel this request?';
   const yes = h('button', { type: 'button', class: 'danger', onclick: async () => {
     try { await api(`/api/p/${S.project}/comments/${t.id}/stop`, {}); say(r.state === 'working' ? 'Claude stopped' : 'Request cancelled'); }
@@ -2228,10 +2239,13 @@ function wire() {
   window.addEventListener('pagehide', storePlace);
   window.addEventListener('beforeunload', (ev) => { if (dirtyFiles().length) { ev.preventDefault(); ev.returnValue = ''; } });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && S.project) refreshReview().catch(() => {}); });
-  // typing ended (focus left the detail panel; a click inside it, such as Reply, redraws by itself):
-  // the redraw skipped meanwhile happens now (the next poll would do it too)
+  // what held a redraw back ended (busyTyping): the redraw skipped meanwhile (catchUp)
+  $('detail').addEventListener('compositionstart', () => { composing = true; });
+  $('detail').addEventListener('compositionend', () => { composing = false; catchUp(); });
   $('detail').addEventListener('focusout', (ev) => {
-    if (detailBehind && !$('detail').contains(ev.relatedTarget)) setTimeout(() => { if (detailBehind) drawDetail(); }, 0);
+    if (redrawing || $('detail').contains(ev.relatedTarget)) return;
+    composing = false;
+    catchUp();
   });
   // the comments every 20 s; every 4 s while an @claude request is queued or being worked on (TIMING)
   let lastRefresh = Date.now();

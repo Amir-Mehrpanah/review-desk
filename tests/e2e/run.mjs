@@ -862,19 +862,22 @@ section('requests', 'a source comment with @claude: its request chip queued, cla
       odd.items === 2 && odd.times === 0 && !/Invalid Date/.test(odd.text) && odd.text.includes('Odd step'),
       JSON.stringify({ expanded, opened, top, after, closed, odd }));
   }
-  // -- answer from the CLI as Claude while a reply is being typed; leaving the box, the page shows it --
+  // -- answer from the CLI as Claude while a reply is being typed: the page shows it with the box still
+  // in use (no click, no focus change), its text, focus and caret kept --
   const replyBox = `#detail .thread[data-thread="${mine.id}"] textarea`;
   await page.click(replyBox);
   await page.keyboard.type('half a reply');
+  for (let i = 0; i < 3; i++) await page.keyboard.press('ArrowLeft');   // the caret inside the text
   execFileSync(cli, ['--data', args.data, 'queue', 'answer', args.project, mine.id, 'Test answer posted by the CLI as Claude.']);
-  await page.waitForFunction(() => !window.reviewDesk.S.threads.some((t) => t.request), null, { timeout: 15000 }).catch(() => {});
-  const typing = [await page.inputValue(replyBox).catch(() => ''), await page.evaluate(() => document.activeElement.tagName)];
-  await page.evaluate(() => document.activeElement.blur());
-  await page.waitForSelector('#detail .msg.claude', { timeout: 30000 });
-  check('the CLI answer appears in the thread as Claude, and the request chip is gone, once the reply box being typed in is left (its draft kept)',
-    (await page.textContent('#detail .msg.claude .msg-head b')) === 'Claude' &&
-    (await page.locator('#detail .request-chip').count()) === 0 &&
-    typing[0] === 'half a reply' && typing[1] === 'TEXTAREA' && await page.inputValue(replyBox) === 'half a reply', JSON.stringify(typing));
+  const shown = await page.waitForSelector('#detail .msg.claude', { timeout: 15000 }).then(() => true, () => false);
+  const typing = await page.evaluate((sel) => ({ focus: document.activeElement === document.querySelector(sel),
+    caret: document.activeElement.selectionStart, chips: document.querySelectorAll('#detail .request-chip').length }), replyBox);
+  await page.keyboard.type('X');
+  typing.author = await page.textContent('#detail .msg.claude .msg-head b').catch(() => '');
+  typing.text = await page.inputValue(replyBox).catch(() => '');
+  check('the CLI answer appears in the thread as Claude, and the request chip is gone, while the reply box is being typed in (its text, focus and caret kept)',
+    shown && typing.author === 'Claude' && typing.chips === 0 && typing.focus && typing.caret === 9 && typing.text === 'half a reXply',
+    JSON.stringify(typing));
   await page.fill(replyBox, '');
   // -- Ctrl+Enter in the reply box sends, as Reply does; plain Enter is a newline, an empty box sends nothing --
   const msgCount = () => page.locator(`#detail .thread[data-thread="${mine.id}"] .msg`).count();
@@ -892,6 +895,23 @@ section('requests', 'a source comment with @claude: its request chip queued, cla
   check('reply box: Ctrl+Enter posts the reply to the thread and clears the box; plain Enter inserts a newline; empty sends nothing',
     typed[0] === 'Sent by Ctrl+Enter.\nSecond line.' && typed[1] === before && sent[0] === before + 1 && sent[1] === '',
     JSON.stringify([before, typed, sent]));
+  // -- a reply with @claude sent by Ctrl+Enter leaves the caret in the empty reply box; the page then sits idle
+  // (no click, no focus change) while Claude works and answers: the answer replaces "Claude is working…" --
+  {
+    await page.keyboard.type('@claude and the next paragraph?');
+    await page.keyboard.press('Control+Enter');
+    await page.waitForSelector('#detail .request-chip.queued', { timeout: 10000 }).catch(() => {});
+    execFileSync(cli, ['--data', args.data, 'queue', 'claim', args.project, mine.id, 'reading the plan']);
+    const working = await page.waitForSelector('#detail .request-chip.working', { timeout: 15000 }).then(() => true, () => false);
+    const idleText = 'Second answer, written while the page sat idle.';
+    execFileSync(cli, ['--data', args.data, 'queue', 'answer', args.project, mine.id, idleText]);
+    const replaced = await page.waitForFunction((x) => !document.querySelector('#detail .request-chip') &&
+      [...document.querySelectorAll('#detail .msg.claude .msg-text')].some((e) => e.textContent === x), idleText, { timeout: 15000 })
+      .then(() => true, () => false);
+    const still = await page.evaluate((sel) => document.activeElement === document.querySelector(sel), replyBox);
+    check('an @claude reply sent by Ctrl+Enter (the caret left in the reply box): Claude\'s answer, written while the page sits idle, replaces "Claude is working…" without a click or focus change',
+      working && replaced && still, JSON.stringify({ working, replaced, still }));
+  }
   await page.evaluate(() => document.activeElement.blur());
   await shot('4-source-comment-claude');
 });
