@@ -11,7 +11,7 @@
 // 6. a semi-real run: real relay commands for every manifest and every role brief (hash-checked), one schema-checked
 //    summary load, stubbed working agents whose briefs name goal files instead of carrying their text
 import { relayStatic } from '../src/relay-static.mjs'
-import { readFileSync, writeFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, statSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -198,7 +198,7 @@ await check('rule text: a role agent that returns a different manifest hash halt
   const at = lines.findIndex(l => / writer ch-s1-p2 r1$/.test(l))
   assert.ok(at > 0, 'the writer ran')
   // the one call after it releases the run's file locks
-  assert.deepEqual(lines.slice(at + 1).filter(l => /^\[dry \d+\]/.test(l)), [lines.find(l => /^\[dry \d+\] unlock sec\/x\.tex$/.test(l))], 'agents after the halt: ' + lines.slice(at - 3, at + 8).join(' | '))
+  assert.deepEqual(lines.slice(at + 1).filter(l => /^\[dry \d+\]/.test(l)), [lines.find(l => /^\[dry \d+\] unlock ch-s1$/.test(l))], 'agents after the halt: ' + lines.slice(at - 3, at + 8).join(' | '))
 })
 
 await check('dead agents: all-null calls halt the run after 8 consecutive nulls or a wave with no result; locks released', async () => {
@@ -365,7 +365,7 @@ await check('a bare marker: summary bare, the draft goes directly below it with 
   assert.equal(readFileSync(tex, 'utf8').split('% plan: ch-p3').length, 2, 'one marker line')
   // the marker is no longer bare: insert --below-marker refuses and leaves the file
   const before = readFileSync(tex, 'utf8')
-  const r = JSON.parse(sh('python3 -I ' + WFSTORE + " insert " + tex + " --below-marker ch-p3 --line 'x'").out)
+  const r = JSON.parse(sh('python3 -I ' + WFSTORE + " insert --plans " + P.plans + ' ' + tex + " --below-marker ch-p3 --line 'x'").out)
   assert.deepEqual([r.ok, /not bare/.test(r.error)], [false, true])
   assert.equal(readFileSync(tex, 'utf8'), before)
   rmSync(P.tmp, { recursive: true })
@@ -453,7 +453,7 @@ await check('placement: a new section and its paragraphs are plan nodes only; a 
     '% plan: ch-s2-p1\nFirst draft, 100\\% sure.\n\n% plan: ch-s2-p2\nSecond draft.\n\n% plan: ch-p2\nSecond paragraph.\n')
   assert.match(readFileSync(join(P.plans, 'ch-s2.md'), 'utf8'), /\*\*Source:\*\* `sec\/x\.tex`, label `sec:new-part-two`/)
   assert.match(readFileSync(join(P.plans, 'ch-s2-p1.md'), 'utf8'), /\nplace: marker\n/)
-  assert.deepEqual(readdirSync(join(P.plans, '.locks')), [], 'the lock is released')
+  assert.deepEqual(readdirSync(join(P.plans, '.locks')).filter(f => f.endsWith('.lock')), [], 'the lock is released')
   // a label already in the file is refused, and the file stays as it was
   const bad = await run('write-section', Object.assign(args({ draft: ['x'] }), { heading: 'New Part Two' }), fileAgent().agent)
   assert.match(bad.res.placed[0], /label\{sec:new-part-two\} already exists/)
@@ -496,6 +496,12 @@ await check('check: changed sentences, outside changes, removed comment, new mis
   writeFileSync(join(tmp, 'v.tex'), '% plan: v1\n' + long + ' ' + Array.from({ length: 8 }, (_, k) => 'Short sentence ' + k + ' says one more thing here.').join(' ') + '\n')
   const v1 = JSON.parse(execFileSync('python3', ['-I', WFSTORE, 'check', join(tmp, 'v.tex'), '--node', 'v1', join(tmp, 'none.tex'), join(tmp, 'snap/v1.r1.tex'), '--bib', join(tmp, 'r.bib'), '--voice']).toString())
   assert.ok(v1.voice_flags.some(f => f.startsWith('commas in a sentence = 4: FLAG')) && v1.voice_flags.some(f => /^paragraph = .*FLAG: 9 sentences/.test(f)), JSON.stringify(v1.voice_flags))
+  // --genre thesis without --voice: only the "paper as subject" items, which a paper genre never gets
+  writeFileSync(join(tmp, 'ps.tex'), '% plan: ps1\nPaper~\\ref{paper:a} shows that the bound holds. In Paper~\\ref{paper:b}, we test it (Paper~\\ref{paper:c}).\n')
+  const ps = g => JSON.parse(execFileSync('python3', ['-I', WFSTORE, 'check', join(tmp, 'ps.tex'), '--node', 'ps1', join(tmp, 'none.tex'), join(tmp, 'snap/ps1.r1.tex'), '--bib', join(tmp, 'r.bib'), '--genre', g]).toString())
+  const pt = ps('thesis').voice_flags
+  assert.ok(pt.length === 1 && /^paper as subject = shows: FLAG/.test(pt[0]), JSON.stringify(pt))
+  assert.deepEqual(ps('paper').voice_flags, [])
   rmSync(tmp, { recursive: true })
 })
 
@@ -595,6 +601,11 @@ await check('voice check: every measured flag goes to the writer as a BLOCKING i
   assert.ok(uw.includes(flag + '; on a user-written sentence keep the user\'s words and meet the limit by the smallest change (split the sentence, move a clause)'), uw)
   const off = await run('revise-paragraph', Object.assign({}, a, { voice: false }))
   assert.ok(prompts(off.lines, 'checks a-p1').every(p => !/ --voice\b/.test(p)))
+  const offT = await run('revise-paragraph', Object.assign({}, a, { voice: false, genre: 'thesis' }))
+  assert.ok(prompts(offT.lines, 'checks a-p1').every(p => !/ --voice\b/.test(p) && / --genre thesis\b/.test(p)), 'a thesis keeps the paper-as-subject check with voice off')
+  const ps = 'paper as subject = shows: FLAG: make "we" the subject and name the paper as where the work is: Paper REFX shows'
+  const pw = prompts((await run('revise-paragraph', Object.assign({}, a, { dryVoiceFlag: ps }))).lines, 'writer a-p1 r2')[0]
+  assert.ok(pw.includes(JSON.stringify('an included paper is the grammatical subject of a verb (W:N-B8): ' + ps).slice(1, -1)), pw)
   assert.equal(prompts(off.lines, 'writer a-p1 r2').length, 0)
 })
 
@@ -767,53 +778,154 @@ await check('positions of a root unit read off the plan tree: dropped siblings s
   rmSync(P.tmp, { recursive: true })
 })
 
-await check('file locks: a second run on a file being written halts at load; a run on another file is not blocked; after the first ends a new run goes; a stale lock is cleared by the unlock command it names', async () => {
+// a plan tree a > a-p1, a-p2 (both in a.tex) and b > b-p1 (in b.tex), for the unit locks
+function lockTree() {
   const tmp = mkdtempSync(join(tmpdir(), 'wf-lock-'))
   const plans = join(tmp, 'plans'), tex = join(tmp, 'tex')
-  mkdirSync(plans)
-  const rev = (nonce, unit) => Object.assign({}, base, places, { plansDir: plans, texRoot: tex, dryRealLocks: true, nonce,
+  mkdirSync(plans); mkdirSync(tex)
+  for (const [id, parent] of [['top', null], ['a', 'top'], ['a-p1', 'a'], ['a-p2', 'a'], ['b', 'top'], ['b-p1', 'b']]) writeFileSync(join(plans, id + '.md'), md(id, parent))
+  writeFileSync(join(tex, 'a.tex'), '% plan: a-p1\nOne.\n\n% plan: a-p2\nTwo.\n')
+  writeFileSync(join(tex, 'b.tex'), '% plan: b-p1\nThree.\n')
+  const lock = (nonce, ...units) => sh('python3 -I ' + WFSTORE + ' lock ' + plans + ' ' + tex + ' --nonce ' + nonce + ' ' + units.join(' '))
+  const unlock = (nonce, ...units) => sh('python3 -I ' + WFSTORE + ' unlock ' + plans + ' ' + tex + (nonce ? ' --nonce ' + nonce : '') + ' ' + units.join(' '))
+  const locks = () => existsSync(join(plans, '.locks')) ? readdirSync(join(plans, '.locks')).filter(f => f.endsWith('.lock')) : []
+  return { tmp, plans, tex, lock, unlock, locks }
+}
+
+await check('unit locks: a second run on another paragraph of the file being written goes; on the same paragraph it halts at load; a stale lock is cleared by the unlock command it names', async () => {
+  const T = lockTree()
+  const rev = (nonce, unit) => Object.assign({}, base, places, { plansDir: T.plans, texRoot: T.tex, dryRealLocks: true, nonce,
     paragraphs: [{ unit, descriptor: { paragraph_role: 'result', shape: 'point-last', position: 'body' } }] })
   // in a dry run only the lock and unlock calls reach the agent; it runs their command
   const lockAgent = async (prompt, o) => { assert.match(o.label, /^(lock|unlock) /); return JSON.parse(sh(cmdLines(prompt)[0]).out) }
   const fails = p => p.then(() => { throw new Error('the run was not stopped') }, e => e)
-  const locks = () => existsSync(join(plans, '.locks')) ? readdirSync(join(plans, '.locks')) : []
-  // while the first run (a-p1 in a.tex) still holds its lock, at its release: two more runs
+  // while the first run (a-p1 in a.tex) still holds its lock, at its release: three more runs
   let during = null
   const holding = async (prompt, o) => {
     if (o.label.startsWith('unlock ') && !during) {
-      during = { held: locks().length }
-      during.same = await fails(run('revise-paragraph', rev('n2', 'a-p2'), lockAgent))
-      during.other = (await run('revise-paragraph', rev('n3', 'b-p1'), lockAgent)).res.status
+      during = { held: T.locks() }
+      during.sibling = (await run('revise-paragraph', rev('n2', 'a-p2'), lockAgent)).res.status
+      during.same = await fails(run('revise-paragraph', rev('n3', 'a-p1'), lockAgent))
+      during.other = (await run('revise-paragraph', rev('n4', 'b-p1'), lockAgent)).res.status
     }
     return lockAgent(prompt, o)
   }
   const first = await run('revise-paragraph', rev('n1', 'a-p1'), holding)
   assert.equal(first.res.status, 'done')
-  assert.ok(first.lines.some(l => l.endsWith('] lock a.tex')))
-  assert.equal(during.held, 1)
-  const e = during.same
-  assert.match(e.message, /a\.tex is locked by another run: nonce n1, unit a-p1, locked at \d{4}-/)
-  assert.match(e.message, /wfstore\.py unlock '?[^' ]*plans'? '?[^' ]*tex'? '?a\.tex'?$/)
-  assert.ok(!e.lines.some(l => /\] (setup|writer|checks|classify) /.test(l)), 'an agent worked after the refused lock: ' + e.lines.join('\n'))
+  assert.ok(first.lines.some(l => l.endsWith('] lock a-p1')))
+  assert.deepEqual(during.held, ['unit.a-p1.lock'])
+  assert.equal(during.sibling, 'done', 'a run on another paragraph of the same file is blocked')
   assert.equal(during.other, 'done', 'a run on another file is blocked')
-  assert.deepEqual(locks(), [], 'locks left after the runs ended')
-  assert.equal((await run('revise-paragraph', rev('n4', 'a-p2'), lockAgent)).res.status, 'done', 'a new run after the first ended')
+  const e = during.same
+  assert.match(e.message, /a-p1 is being written by another run: it is locked by nonce n1, revise-paragraph, at \d{4}-/)
+  assert.match(e.message, /wfstore\.py unlock '?[^' ]*plans'? '?[^' ]*tex'? '?a-p1'?$/)
+  assert.ok(!e.lines.some(l => /\] (setup|writer|checks|classify) /.test(l)), 'an agent worked after the refused lock: ' + e.lines.join('\n'))
+  assert.deepEqual(T.locks(), [], 'locks left after the runs ended')
   // a crashed run's lock stays: the refusal names the command that clears it; the same nonce re-takes its own
-  assert.equal(sh('python3 -I ' + WFSTORE + ' lock ' + plans + ' ' + tex + ' --nonce crashed --unit a-p1 a.tex').code, 0)
+  assert.equal(T.lock('crashed', 'a-p1').code, 0)
   assert.equal((await run('revise-paragraph', rev('crashed', 'a-p1'), lockAgent)).res.status, 'done', 'a run re-entering with its nonce')
-  assert.equal(sh('python3 -I ' + WFSTORE + ' lock ' + plans + ' ' + tex + ' --nonce crashed --unit a-p1 a.tex').code, 0)
+  assert.equal(T.lock('crashed', 'a-p1').code, 0)
   const stale = await fails(run('revise-paragraph', rev('n5', 'a-p1'), lockAgent))
-  assert.match(stale.message, /nonce crashed, unit a-p1/)
+  assert.match(stale.message, /locked by nonce crashed/)
   const r = sh(stale.message.match(/clear the stale lock with: (.+)$/)[1])
   assert.equal(r.code, 0, r.out)
-  assert.deepEqual(JSON.parse(r.out).removed, ['a.tex'])
+  assert.deepEqual(JSON.parse(r.out).removed, ['a-p1'])
   assert.equal((await run('revise-paragraph', rev('n5', 'a-p1'), lockAgent)).res.status, 'done', 'after unlock')
   // unlock --nonce leaves another run's lock; lock is all or nothing
-  sh('python3 -I ' + WFSTORE + ' lock ' + plans + ' ' + tex + ' --nonce x --unit u b.tex')
-  assert.deepEqual(JSON.parse(sh('python3 -I ' + WFSTORE + ' unlock ' + plans + ' ' + tex + ' --nonce y b.tex').out).removed, [])
-  assert.equal(sh('python3 -I ' + WFSTORE + ' lock ' + plans + ' ' + tex + ' --nonce y --unit v a.tex b.tex').code, 1)
-  assert.equal(locks().length, 1, 'a refused lock call keeps none it took')
-  rmSync(tmp, { recursive: true })
+  T.lock('x', 'b-p1')
+  assert.deepEqual(JSON.parse(T.unlock('y', 'b-p1').out).removed, [])
+  assert.equal(T.lock('y', 'a-p1', 'b-p1').code, 1)
+  assert.deepEqual(T.locks(), ['unit.b-p1.lock'], 'a refused lock call keeps none it took')
+  rmSync(T.tmp, { recursive: true })
+})
+
+await check('unit locks: two nonces on sibling paragraphs of one file both go; a paragraph and its parent section under different nonces: the second is refused, either way round; an older per-file lock still guards its file', async () => {
+  const T = lockTree()
+  // (a) siblings of one file
+  assert.equal(T.lock('n1', 'a-p1').code, 0)
+  assert.equal(T.lock('n2', 'a-p2').code, 0, 'a sibling paragraph of the same file')
+  assert.deepEqual(T.locks().sort(), ['unit.a-p1.lock', 'unit.a-p2.lock'])
+  // (b) the parent section of a locked paragraph, and a paragraph under a locked section
+  const up = T.lock('n3', 'a')
+  assert.equal(up.code, 1)
+  assert.match(JSON.parse(up.out).error, /^a is being written by another run: its descendant a-p\d is locked by nonce n\d/)
+  T.unlock(null, 'a-p1', 'a-p2')
+  assert.equal(T.lock('n3', 'a').code, 0, 'the section once its paragraphs are free')
+  const down = T.lock('n4', 'a-p2')
+  assert.equal(down.code, 1)
+  assert.match(JSON.parse(down.out).error, /^a-p2 is being written by another run: its ancestor a is locked by nonce n3/)
+  assert.equal(T.lock('n4', 'b-p1').code, 0, 'another section')
+  assert.equal(T.lock('n3', 'a-p1').code, 0, 'the holder of a section re-enters below it')
+  T.unlock(null, 'a', 'a-p1', 'b-p1')
+  // the release log names the units released, for the check
+  assert.deepEqual(readFileSync(join(T.plans, '.locks/released.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l).unit).slice(-3), ['a', 'a-p1', 'b-p1'])
+  // a per-file lock an older engine took (<hash of the real path>.lock) keeps the paragraphs of its file
+  const real = execFileSync('python3', ['-I', '-c', 'import os,sys; print(os.path.realpath(sys.argv[1]))', join(T.tex, 'a.tex')]).toString().trim()
+  const legacy = join(T.plans, '.locks', createHash('sha256').update(real, 'utf8').digest('hex').slice(0, 16) + '.lock')
+  writeFileSync(legacy, JSON.stringify({ file: 'a.tex', nonce: 'old', unit: 'a-p1', time: 't' }))
+  const l = T.lock('n5', 'a-p2')
+  assert.equal(l.code, 1)
+  assert.match(JSON.parse(l.out).error, /its file a\.tex \(a per-file lock of an older engine\).*clear the stale lock with: rm /)
+  assert.equal(T.lock('n5', 'b-p1').code, 0, 'another file')
+  // an older engine's lock call (--unit LABEL FILE) while a unit lock holds a paragraph of the file: refused; its unlock
+  rmSync(legacy)
+  const oldLock = (nonce, file) => sh('python3 -I ' + WFSTORE + ' lock ' + T.plans + ' ' + T.tex + ' --nonce ' + nonce + ' --unit x ' + file)
+  const ol = oldLock('old', 'b.tex')
+  assert.equal(ol.code, 1)
+  assert.match(JSON.parse(ol.out).error, /b\.tex is locked by another run: nonce n5, unit b-p1/)
+  assert.equal(oldLock('old', 'a.tex').code, 0)
+  assert.equal(T.lock('n6', 'a-p1').code, 1, 'a unit of the file an older engine holds')
+  assert.deepEqual(JSON.parse(T.unlock('old', 'a.tex').out).removed, ['a.tex'])
+  assert.equal(T.lock('n6', 'a-p1').code, 0)
+  rmSync(T.tmp, { recursive: true })
+})
+
+await check('one write at a time: concurrent wfstore inserts into one file at different markers, as parallel processes, all land and the file is intact', async () => {
+  const T = lockTree()
+  const f = join(T.tex, 'many.tex'), N = 24
+  writeFileSync(f, Array.from({ length: N }, (_, k) => '% plan: m' + k + '\nParagraph ' + k + '.\n').join('\n'))
+  const cmds = Array.from({ length: N }, (_, k) => 'python3 -I ' + WFSTORE + ' insert --plans ' + T.plans + ' ' + f + ' --after-node m' + k +
+    " --line '% plan: n" + k + "' --text 'New " + k + ".' > " + join(T.tmp, 'out' + k) + ' &')
+  const r = sh(cmds.join('\n') + '\nwait')
+  assert.equal(r.code, 0, r.out)
+  for (let k = 0; k < N; k++) assert.equal(JSON.parse(readFileSync(join(T.tmp, 'out' + k), 'utf8')).ok, true, 'insert ' + k)
+  const want = Array.from({ length: N }, (_, k) => '% plan: m' + k + '\nParagraph ' + k + '.\n\n% plan: n' + k + '\nNew ' + k + '.\n').join('\n')
+  assert.equal(readFileSync(f, 'utf8'), want)
+  assert.ok(existsSync(join(T.plans, '.locks')) && readdirSync(join(T.plans, '.locks')).some(x => /^tex\.[0-9a-f]{16}\.flock$/.test(x)), 'the file\'s short lock')
+  // without --plans it is an older engine's call (its run holds the file's per-file lock): written as before
+  const old = JSON.parse(sh('python3 -I ' + WFSTORE + ' insert ' + f + " --end --line '% plan: z' --text 'Z.'").out)
+  assert.equal(old.ok, true, old.error)
+  assert.equal(readFileSync(f, 'utf8'), want + '\n% plan: z\nZ.\n')
+  rmSync(T.tmp, { recursive: true })
+})
+
+await check('check with --plans --nonce: another run\'s paragraph and its new paragraphs are not outside changes of this run; this writer\'s change elsewhere still is', async () => {
+  const T = lockTree()
+  writeFileSync(join(T.tmp, 'r.bib'), '')
+  const f = join(T.tex, 'a.tex'), snap = join(T.tmp, 'snap')
+  mkdirSync(snap)
+  writeFileSync(join(snap, 'a-p1.r0.tex'), readFileSync(f, 'utf8'))
+  writeFileSync(join(T.plans, 'a-p3.md'), md('a-p3', 'a'))
+  T.lock('me', 'a-p1'); T.lock('other', 'a-p2'); T.lock('other', 'a-p3')
+  // this run's writer edits a-p1; the other run meanwhile revises a-p2 and drafts a-p3 after it, with a run-in heading
+  writeFileSync(f, '% plan: a-p1\nOne, edited.\n\n% plan: a-p2\nTwo, revised by the other run.\n\n\\paragraph{Third.}\n% plan: a-p3\nThree, new.\n')
+  const c = (tag, extra, from = 'r0') => JSON.parse(execFileSync('python3', ['-I', WFSTORE, 'check', f, '--node', 'a-p1', ...extra, join(snap, 'a-p1.' + from + '.tex'), join(snap, 'a-p1.' + tag + '.tex'), '--bib', join(T.tmp, 'r.bib')]).toString())
+  const mine = ['--plans', T.plans, '--nonce', 'me']
+  assert.ok(c('x', []).outside_changes.length > 0, 'without the locks the other run\'s lines are outside changes')
+  assert.deepEqual(c('r1', mine).outside_changes, [])
+  // released since the snapshot: still that run's
+  T.unlock('other', 'a-p2', 'a-p3')
+  assert.deepEqual(c('r1', mine).outside_changes, [])
+  // a change of this writer outside its paragraph, in a paragraph no other run holds, is still reported
+  // (the next round's snapshot, taken after that run ended)
+  writeFileSync(join(snap, 'a-p1.r1.tex'), readFileSync(f, 'utf8'))
+  utimesSync(join(snap, 'a-p1.r1.tex'), new Date(Date.now() + 60000), new Date(Date.now() + 60000))
+  T.lock('other', 'a-p3')
+  writeFileSync(f, readFileSync(f, 'utf8').replace('Two, revised by the other run.', 'Two, touched by this writer.').replace('One, edited.', 'One, edited again.').replace('Three, new.', 'Three, the other run again.'))
+  const o = c('r2', mine, 'r1').outside_changes
+  assert.ok(o.some(l => l.includes('touched by this writer')), JSON.stringify(o))
+  assert.ok(!o.some(l => /Three/.test(l)), 'the paragraph another run holds: ' + JSON.stringify(o))
+  rmSync(T.tmp, { recursive: true })
 })
 
 await check('revise-paragraph: setup, files in parallel, same file in order, ledger, a revision record per paragraph', async () => {
@@ -906,7 +1018,7 @@ await check('semi-real: every manifest and every role brief resolved by the real
       return { results: [{ ok: true, id: 'ch-s1', error: '' }] }
     }
     if (o.label.startsWith('lock ') || o.label.startsWith('unlock ')) {
-      assert.match(prompt, /wfstore\.py (un)?lock '\/tmp\/plans' '\/tmp\/project' --nonce 'semi' .*'sec\/x\.tex'\n/)
+      assert.match(prompt, /wfstore\.py (un)?lock '\/tmp\/plans' '\/tmp\/project' --nonce 'semi' .*'ch-s1'\n/)
       return { ok: true, error: '' }
     }
     if (o.label.startsWith('save pieces')) return { parts: [] }
@@ -1039,7 +1151,7 @@ await check('P:S-14 headings on real files: one paragraph alone has no \\paragra
   assert.equal(b.res.error, null)
   assert.ok(readFileSync(tex, 'utf8').endsWith('Second paragraph.\n\n\\paragraph{Third item.}\n% plan: ch-p3\nThird text.\n\nAfter.\n'), readFileSync(tex, 'utf8'))
   writeFileSync(tex, readFileSync(tex, 'utf8').replace('Third text.\n', ''))
-  const again = JSON.parse(sh('python3 -I ' + WFSTORE + ' insert ' + tex + " --below-marker ch-p3 --above '\\paragraph{Third item.}' --text 'New.'").out)
+  const again = JSON.parse(sh('python3 -I ' + WFSTORE + ' insert --plans ' + Q.plans + ' ' + tex + " --below-marker ch-p3 --above '\\paragraph{Third item.}' --text 'New.'").out)
   assert.equal(again.ok, true, again.error)
   assert.equal(readFileSync(tex, 'utf8').split('\\paragraph{Third item.}').length, 2, 'one heading line')
   rmSync(Q.tmp, { recursive: true })
@@ -1084,11 +1196,11 @@ await check('writer output: prose and report apart; a draft with a % line, marke
   const f = join(tmp, 'x.tex')
   writeFileSync(f, 'Before.\n')
   for (const bad of ['% note', '% plan: q', '\\section{S}', '\\subsection{S}', '\\paragraph{P.}', '\\label{l}', 'Word count: 12']) {
-    const r = JSON.parse(sh('python3 -I ' + WFSTORE + ' insert ' + f + ' --end --line \'% plan: q\' --text \'Fine.\' --text ' + "'" + bad + "'").out)
+    const r = JSON.parse(sh('python3 -I ' + WFSTORE + ' insert --plans ' + tmp + ' ' + f + ' --end --line \'% plan: q\' --text \'Fine.\' --text ' + "'" + bad + "'").out)
     assert.deepEqual([r.ok, /not prose only/.test(r.error)], [false, true], bad)
   }
   assert.equal(readFileSync(f, 'utf8'), 'Before.\n')
-  const ok = JSON.parse(sh('python3 -I ' + WFSTORE + ' insert ' + f + ' --end --line \'% plan: q\' --text \'Fine, 100\\% so.\'').out)
+  const ok = JSON.parse(sh('python3 -I ' + WFSTORE + ' insert --plans ' + tmp + ' ' + f + ' --end --line \'% plan: q\' --text \'Fine, 100\\% so.\'').out)
   assert.equal(ok.ok, true)
   assert.equal(readFileSync(f, 'utf8'), 'Before.\n\n% plan: q\nFine, 100\\% so.\n')
   rmSync(tmp, { recursive: true })

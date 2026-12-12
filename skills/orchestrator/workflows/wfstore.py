@@ -42,7 +42,9 @@ only by its marker line `% plan: <id>`: the paragraph is the lines after the mar
   wfstore.py source PLANS ID --file F --label L
       Sets the **Source:** line of a plan node the writing loop made (add-unit) once its heading is in the file, so
       the review desk places it by its label. Prints the id; on refusal prints why and exits 1.
-  wfstore.py insert TEXFILE (--after-node ID | --below-marker ID | --after-label L | --end) (--line TEXT | --text TEXT | --above TEXT) ...
+  wfstore.py insert --plans PLANS TEXFILE (--after-node ID | --below-marker ID | --after-label L | --end) (--line TEXT | --text TEXT | --above TEXT) ...
+      Under the file's short exclusive lock (flock on <PLANS>/.locks/tex.<hash of its real path>.flock) reads the
+      file, finds the anchor and writes it atomically, so two runs inserting into one file at once lose neither write.
       Inserts the lines, with one blank line kept before and after them, after the paragraph of ID's marker, after
       the line holding \\label{L} (exactly one), or at the end (the file is created when absent); with --below-marker,
       directly below ID's marker line (exactly one), which must be bare (followed by a blank line or the file's end).
@@ -52,8 +54,10 @@ only by its marker line `% plan: <id>`: the paragraph is the lines after the mar
       --below-marker only) a line put directly above the marker, unless that line is there already (a run-in
       heading). Prints {"ok", "error", "sha256" (of all the given lines, in order, joined by newlines)}.
   wfstore.py check FILE --node ID BEFORE AFTER (--bib F ... | --main TEX | --tex-root DIR) [--voice [--genre kappa|thesis|paper]]
-                   [--verbatim-gate SCRIPT [--papers DIR]]
-      Compares the paragraph of ID in FILE with the same paragraph in the snapshot BEFORE, copies FILE to AFTER, writes
+                   [--verbatim-gate SCRIPT [--papers DIR]] [--plans PLANS --nonce N]
+      With --plans and --nonce, the paragraphs of units another run holds (or released since BEFORE was taken), and
+      their run-in headings, count as one line each, and a hunk that only adds lines around a new one is that run's:
+      neither is an outside change or a comment change of this run. Compares the paragraph of ID in FILE with the same paragraph in the snapshot BEFORE, copies FILE to AFTER, writes
       the changed sentences in full to AFTER.pairs.json and prints one short line: {"found", "error", "words",
       "sentences", "changed": [{"id", "first"}], "outside_changes", "missing_cites", "new_comments",
       "removed_comments", "pairs_file", "voice_flags", "verbatim", "verbatim_skipped"}. A cite key is known when a .bib of the
@@ -62,22 +66,29 @@ only by its marker line `% plan: <id>`: the paragraph is the lines after the mar
       DIR that has \\documentclass; a main file not found or a declared .bib missing is found false. With --voice, the paragraph is measured by
       the voice norms' unit_check.py (--unit paragraph, and --genre for a kappa or thesis, whose sizes are the
       author's reviewed kappa sections; a paper passes none); each FLAG item is one string "metric = value: flag", in
-      voice_flags. A failed measurement is found false with the error. With --verbatim-gate, the paragraph's prose is
+      voice_flags. With --genre kappa|thesis, with or without --voice, voice_flags holds the "paper as subject" items
+      (an included paper as the grammatical subject of a verb). A failed measurement is found false with the error. With --verbatim-gate, the paragraph's prose is
       run through the project's verbatim gate (SCRIPT MAIN.tex [PAPERS_DIR], the matcher of its stop gate, given a
       main file that inputs only this paragraph; --papers is its PAPERS_DIR, else the gate's own default); each run of
       words the paragraph shares with a paper is one string in verbatim; a gate that cannot run is found false with
       the error. Without it verbatim_skipped says the check did not run.
-  wfstore.py lock PLANS TEXROOT --nonce N --unit U FILE ...
-      Takes the write lock of each FILE (relative to TEXROOT) for the run N: <PLANS>/.locks/<hash of the file's real
-      path>.lock, created with O_EXCL, holding {file, nonce, unit, time}. A lock already held by N is kept (a run
-      re-entering). When any FILE is locked by another nonce, the locks this call took are released and it prints
-      {"ok": false, "error"} naming the file, the holder's nonce, unit and lock time, and the unlock command that
-      clears a stale lock; else {"ok": true, "error": ""}. Exit 0 or 1.
-  wfstore.py unlock PLANS TEXROOT [--nonce N] FILE ...
-      Removes the lock of each FILE; with --nonce only a lock N holds. A missing lock is no error. Prints {"ok",
-      "error", "removed": [files]}.
+  wfstore.py lock PLANS TEXROOT --nonce N [--what TEXT] UNIT ...
+      Takes the write lock of each plan unit UNIT for the run N: <PLANS>/.locks/unit.<id>.lock, holding {kind, unit,
+      nonce, what, time}. It conflicts with a lock another nonce holds on the same unit, an ancestor or a descendant
+      in the plan tree (parent: of <PLANS>/<id>.md), and with a per-file lock of an older engine on a file of the
+      unit's markers; sibling paragraphs of one file do not conflict. The check and the take are one step under
+      <PLANS>/.locks/.units.flock; on a conflict none is taken. A lock N holds already is kept (a run re-entering).
+      Prints {"ok": false, "error"} naming the unit, the holder's unit, nonce, what and lock time, and the command
+      that clears a stale lock; else {"ok": true, "error": ""}. Exit 0 or 1.
+  wfstore.py unlock PLANS TEXROOT [--nonce N] UNIT ...
+      Removes the lock of each UNIT; with --nonce only a lock N holds. A missing lock is no error. Each release is
+      logged in <PLANS>/.locks/released.jsonl (kept two days) for check. Prints {"ok", "error", "removed": [units]}.
+  The call of an engine built before unit locks (lock ... --unit LABEL FILE.tex ..., unlock ... FILE.tex ...) takes or
+  removes the per-file lock <PLANS>/.locks/<hash of the file's real path>.lock as then, refused also when another run
+  holds a unit with a marker in the file; its insert without --plans is written as then (its file lock keeps others off).
 Files are UTF-8 without \\u escapes: an agent's tool call turns an escape like \\u2026 back into the character.
 """
+import contextlib
 import difflib
 import fcntl
 import hashlib
@@ -352,7 +363,7 @@ def cmd_summary(plans, texroot, units, partial, pieces_to=None, piece_chars=2500
 # ---------------------------------------------------------------- apply
 
 def write_atomic(path, text):
-    tmp = path.with_name("." + path.name + ".new")
+    tmp = path.with_name(".%s.%d.new" % (path.name, os.getpid()))
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
 
@@ -469,6 +480,11 @@ def refuse_done(plans, nid, what):
     return False
 
 def cmd_add_unit(plans, a):
+    with flocked(plans / LOCKS / ".add-unit.flock"):   # two runs adding under one parent pick different ids and orders
+        return add_unit_locked(plans, a)
+
+
+def add_unit_locked(plans, a):
     nodes = plan_nodes(plans)
     parent, unit = a["parent"], a["unit"]
     if parent not in nodes or unit not in PREFIX:
@@ -569,7 +585,17 @@ def draft_problem(lines):
     return None
 
 
-def cmd_insert(file, where, items):
+def cmd_insert(file, where, items, plans):
+    """Reads, finds the anchor and writes under the file's short lock (tex_lock), so that two runs inserting into one
+    file at once each see the other's lines and neither write is lost. Without --plans it is the call of an engine
+    built before unit locks, whose run holds a per-file lock that keeps every other run off the file: written as then."""
+    if not plans:
+        return insert_locked(file, where, items)
+    with tex_lock(plans, file):
+        return insert_locked(file, where, items)
+
+
+def insert_locked(file, where, items):
     lines = file.read_text(encoding="utf-8").splitlines() if file.is_file() else []
     fail = lambda e: out({"ok": False, "error": e, "sha256": ""}) or 1
     bad = draft_problem([t for k, t in items if k == "text"])
@@ -727,6 +753,26 @@ def verbatim_runs(gate, papers, text):
     raise RuntimeError("the verbatim gate %s failed (exit %d): %s" % (gate, r.returncode, (r.stderr.strip() or r.stdout.strip())[-300:]))
 
 
+OTHER = "\x00another run's paragraph "
+
+
+def mask_others(lines, others, tree, own):
+    """lines with the paragraph of each marker whose unit, or a unit above it, is in others (never own) cut to one
+    placeholder line; a run-in \\paragraph heading directly above such a marker goes with it."""
+    res, i = [], 0
+    while i < len(lines):
+        m = marker_of(lines[i])
+        if m and m != own and any(u in others for u in lineage(tree, m)):
+            if res and re.match(r"^\s*\\paragraph\*?\{", res[-1]):
+                res.pop()
+            res.append(OTHER + m)
+            i = paragraph_end(lines, i)
+            continue
+        res.append(lines[i])
+        i += 1
+    return res
+
+
 def cmd_check(args):
     file, before, after, nid = Path(args["file"]), Path(args["before"]), Path(args["after"]), args["node"]
     try:
@@ -758,27 +804,40 @@ def cmd_check(args):
             continue
         best = max(olds, key=lambda o: difflib.SequenceMatcher(None, o, s).ratio(), default="")
         pairs.append({"id": "c%d" % (len(pairs) + 1), "before": best, "after": s})
-    # lines changed outside the paragraph
-    rest_old = old[:ro[0]] + ["<paragraph>"] + old[ro[1]:] if ro else old
-    rest_new = new[:rn[0]] + ["<paragraph>"] + new[rn[1]:]
+    # lines changed outside the paragraph. Another run may write other paragraphs of this file meanwhile (docs/store.md,
+    # write locks): with --plans and --nonce, the paragraphs of the units another run holds, or released since the
+    # snapshot BEFORE was taken, are one placeholder line each, and a hunk that only adds lines around a new one of
+    # them (its first draft, with its headings) is that run's, so neither is a change of this writer's
+    mo, mn = old, new
+    if args.get("plans") and args.get("nonce") and old:
+        plans = Path(args["plans"])
+        others = other_units(plans, args["nonce"], before.stat().st_mtime - 1)
+        if others:
+            tree = plan_nodes(plans)
+            mo, mn = mask_others(old, others, tree, nid), mask_others(new, others, tree, nid)
+    rmo, rmn = locate(mo, nid) if old else None, locate(mn, nid)
+    rest_old = mo[:rmo[0]] + ["<paragraph>"] + mo[rmo[1]:] if rmo else mo
+    rest_new = mn[:rmn[0]] + ["<paragraph>"] + mn[rmn[1]:]
     outside = []   # nothing to compare when there is no snapshot
     for tag, a, b, c, d in (difflib.SequenceMatcher(None, rest_old, rest_new, autojunk=False).get_opcodes() if old else []):
-        if tag == "equal":
+        if tag == "equal" or (tag == "insert" and any(l.startswith(OTHER) for l in rest_new[c:d])):
             continue
         outside += ["-" + l[:118] for l in rest_old[a:b]] + ["+" + l[:118] for l in rest_new[c:d]]
-    # comment lines added or removed anywhere in the file (marker lines aside)
+    # comment lines added or removed anywhere in the file (marker lines and other runs' paragraphs aside)
     com = lambda ls: [l.strip() for l in ls if l.lstrip().startswith("%") and not marker_of(l)]
-    co, cn = com(old), com(new)
+    co, cn = com(mo), com(mn)
     added = [c for c in cn if cn.count(c) > co.count(c)]
     removed = [c for c in co if co.count(c) > cn.count(c)]
     # a key is missing when this round added it and no .bib holds it; TODO-* placeholders are the user's to fill
     keys, had = bib_keys(bibs), set(cite_keys(prose(old_par)))
     missing = sorted({k for k in cite_keys(prose(new_par)) if k not in keys and k not in had and not k.startswith("TODO")})
     # the voice norms, measured on the paragraph after the edit
+    # without --voice a kappa or thesis still gets the "paper as subject" items, a genre rule that is never off
     flags = []
-    if args["voice"]:
+    if args["voice"] or args["genre"] in ("kappa", "thesis"):
         try:
             flags = voice_flags("\n".join(new_par), args["genre"])
+            flags = flags if args["voice"] else [f for f in flags if f.startswith("paper as subject")]
         except (RuntimeError, ValueError, KeyError) as e:
             out({"found": False, "error": "the voice check failed: %s" % e, "words": 0, "sentences": 0, "changed": [],
                  "outside_changes": [], "missing_cites": [], "new_comments": [], "removed_comments": [], "pairs_file": "",
@@ -809,11 +868,44 @@ def cmd_check(args):
     return 0
 
 
-# ---------------------------------------------------------------- per-file write locks of a run
+# ---------------------------------------------------------------- write locks: per plan unit for a run, per file for one write
 
-def lock_path(plans, texroot, f):
+LOCKS = ".locks"
+UNIT_LOCK = re.compile(r"^unit\.(.+)\.lock$")
+LEGACY_LOCK = re.compile(r"^[0-9a-f]{16}\.lock$")   # a per-file lock of an engine before unit locks (file, nonce, unit)
+RELEASED = "released.jsonl"                         # units released in the last RELEASED_KEEP seconds, for check
+RELEASED_KEEP = 2 * 86400
+
+
+def now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+@contextlib.contextmanager
+def flocked(path):
+    """An exclusive flock on path (created when absent), held for the with block."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as h:
+        fcntl.flock(h, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(h, fcntl.LOCK_UN)
+
+
+def tex_lock(plans, file):
+    """The short lock of one write to a tex file: <PLANS>/.locks/tex.<hash of its real path>.flock."""
+    real = os.path.realpath(str(file))
+    return flocked(Path(plans) / LOCKS / ("tex.%s.flock" % sha(real.encode("utf-8"))[:16]))
+
+
+def legacy_lock_path(plans, texroot, f):
     real = os.path.realpath(os.path.join(str(texroot), f))
-    return plans / ".locks" / (sha(real.encode("utf-8"))[:16] + ".lock")
+    return plans / LOCKS / (sha(real.encode("utf-8"))[:16] + ".lock")
+
+
+def unit_lock_path(plans, uid):
+    return plans / LOCKS / ("unit.%s.lock" % uid)
 
 
 def read_lock(path):
@@ -823,46 +915,158 @@ def read_lock(path):
         return {}
 
 
-def cmd_lock(plans, texroot, a, files):
-    if not a["nonce"] or not files:
-        out({"ok": False, "error": "lock needs --nonce and at least one file"})
-        return 1
-    (plans / ".locks").mkdir(parents=True, exist_ok=True)
-    taken = []
-    for f in dict.fromkeys(files):
-        path = lock_path(plans, texroot, f)
-        rec = {"file": f, "nonce": a["nonce"], "unit": a["unit"] or "", "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
-        try:
-            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        except FileExistsError:
-            held = read_lock(path)
-            if held.get("nonce") == a["nonce"]:
-                continue
-            for t in taken:
-                t.unlink()
-            unlock = "python3 -I %s unlock %s %s %s" % (shlex.quote(os.path.abspath(__file__)), shlex.quote(str(plans)),
-                                                       shlex.quote(str(texroot)), shlex.quote(f))
-            out({"ok": False, "error": "%s is locked by another run: nonce %s, unit %s, locked at %s (lock file %s). Units of one "
-                 "file never run in parallel: wait for that run to end. If it is no longer running (it crashed), clear the stale "
-                 "lock with: %s" % (f, held.get("nonce", "?"), held.get("unit", "?"), held.get("time", "?"), path, unlock)})
-            return 1
-        with os.fdopen(fd, "w", encoding="utf-8") as h:
-            h.write(dumps(rec) + "\n")
-        taken.append(path)
+def held_locks(plans):
+    """[(path, record)] of every run-long lock in <PLANS>/.locks; a record's units are the plan ids it holds (a legacy
+    per-file lock: the ids its unit field names)."""
+    found = []
+    folder = plans / LOCKS
+    for p in sorted(folder.glob("*.lock")) if folder.is_dir() else []:
+        rec = read_lock(p)
+        if UNIT_LOCK.match(p.name):
+            rec["units"] = [rec.get("unit") or UNIT_LOCK.match(p.name).group(1)]
+        elif LEGACY_LOCK.match(p.name):
+            rec["units"] = [u.strip() for u in str(rec.get("unit") or "").split(",") if u.strip()]
+        else:
+            continue
+        found.append((p, rec))
+    return found
+
+
+def lineage(nodes, uid):
+    """uid and its ancestors in the plan tree."""
+    out_, seen = [], set()
+    while uid and uid not in seen:
+        seen.add(uid)
+        out_.append(uid)
+        uid = (nodes.get(uid) or {}).get("parent")
+    return out_
+
+
+def related(nodes, a, b):
+    """Whether a and b are the same unit, or one is an ancestor of the other."""
+    return a in lineage(nodes, b) or b in lineage(nodes, a)
+
+
+def unit_files(nodes, marks, uid):
+    """The files of the markers of uid and its descendants."""
+    return {f for nid, places in marks.items() if uid in lineage(nodes, nid) for f, _ in places}
+
+
+def unlock_cmd(plans, texroot, path, rec):
+    if UNIT_LOCK.match(path.name):
+        return "python3 -I %s unlock %s %s %s" % (shlex.quote(os.path.abspath(__file__)), shlex.quote(str(plans)),
+                                                 shlex.quote(str(texroot)), shlex.quote(rec["units"][0]))
+    return "rm %s" % shlex.quote(str(path))
+
+
+def legacy_form(a, args):
+    """Whether a lock or unlock call is an engine's from before unit locks: --unit LABEL, and .tex files for units."""
+    return a.get("unit") is not None or any(x.endswith(".tex") for x in args)
+
+
+def cmd_lock_files(plans, texroot, a, files):
+    """The per-file lock of an engine built before unit locks (a run that may still be live): refused when another
+    run holds a unit lock on a unit with a marker in the file, or the file's per-file lock."""
+    with flocked(plans / LOCKS / ".units.flock"):
+        nodes, marks = plan_nodes(plans), markers(texroot)
+        busy = {}
+        for _, rec in held_locks(plans):
+            if rec.get("nonce") != a["nonce"] and not rec.get("file"):
+                for u in rec["units"]:
+                    for f in unit_files(nodes, marks, u):
+                        busy.setdefault(f, (u, rec))
+        for f in dict.fromkeys(files):
+            path = legacy_lock_path(plans, texroot, f)
+            held = read_lock(path) if path.exists() else None
+            if f in busy or (held and held.get("nonce") != a["nonce"]):
+                u, rec = busy[f] if f in busy else (held.get("unit", "?"), held)
+                what = unlock_cmd(plans, texroot, unit_lock_path(plans, u) if f in busy else path, dict(rec, units=[u]))
+                out({"ok": False, "error": "%s is locked by another run: nonce %s, unit %s, locked at %s. Wait for that run to end. If it "
+                     "is no longer running (it crashed), clear the stale lock with: %s" % (f, rec.get("nonce", "?"), u, rec.get("time", "?"), what)})
+                return 1
+        for f in dict.fromkeys(files):
+            path = legacy_lock_path(plans, texroot, f)
+            if not path.exists():
+                write_atomic(path, dumps({"file": f, "nonce": a["nonce"], "unit": a.get("unit") or "", "time": now_iso()}) + "\n")
     out({"ok": True, "error": ""})
     return 0
 
 
-def cmd_unlock(plans, texroot, a, files):
+def cmd_lock(plans, texroot, a, units):
+    if legacy_form(a, units):
+        return cmd_lock_files(plans, texroot, a, units)
+    if not a["nonce"] or not units:
+        out({"ok": False, "error": "lock needs --nonce and at least one unit"})
+        return 1
+    with flocked(plans / LOCKS / ".units.flock"):   # the check and the take are one step for every run
+        nodes, held = plan_nodes(plans), held_locks(plans)
+        legacy = [(p, r) for p, r in held if LEGACY_LOCK.match(p.name) and r.get("nonce") != a["nonce"]]
+        marks = markers(texroot) if legacy else {}
+        for u in dict.fromkeys(units):
+            for path, rec in held:
+                if rec.get("nonce") == a["nonce"]:
+                    continue
+                hit = next((h for h in rec["units"] if related(nodes, u, h)), None)
+                if hit is None and (path, rec) in legacy and rec.get("file") in unit_files(nodes, marks, u):
+                    hit = rec.get("file")
+                if hit is None:
+                    continue
+                who = "it" if hit == u else "its ancestor " + hit if hit in lineage(nodes, u) else \
+                    "its descendant " + hit if u in lineage(nodes, hit) else "its file " + hit + " (a per-file lock of an older engine)"
+                out({"ok": False, "error": "%s is being written by another run: %s is locked by nonce %s, %s, at %s (lock file %s). "
+                     "Two runs never write the same unit, or a unit and one above or below it; other paragraphs of the same file "
+                     "are free. Wait for that run to end. If it is no longer running (it crashed), clear the stale lock with: %s" % (
+                         u, who, rec.get("nonce", "?"), rec.get("what") or rec.get("unit", "?"), rec.get("time", "?"), path,
+                         unlock_cmd(plans, texroot, path, rec))})
+                return 1
+        for u in dict.fromkeys(units):
+            path = unit_lock_path(plans, u)
+            if read_lock(path).get("nonce") == a["nonce"]:
+                continue   # a run re-entering keeps its own
+            write_atomic(path, dumps({"kind": "unit", "unit": u, "nonce": a["nonce"], "what": a["what"] or "", "time": now_iso()}) + "\n")
+    out({"ok": True, "error": ""})
+    return 0
+
+
+def cmd_unlock(plans, texroot, a, units):
     removed = []
-    for f in dict.fromkeys(files):
-        path = lock_path(plans, texroot, f)
-        if not path.exists() or (a["nonce"] and read_lock(path).get("nonce") != a["nonce"]):
-            continue
-        path.unlink(missing_ok=True)
-        removed.append(f)
+    with flocked(plans / LOCKS / ".units.flock"):
+        log = plans / LOCKS / RELEASED
+        keep = []
+        if log.is_file():   # the release log keeps the last RELEASED_KEEP seconds
+            for line in log.read_text(encoding="utf-8").splitlines():
+                try:
+                    if time.time() - json.loads(line).get("released", 0) < RELEASED_KEEP:
+                        keep.append(line)
+                except ValueError:
+                    pass
+        for u in dict.fromkeys(units):   # a .tex file: the per-file lock of an engine built before unit locks
+            path = legacy_lock_path(plans, texroot, u) if u.endswith(".tex") else unit_lock_path(plans, u)
+            rec = read_lock(path)
+            if not path.exists() or (a["nonce"] and rec.get("nonce") != a["nonce"]):
+                continue
+            path.unlink(missing_ok=True)
+            removed.append(u)
+            for v in [u] if not u.endswith(".tex") else [x.strip() for x in str(rec.get("unit") or "").split(",") if x.strip()]:
+                keep.append(dumps({"unit": v, "nonce": rec.get("nonce", ""), "released": time.time()}))
+        if removed or log.is_file():
+            write_atomic(log, "".join(l + "\n" for l in keep))
     out({"ok": True, "error": "", "removed": removed})
     return 0
+
+
+def other_units(plans, nonce, since):
+    """The plan ids another run than nonce holds, or released at or after the time since (seconds)."""
+    ids = {u for _, rec in held_locks(plans) if rec.get("nonce") != nonce for u in rec["units"]}
+    log = plans / LOCKS / RELEASED
+    for line in log.read_text(encoding="utf-8").splitlines() if log.is_file() else []:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get("nonce") != nonce and r.get("released", 0) >= since:
+            ids.add(r.get("unit"))
+    return ids
 
 
 # ---------------------------------------------------------------- command line
@@ -912,15 +1116,15 @@ def main(argv):
         a, pos, _ = options(rest, ("file", "label"))
         return cmd_source(Path(pos[0]), pos[1], a)
     if cmd == "insert":
-        a, pos, seq = options(rest, ("after_node", "below_marker", "after_label"), ("line", "text", "above"), ("end",))
+        a, pos, seq = options(rest, ("after_node", "below_marker", "after_label", "plans"), ("line", "text", "above"), ("end",))
         where = (("node", a["after_node"]) if a["after_node"] else ("marker", a["below_marker"]) if a["below_marker"]
                  else ("label", a["after_label"]) if a["after_label"] else ("end", None))
-        return cmd_insert(Path(pos[0]), where, seq)
+        return cmd_insert(Path(pos[0]), where, seq, a["plans"])
     if cmd in ("lock", "unlock"):
-        a, pos, _ = options(rest, ("nonce", "unit"))
+        a, pos, _ = options(rest, ("nonce", "what", "unit"))
         return (cmd_lock if cmd == "lock" else cmd_unlock)(Path(pos[0]), Path(pos[1]), a, pos[2:])
     if cmd == "check":
-        a, pos, _ = options(rest, ("node", "main", "tex_root", "genre", "verbatim_gate", "papers"), ("bib",), ("voice",))
+        a, pos, _ = options(rest, ("node", "main", "tex_root", "genre", "verbatim_gate", "papers", "plans", "nonce"), ("bib",), ("voice",))
         if a["genre"] not in (None, "kappa", "thesis", "paper"):
             print("check: --genre must be kappa, thesis or paper", file=sys.stderr)
             return 2

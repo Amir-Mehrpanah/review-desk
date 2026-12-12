@@ -18,6 +18,12 @@ const COMPARE_OUT = { type: 'object', required: ['purpose', 'issues'], propertie
   issues: { type: 'array', items: { type: 'object', required: ['text', 'route'], properties: {
     text: { type: 'string' }, route: { enum: ['writer', 'planner', 'parked', 'user'] }, sentence: { type: 'string' }, rule: { type: 'string' }, target: { type: 'string' } } } } } }
 
+// another run may write another paragraph of the same file at the same time: a writer changes the file only by exact
+// replacements of its own paragraph's text (the Edit tool, refused when the file changed since it was read), never by
+// writing the whole file
+const EDIT_ONLY = 'Change the file only with the Edit tool, replacing text of this paragraph exactly as the file reads now; never write ' +
+  'the whole file (no Write tool, sed, shell redirection or script): another run may be writing another paragraph of it at the same time. ' +
+  'When an Edit is refused because the file changed, read it again and redo that Edit.'
 const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 90)
 
 async function paragraphLoop(node, task) {
@@ -67,7 +73,7 @@ async function paragraphLoop(node, task) {
       ['Items to apply, nothing else', items.length ? items.map(e => (e.id ? e.id + ': ' : '') + e.text + (e.fix ? ' (fix: ' + e.fix + ')' : '')) : null],
       ['Settled in the ledger, not to be undone', round > 1 ? settled : null],
       ['Scope', newDraft ? 'Write only this paragraph; no file is edited in this round. Do not compile or commit.'
-        : 'Edit only this paragraph in ' + node.file + '. No other paragraph, no other file. Do not compile or commit.'],
+        : 'Edit only this paragraph in ' + node.file + '. No other paragraph, no other file. Do not compile or commit. ' + EDIT_ONLY],
     ], newDraft ? 'Return the draft (prose only), one line per request or item with how it was resolved, the word counts before and after, anything you parked for a neighbour, and in report everything else you have to say.'
       : 'Edit the file in place (the paragraph\'s prose only: leave its marker line and the heading above it as they are), then return one line per request or item with how it was resolved, the word counts before and after, anything you parked for a neighbour, and in report everything else you have to say.',
     { label: 'writer ' + node.id + ' r' + round, phase: 'Write', schema: WRITER_OUT,
@@ -145,7 +151,10 @@ async function paragraphLoop(node, task) {
       ? '; on a user-written sentence keep the user\'s words and meet the limit by the smallest change (split the sentence, move a clause)' : ''
     // a run of words shared with an included paper is text the document may not reuse: the writer rewords it
     for (const v of mech.verbatim) forced.push({ source: 'checks', severity: 'BLOCKING', text: 'verbatim text from an included paper, reword it in your own words: ' + v })
-    for (const f of mech.voice_flags) forced.push({ source: 'voice-check', severity: 'BLOCKING', text: 'voice norm crossed, bring it within the norm: ' + f + ownWords })
+    // an included paper as the subject of a verb: the authors are the actors, so "we" becomes the subject
+    for (const f of mech.voice_flags) forced.push({ source: 'voice-check', severity: 'BLOCKING', text: (/^paper as subject/.test(f)
+      ? 'an included paper is the grammatical subject of a verb (W:N-B8): '
+      : 'voice norm crossed, bring it within the norm: ') + f + ownWords })
     // per-sentence checks, only when a sentence keeps failing after round one
     if (round > 1) {
       const targets = [...new Set(found.filter(x => x.severity === 'BLOCKING' && x.target).map(x => x.target))]

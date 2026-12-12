@@ -84,15 +84,28 @@ tool); a node the desk's Create node made stays `backlog` until then. A refusal 
   paragraph below it; only then `wfstore.py source` (a heading's label) and `wfstore.py marked` (`place: marker`) update the
   plan nodes. A node has no `place: marker` before its marker is in the file: the review desk archives a
   `place: marker` node whose marker is gone, and leaves one without it (checked with `plan sync --dry-run`).
-- Write locks, one run per .tex file: `wfstore.py lock PLANS TEXROOT --nonce N --unit U FILE...` creates
-  `<plansDir>/.locks/<hash of the file's real path>.lock` with O_EXCL, holding `{file, nonce, unit, time}`; a lock
-  `N` already holds is kept (the same run re-entering). When another nonce holds one, the call keeps none it took and
-  the run halts at load with the file, the holder's nonce, unit and lock time, and the command that clears it:
-  `wfstore.py unlock PLANS TEXROOT FILE` (`--nonce N` removes only N's). A crashed run leaves its locks; nothing
-  guesses whether a lock is stale or times it out: when the named run is not running, run that command.
+- Write locks, one run per plan unit: `wfstore.py lock PLANS TEXROOT --nonce N [--what TEXT] UNIT...` creates
+  `<plansDir>/.locks/unit.<id>.lock` holding `{kind, unit, nonce, what, time}`. Another nonce's lock on the same
+  unit, an ancestor or a descendant (the `parent:` chain of the plan nodes) refuses it, and so does an older
+  engine's per-file lock (`<hash of the file's real path>.lock`) on a file of the unit's markers; two runs on sibling
+  paragraphs of one file both go. The check and the take are one step under `.locks/.units.flock`, and a refused call
+  takes none; a lock `N` already holds is kept (the same run re-entering). The run halts at load with the unit, the
+  holder's unit, nonce, what and lock time, and the command that clears it: `wfstore.py unlock PLANS TEXROOT UNIT`
+  (`--nonce N` removes only N's). A crashed run leaves its locks; nothing guesses whether a lock is stale or times it
+  out: when the named run is not running, run that command. `unlock` logs each release in `.locks/released.jsonl`
+  (two days). A still-running engine built before unit locks calls `lock ... --unit LABEL FILE.tex`: it gets the old
+  per-file lock, refused while another run holds a unit with a marker in the file.
+- One write to a .tex file at a time: every write is safe against another run writing another paragraph of the
+  same file at once. `wfstore.py insert --plans PLANS` (the only store command that writes a .tex file) reads the file,
+  finds its anchor (marker, label) and writes it atomically under an exclusive flock on
+  `.locks/tex.<hash of the file's real path>.flock`; a writer changes its paragraph only with the Edit tool (exact
+  replacements, refused when the file changed since it read it; never the whole file). `wfstore.py check --plans
+  --nonce` counts the paragraphs of units another run holds or released since the snapshot as one line each (their
+  run-in heading with them), and a hunk that only adds lines around a new one (its first draft and headings) as that
+  run's, so another run's write is never an outside change to revert. `add-unit` runs under `.locks/.add-unit.flock`.
 - `<root>/writing/wf-run/snap/<node>.r<n>.tex`: the file after each writer round. `wfstore.py check --node ID` diffs
   the paragraph against the previous one (changed sentences, lines outside it, comment lines added or removed, new
   cite keys missing from the document's bibliography (`bib`, else the .bib files the main file declares), words, and with `--voice` the FLAG items of `unit_check.py --unit paragraph` (`--genre kappa|thesis` passed through from the node's genre; a paper passes none) as
-  `voice_flags`, and with `--verbatim-gate` the runs the paragraph shares with the papers as `verbatim`, else a
+  `voice_flags` (with `--genre kappa|thesis` its "paper as subject" items are there even without `--voice`), and with `--verbatim-gate` the runs the paragraph shares with the papers as `verbatim`, else a
   `verbatim_skipped` reason) and writes the changed sentence pairs beside the snapshot; when the text
   is frozen, one agent reads that file and names the changes no request or item asked for.

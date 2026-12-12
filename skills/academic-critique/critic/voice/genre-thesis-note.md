@@ -23,7 +23,8 @@ small: treat a rate as an indication, a size limit as binding.
 - `V:thesis-2` Size limits for a thesis or kappa unit replace the paper ones (highest per-file p90 of the reviewed
   sections): flag a sentence over 36 words, a paragraph over 7 sentences or over 187 words, and a paragraph
   mean sentence length over 30.7. Two consecutive sentences over 30 words (5 of 48 multi-sentence paragraphs)
-  and a low colon rate are not flagged. Run `unit_check.py FILE --genre kappa` for these limits.
+  and a low colon rate are not flagged. Run `unit_check.py FILE --genre kappa` for these limits; its "paper as
+  subject" items (an included paper as the subject of a verb) are BLOCKING (`C:N-B8`).
 - `V:thesis-3` The untitled opening paragraph of a section may begin by saying what the section does ("In this
   section we ...", "This section ..."): 3 of 4 reviewed section openings do. Do not flag it there; flag it
   anywhere else outside method and experiments. The header length limit of `V:para-4` does not apply; its form

@@ -814,41 +814,52 @@ function pointsView() {
     'any other node refers to the home by a cross-reference of at most one clause.' }, here.length ? { set_this_run: here } : {})
 }
 
-// ---------------------------------------------------------------- per-file write locks: one run per .tex file
+// ---------------------------------------------------------------- write locks: per plan unit for a run, per file for one write
 
-// Within a run, units of one file share a lane (lanes, in order); across runs, a lock file per .tex file the run
-// writes keeps a second run off it (orchestrator/scale/batch.md rule 1). `wfstore.py lock` takes them atomically at
-// load, before any agent writes, and refuses when another nonce holds one; a scaffold takes the lock of a file the
-// decomposition named first. finish() and every exit the engine controls release them (13-run.js). A crashed run
-// leaves its locks; the refusal names the holder and the exact `wfstore.py unlock` command (docs/store.md).
+// Within a run, units of one file share a lane (lanes, in order). Across runs, a run locks each plan unit it writes
+// (`wfstore.py lock`, <plansDir>/.locks/unit.<id>.lock): another run is refused the same unit, an ancestor or a
+// descendant of it, and goes on any other unit, a sibling paragraph of the same file included. The locks are taken at
+// load, before any agent writes; a new unit's lock right after its plan node is made, before any text of it is written.
+// Every write to a .tex file is safe against another run writing another paragraph of it at once: `wfstore.py insert`
+// reads, checks its anchor and writes under the file's short flock; a writer edits with the Edit tool only (an exact
+// replacement, refused when the file changed since it read it); `wfstore.py check --plans --nonce` leaves the
+// paragraphs of other runs' units out of the outside changes. finish() and every exit the engine controls release
+// the locks (13-run.js). A crashed run leaves its locks; the refusal names the holder and the exact `wfstore.py unlock`
+// command (docs/store.md).
 const NONCE = A.nonce != null && A.nonce !== '' ? String(A.nonce) : DRY ? 'dry' : null
-const HELD = new Set()           // files (relative to TEX) this run holds the lock of
+const HELD = new Set()           // plan ids this run holds the lock of
 const LOCKED = { type: 'object', required: ['ok', 'error'], properties: { ok: BOOL, error: STR } }
-const lockCmd = (verb, files, unit) => WFSTORE + ' ' + verb + ' ' + shq(PLANS) + ' ' + shq(TEX) + ' --nonce ' + shq(NONCE) +
-  (unit ? ' --unit ' + shq(unit) : '') + files.map(f => ' ' + shq(f)).join('')
+const lockCmd = (verb, units, what) => WFSTORE + ' ' + verb + ' ' + shq(PLANS) + ' ' + shq(TEX) + ' --nonce ' + shq(NONCE) +
+  (what ? ' --what ' + shq(what) : '') + units.map(u => ' ' + shq(u)).join('')
+// a unit under one this run holds is covered by that lock
+function covered(id) {
+  for (let n = STATE && STATE.nodes.get(id); n; n = parentOf.get(n.id)) if (HELD.has(n.id)) return true
+  return HELD.has(id)
+}
 
-// takes the locks of the files not held yet; another run's lock halts this run before it writes
-async function lockFiles(files, unit) {
-  const todo = [...new Set(files.filter(Boolean))].filter(f => !HELD.has(f))
+// takes the locks of the units not covered yet; another run's lock on one, above or below, halts this run before it
+// writes (`done` says what was written before, when something was)
+async function lockUnits(units, what, done) {
+  const todo = [...new Set(units.filter(Boolean))].filter(u => !covered(u))
   if (!todo.length) return
-  if (!NONCE) throw new Error('args.nonce is required: it names this run\'s write locks on its files')
-  const r = await call('Run this one command and do nothing else:\n\n    ' + lockCmd('lock', todo, unit) +
+  if (!NONCE) throw new Error('args.nonce is required: it names this run\'s write locks on its units')
+  const r = await call('Run this one command and do nothing else:\n\n    ' + lockCmd('lock', todo, what) +
     '\n\nIt prints one JSON object; return its fields ok and error exactly as printed.',
     { label: 'lock ' + todo.join(' '), phase: 'Load', model: 'haiku', effort: 'low', schema: LOCKED, live: A.dryRealLocks, dry: () => ({ ok: true, error: '' }) })
-  if (r.ok !== true) halt('this run writes ' + todo.join(', ') + ', and a file of it is being written by another run; nothing was written. ' +
-    (r.error || 'the lock command failed'))
-  for (const f of todo) HELD.add(f)
+  if (r.ok !== true) halt('this run writes ' + todo.join(', ') + ', and another run is writing one of them, a unit above or a unit below; ' +
+    (done || 'nothing was written') + '. ' + (r.error || 'the lock command failed'))
+  for (const u of todo) HELD.add(u)
 }
 
 // releases every lock this run holds; runs after a halt too, and never throws
 async function releaseLocks() {
   if (!HELD.size) return
-  const files = [...HELD]
+  const units = [...HELD]
   HELD.clear()
-  const cmd = lockCmd('unlock', files)
+  const cmd = lockCmd('unlock', units)
   try {
     await call('Run this one command and do nothing else:\n\n    ' + cmd + '\n\nIt prints one JSON object; return its fields ok and error exactly as printed.',
-      { label: 'unlock ' + files.join(' '), phase: 'Report', model: 'haiku', effort: 'low', schema: LOCKED, live: A.dryRealLocks, always: true, dry: () => ({ ok: true, error: '' }) })
+      { label: 'unlock ' + units.join(' '), phase: 'Report', model: 'haiku', effort: 'low', schema: LOCKED, live: A.dryRealLocks, always: true, dry: () => ({ ok: true, error: '' }) })
   } catch (e) { notes.push('the write locks of this run were not released: run `' + cmd + '`') }
 }
 
@@ -885,13 +896,14 @@ const INSERTED = { type: 'object', required: ['ok', 'error', 'sha256'], properti
 const CREATED = { type: 'object', required: ['results'], properties: { results: { type: 'array', items: { type: 'object', required: ['ok', 'id', 'error'],
   properties: { ok: { type: 'boolean' }, id: { type: 'string' }, error: { type: 'string' } } } } } }
 
-// insert lines into a file (wfstore.py insert), checked by their sha256. An item is a string (a line the engine
+// insert lines into a file (wfstore.py insert: read, anchor and write under the file's short lock, so another run
+// writing another paragraph of the file at once loses nothing), checked by their sha256. An item is a string (a line the engine
 // writes: heading, label, marker) or [kind, text]: 'text' a line of a writer's draft, which wfstore.py checks again
 // (draftProblem), 'above' a line to go directly above a bare marker (its run-in heading)
 async function insertLines(node, file, at, items) {
   const its = items.map(t => typeof t === 'string' ? ['line', t] : t)
   const text = its.map(([, t]) => t).join('\n')
-  const cmd = WFSTORE + ' insert ' + shq(TEX + '/' + file) + ' ' + at.map(shq).join(' ') + its.map(([k, t]) => ' --' + k + ' ' + shq(t)).join('')
+  const cmd = WFSTORE + ' insert --plans ' + shq(PLANS) + ' ' + shq(TEX + '/' + file) + ' ' + at.map(shq).join(' ') + its.map(([k, t]) => ' --' + k + ' ' + shq(t)).join('')
   const r = await call('Run this one command and do nothing else:\n\n    ' + cmd + '\n\nIt prints one JSON object; return its fields ok, error and sha256 exactly as printed.',
     { label: 'place ' + node.id, phase: 'Write', model: 'haiku', effort: 'low', schema: INSERTED,
       dry: () => ({ ok: true, error: '', sha256: sha256(utf8(text)) }) })
@@ -993,7 +1005,7 @@ async function placeDraft(node, draft) {
   if (isDone(node)) return 'plan status done'
   const bad = draftProblem(draft)
   if (bad) return bad
-  await lockFiles([node.file], node.id)
+  await lockUnits([node.id], 'draft ' + node.id)
   const text = draft.split('\n').map(t => ['text', t])
   const head = runIn(node)
   if (node.bare) {
@@ -1071,7 +1083,8 @@ async function snapshot(node, tag) {
 // paragraph with the run's genre, unless args.voice is false); a model
 // only judges, when the text is frozen, which changed sentences no request or item asked for. It reads the sentence
 // pairs from the file the check wrote.
-// the voice norms of the unit's genre: unit_check.py --genre kappa|thesis; a paper is measured by the default norms
+// the voice norms of the unit's genre: unit_check.py --genre kappa|thesis; a paper is measured by the default norms.
+// The genre goes even with args.voice false: a kappa or thesis paragraph is always checked for an included paper as subject
 const voiceGenre = node => ['kappa', 'thesis'].includes(genreOf(node)) ? ' --genre ' + genreOf(node) : ''
 // the verbatim check: the project's verbatim gate (args.verbatimGate, a script SCRIPT MAIN.tex [PAPERS_DIR]) on the
 // paragraph, with args.papers as its papers folder, else the gate's own default; without a gate it is skipped and
@@ -1084,8 +1097,8 @@ async function mechanical(node, before, after, asked) {
   // the document's bibliography: args.bib, else the .bib files its main file declares (args.main, else the one .tex
   // with \documentclass directly in the LaTeX root), never every .bib under the root
   const bib = A.bib && A.bib.length ? A.bib.map(b => ' --bib ' + shq(b)).join('') : A.main ? ' --main ' + shq(TEX + '/' + A.main) : ' --tex-root ' + shq(TEX)
-  const r = await call('Run this command and do nothing else:\n\n    ' + WFSTORE + ' check ' + shq(TEX + '/' + node.file) + ' --node ' + shq(node.id) + ' ' + snap(before) + ' ' + snap(after) + bib +
-    (VOICE ? ' --voice' + voiceGenre(node) : '') + verbatimArgs() +
+  const r = await call('Run this command and do nothing else:\n\n    ' + WFSTORE + ' check ' + shq(TEX + '/' + node.file) + ' --node ' + shq(node.id) + (NONCE ? ' --plans ' + shq(PLANS) + ' --nonce ' + shq(NONCE) : '') + ' ' + snap(before) + ' ' + snap(after) + bib +
+    (VOICE ? ' --voice' : '') + voiceGenre(node) + verbatimArgs() +
     '\n\nIt prints one JSON object; return its fields.',
     { label: 'checks ' + node.id, phase: 'Check', model: 'haiku', effort: 'low', schema: CHECKS,
       dry: () => ({ found: true, error: '', words: 120, sentences: 4, changed: [{ id: 'c1', first: 'dry sentence' }], outside_changes: [], missing_cites: [], new_comments: [],
@@ -1463,6 +1476,12 @@ const COMPARE_OUT = { type: 'object', required: ['purpose', 'issues'], propertie
   issues: { type: 'array', items: { type: 'object', required: ['text', 'route'], properties: {
     text: { type: 'string' }, route: { enum: ['writer', 'planner', 'parked', 'user'] }, sentence: { type: 'string' }, rule: { type: 'string' }, target: { type: 'string' } } } } } }
 
+// another run may write another paragraph of the same file at the same time: a writer changes the file only by exact
+// replacements of its own paragraph's text (the Edit tool, refused when the file changed since it was read), never by
+// writing the whole file
+const EDIT_ONLY = 'Change the file only with the Edit tool, replacing text of this paragraph exactly as the file reads now; never write ' +
+  'the whole file (no Write tool, sed, shell redirection or script): another run may be writing another paragraph of it at the same time. ' +
+  'When an Edit is refused because the file changed, read it again and redo that Edit.'
 const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 90)
 
 async function paragraphLoop(node, task) {
@@ -1512,7 +1531,7 @@ async function paragraphLoop(node, task) {
       ['Items to apply, nothing else', items.length ? items.map(e => (e.id ? e.id + ': ' : '') + e.text + (e.fix ? ' (fix: ' + e.fix + ')' : '')) : null],
       ['Settled in the ledger, not to be undone', round > 1 ? settled : null],
       ['Scope', newDraft ? 'Write only this paragraph; no file is edited in this round. Do not compile or commit.'
-        : 'Edit only this paragraph in ' + node.file + '. No other paragraph, no other file. Do not compile or commit.'],
+        : 'Edit only this paragraph in ' + node.file + '. No other paragraph, no other file. Do not compile or commit. ' + EDIT_ONLY],
     ], newDraft ? 'Return the draft (prose only), one line per request or item with how it was resolved, the word counts before and after, anything you parked for a neighbour, and in report everything else you have to say.'
       : 'Edit the file in place (the paragraph\'s prose only: leave its marker line and the heading above it as they are), then return one line per request or item with how it was resolved, the word counts before and after, anything you parked for a neighbour, and in report everything else you have to say.',
     { label: 'writer ' + node.id + ' r' + round, phase: 'Write', schema: WRITER_OUT,
@@ -1590,7 +1609,10 @@ async function paragraphLoop(node, task) {
       ? '; on a user-written sentence keep the user\'s words and meet the limit by the smallest change (split the sentence, move a clause)' : ''
     // a run of words shared with an included paper is text the document may not reuse: the writer rewords it
     for (const v of mech.verbatim) forced.push({ source: 'checks', severity: 'BLOCKING', text: 'verbatim text from an included paper, reword it in your own words: ' + v })
-    for (const f of mech.voice_flags) forced.push({ source: 'voice-check', severity: 'BLOCKING', text: 'voice norm crossed, bring it within the norm: ' + f + ownWords })
+    // an included paper as the subject of a verb: the authors are the actors, so "we" becomes the subject
+    for (const f of mech.voice_flags) forced.push({ source: 'voice-check', severity: 'BLOCKING', text: (/^paper as subject/.test(f)
+      ? 'an included paper is the grammatical subject of a verb (W:N-B8): '
+      : 'voice norm crossed, bring it within the norm: ') + f + ownWords })
     // per-sentence checks, only when a sentence keeps failing after round one
     if (round > 1) {
       const targets = [...new Set(found.filter(x => x.severity === 'BLOCKING' && x.target).map(x => x.target))]
@@ -1894,13 +1916,14 @@ async function main(LEVEL) {
     if (!A.parent) throw new Error('args.parent (the plan node the new ' + LEVEL + ' goes under) or args.unit (an existing plan node) is required')
     if (!A.goal) throw new Error('args.goal (the user\'s words: what this ' + LEVEL + ' must say) is required for a new unit')
     STATE = await load([], [A.parent])
-    await lockFiles([A.file], 'new ' + LEVEL + ' under ' + A.parent)     // before the new unit is placed in it
     const parent = STATE.nodes.get(A.parent)
     node = Object.assign({ title: A.heading || A.goal, plan_status: 'trial' }, await rootFields(LEVEL, null), { heading_placed: false })
     if (!ctxHolder(parent)) node.context = { motivation: A.motivation, reader: A.reader, genre: A.genre }
     else if (A.motivation || A.reader) notes.push('the context above ' + A.parent + ' is kept; args.motivation and args.reader were not used')
     const err = await createRoot(node, parent)
     if (err) throw new Error('the new ' + LEVEL + ' could not be made: ' + err)
+    // its lock now that it has an id, before any text of it is written
+    await lockUnits([node.id], 'new ' + LEVEL + ' under ' + A.parent, 'its plan node ' + node.id + ' was made, no text was written')
   }
   if (isDone(node)) {
     refuseDone(node, 'not written')
@@ -1911,8 +1934,8 @@ async function main(LEVEL) {
   const unplaced = [node].concat(leaves(node)).filter(n => n.unit === 'paragraph' && !n.place && !isDone(n) && ledgerOf(n.id).rounds > 0)
   if (unplaced.length) throw new Error('no paragraph below a marker line `% plan: <id>` (none, more than one, or a bare one after drafted rounds) for ' +
     unplaced.map(n => n.id).join(', '))
-  // every file the run will write, before any agent writes: the unit's own and those of its loaded descendants
-  await lockFiles([...STATE.nodes.values()].filter(n => !n.partial).map(n => n.file), node.id)
+  // the unit the run writes, before any agent writes: its lock covers every unit below it
+  await lockUnits([node.id], LEVEL + ' ' + node.id)
   const waiting = await walk(node, summary)
   return finish(node, waiting, summary)
 }
@@ -1959,7 +1982,7 @@ async function reviseEntry(summary) {
   list = list.filter(p => !refused.includes(p.unit))
   const unplaced = list.filter(p => !STATE.nodes.get(p.unit).place || STATE.nodes.get(p.unit).unit !== 'paragraph')
   if (unplaced.length) throw new Error('not a paragraph placed by one marker line `% plan: <id>`: ' + unplaced.map(p => p.unit).join(', '))
-  await lockFiles(list.map(p => STATE.nodes.get(p.unit).file), list.map(p => p.unit).join(','))
+  await lockUnits(list.map(p => p.unit), 'revise-paragraph')
   budget_check([list.length * (COST.paragraph[0] + 2), list.length * (COST.paragraph[1] + 2)], 'revising ' + list.length + ' paragraph(s)')
   const nodes = []
   const setupFailed = {}

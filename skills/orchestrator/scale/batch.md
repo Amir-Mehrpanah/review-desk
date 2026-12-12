@@ -2,8 +2,10 @@
 
 ## Rules
 
-1. Units of the same file run in order, never in parallel: each writer sees the previous unit's
-   final text. Parallel writers in one file overwrite each other.
+1. Within a run, units of the same file run in order: each writer sees the previous unit's final
+   text. Across runs, two runs never write the same unit, or a unit and one above or below it;
+   different paragraphs of one file may be written at once, since each write is an exact
+   replacement of the writer's own paragraph or a locked insert.
 2. Units of different files may run in parallel.
 3. Unit boundaries are fixed for the whole run. A writer edits its own unit only; a problem in a
    neighbour is parked for that neighbour's round, not fixed in place.
@@ -20,7 +22,7 @@
 
 - Ordering units within a file, fan-out across files, one ledger per unit, the per-unit cap.
 - The cost estimate: a count of the planned calls from the number of units, rounds and roles.
-- The per-file write lock (`wfstore.py lock`): a second run on a file being written halts at load, enforcing rule 1 across runs.
+- The per-unit write lock (`wfstore.py lock`): a run on a unit, or one above or below it, that another run is writing halts at load; the short per-file lock of each insert (rule 1 across runs).
 
 ## Judgement (orchestrating model)
 

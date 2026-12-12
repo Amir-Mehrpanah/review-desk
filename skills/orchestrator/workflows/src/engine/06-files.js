@@ -31,13 +31,14 @@ const INSERTED = { type: 'object', required: ['ok', 'error', 'sha256'], properti
 const CREATED = { type: 'object', required: ['results'], properties: { results: { type: 'array', items: { type: 'object', required: ['ok', 'id', 'error'],
   properties: { ok: { type: 'boolean' }, id: { type: 'string' }, error: { type: 'string' } } } } } }
 
-// insert lines into a file (wfstore.py insert), checked by their sha256. An item is a string (a line the engine
+// insert lines into a file (wfstore.py insert: read, anchor and write under the file's short lock, so another run
+// writing another paragraph of the file at once loses nothing), checked by their sha256. An item is a string (a line the engine
 // writes: heading, label, marker) or [kind, text]: 'text' a line of a writer's draft, which wfstore.py checks again
 // (draftProblem), 'above' a line to go directly above a bare marker (its run-in heading)
 async function insertLines(node, file, at, items) {
   const its = items.map(t => typeof t === 'string' ? ['line', t] : t)
   const text = its.map(([, t]) => t).join('\n')
-  const cmd = WFSTORE + ' insert ' + shq(TEX + '/' + file) + ' ' + at.map(shq).join(' ') + its.map(([k, t]) => ' --' + k + ' ' + shq(t)).join('')
+  const cmd = WFSTORE + ' insert --plans ' + shq(PLANS) + ' ' + shq(TEX + '/' + file) + ' ' + at.map(shq).join(' ') + its.map(([k, t]) => ' --' + k + ' ' + shq(t)).join('')
   const r = await call('Run this one command and do nothing else:\n\n    ' + cmd + '\n\nIt prints one JSON object; return its fields ok, error and sha256 exactly as printed.',
     { label: 'place ' + node.id, phase: 'Write', model: 'haiku', effort: 'low', schema: INSERTED,
       dry: () => ({ ok: true, error: '', sha256: sha256(utf8(text)) }) })
@@ -139,7 +140,7 @@ async function placeDraft(node, draft) {
   if (isDone(node)) return 'plan status done'
   const bad = draftProblem(draft)
   if (bad) return bad
-  await lockFiles([node.file], node.id)
+  await lockUnits([node.id], 'draft ' + node.id)
   const text = draft.split('\n').map(t => ['text', t])
   const head = runIn(node)
   if (node.bare) {
@@ -217,7 +218,8 @@ async function snapshot(node, tag) {
 // paragraph with the run's genre, unless args.voice is false); a model
 // only judges, when the text is frozen, which changed sentences no request or item asked for. It reads the sentence
 // pairs from the file the check wrote.
-// the voice norms of the unit's genre: unit_check.py --genre kappa|thesis; a paper is measured by the default norms
+// the voice norms of the unit's genre: unit_check.py --genre kappa|thesis; a paper is measured by the default norms.
+// The genre goes even with args.voice false: a kappa or thesis paragraph is always checked for an included paper as subject
 const voiceGenre = node => ['kappa', 'thesis'].includes(genreOf(node)) ? ' --genre ' + genreOf(node) : ''
 // the verbatim check: the project's verbatim gate (args.verbatimGate, a script SCRIPT MAIN.tex [PAPERS_DIR]) on the
 // paragraph, with args.papers as its papers folder, else the gate's own default; without a gate it is skipped and
@@ -230,8 +232,8 @@ async function mechanical(node, before, after, asked) {
   // the document's bibliography: args.bib, else the .bib files its main file declares (args.main, else the one .tex
   // with \documentclass directly in the LaTeX root), never every .bib under the root
   const bib = A.bib && A.bib.length ? A.bib.map(b => ' --bib ' + shq(b)).join('') : A.main ? ' --main ' + shq(TEX + '/' + A.main) : ' --tex-root ' + shq(TEX)
-  const r = await call('Run this command and do nothing else:\n\n    ' + WFSTORE + ' check ' + shq(TEX + '/' + node.file) + ' --node ' + shq(node.id) + ' ' + snap(before) + ' ' + snap(after) + bib +
-    (VOICE ? ' --voice' + voiceGenre(node) : '') + verbatimArgs() +
+  const r = await call('Run this command and do nothing else:\n\n    ' + WFSTORE + ' check ' + shq(TEX + '/' + node.file) + ' --node ' + shq(node.id) + (NONCE ? ' --plans ' + shq(PLANS) + ' --nonce ' + shq(NONCE) : '') + ' ' + snap(before) + ' ' + snap(after) + bib +
+    (VOICE ? ' --voice' : '') + voiceGenre(node) + verbatimArgs() +
     '\n\nIt prints one JSON object; return its fields.',
     { label: 'checks ' + node.id, phase: 'Check', model: 'haiku', effort: 'low', schema: CHECKS,
       dry: () => ({ found: true, error: '', words: 120, sentences: 4, changed: [{ id: 'c1', first: 'dry sentence' }], outside_changes: [], missing_cites: [], new_comments: [],

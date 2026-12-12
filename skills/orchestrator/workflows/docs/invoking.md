@@ -26,7 +26,7 @@ as paragraphs; 3 adds subsubsections), `headingCommands` (overrides by level, ke
 `\subsection`, `\subsubsection`, `\paragraph`), `askAngles` (units that pause for an angle choice; default document, part, section, paragraph),
 `maxAgents` (default 300), `maxRounds` (the round cap of every loop: writer rounds per paragraph per run, angle and
 decomposition attempts, unit-check rounds; any positive integer, default 2; it only bounds the convergence test, a
-loop that converges stops earlier), `nonce` (required: new for each run; it owns the run's write locks, one per .tex file, `store.md`; a resumed run with the same nonce keeps its own), `dryRun`.
+loop that converges stops earlier), `nonce` (required: new for each run; it owns the run's write locks, one per plan unit it writes, `store.md`; a resumed run with the same nonce keeps its own), `dryRun`.
 
 A unit is a plan node id. Existing unit: `unit`; one without goal data also needs `goal` and, for a part or
 section, `file` and `label` (the `\label` of its heading). New unit: `parent` (the plan node it goes under), `goal`

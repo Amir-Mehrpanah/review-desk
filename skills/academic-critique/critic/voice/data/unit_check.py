@@ -6,7 +6,8 @@ FILE is LaTeX or plain text; '-' reads stdin. Paragraphs are separated by blank 
 Conventions match the norms: inline math and a display equation are one word each, a citation is zero words,
 floats, captions, footnotes and comments are dropped. Python 3.10 standard library only.
 Output: one line per measured value with the norm (pooled, and the range over papers A, C, D, E) and FLAG where
-the unit crosses a threshold. Flags are norms for the critic to weigh, not verdicts.
+the unit crosses a threshold. Flags are norms for the critic to weigh, not verdicts, except "paper as subject"
+(--genre kappa|thesis): an included paper as the grammatical subject of a verb, a BLOCKING item (W:N-B8).
 """
 import json, re, sys, statistics as st
 from pathlib import Path
@@ -155,6 +156,35 @@ def colon_classes(s, item_start=False):
     return out
 
 
+# An included paper as the grammatical subject (kappa and thesis): a paper reference, or a group of them, that opens a
+# sentence or a clause (after a comma, semicolon, colon, dash or conjunction, never after a preposition), followed by a
+# verb, optionally after adverbs or a short comma phrase. The authors are the actors: "we" is the subject and the
+# paper is where the work is.
+PAPER_REF = r"\\c?ref\{paper:[^}]*\}"
+PAPER_GROUP = re.compile(r"(?:[Pp]apers?\s*~?\s*)?" + PAPER_REF +
+                         r"(?:(?:\s*,\s*|\s+)(?:and\s*)?~?\s*(?:[Pp]aper\s*~?\s*)?" + PAPER_REF + r")*")
+NOT_VERB = PREPS | SUBORD | {"and", "or", "nor", "but", "the", "a", "an", "we", "our", "us", "this", "these", "that", "those",
+                             "which", "who", "whose", "where", "than", "so", "its", "their", "it", "they", "s", "respectively"}
+PAPER_SUBJECT = re.compile(r'(?:^["(]?|(?<=[,;:])\s*|(?<=---)\s*|\b(?:and|but|while|whereas|since|because|although|though|'
+                           r'where|when|so|that|if|yet|then|thus|therefore|hence|once|as|whereby)\s+)'
+                           r"PAPERREF\s*(?:\([^()]*\)\s*)?(?:CITEMARK\s*)?(?:,\s*(?:[a-z]+\s+){0,2}[a-z]+,\s*)?"
+                           r"((?:[a-z]+ly\s+|(?:also|then|therefore|thus|hence|further|first|now|instead|still|only|both|"
+                           r"each|in\s+turn|in\s+addition)\s+)*)([a-z][a-z'\-]*)")
+
+
+def paper_subjects(raw):
+    """The sentences in which an included paper (Paper~\\ref{paper:..}, Papers~\\ref{..} and \\ref{..}, \\cref{paper:..})
+    is the grammatical subject of a verb, as (verb, sentence) pairs. raw is LaTeX; comments are ignored."""
+    t = PAPER_GROUP.sub(" PAPERREF ", raw)
+    out = []
+    for p in re.split(r"\n\s*\n", clean(t)):
+        for s in sentences(re.sub(r"\s+", " ", p).strip()):
+            for m in PAPER_SUBJECT.finditer(s):
+                if m.group(2) not in NOT_VERB:
+                    out.append((m.group(2), s.replace("PAPERREF", "Paper REFX")))
+    return out
+
+
 def rng(d):
     vals = [d[p] for p in P]
     f = lambda v: round(v, 3) if isinstance(v, float) else v
@@ -272,6 +302,10 @@ def main():
                 lo = 0.5 * min(key[p] for p in P); hi = 1.5 * max(key[p] for p in P)
                 if not lo <= val <= hi:
                     add(name, round(val, 3), f"band {lo:.3f} to {hi:.3f}", "FLAG outside the four papers' band")
+    if genre in ("kappa", "thesis"):
+        for verb, s in paper_subjects(raw):
+            add("paper as subject", verb, "an included paper is never the subject of a verb (W:N-B8)",
+                "FLAG: make \"we\" the subject and name the paper as where the work is: " + s[:70])
     if "--json" in sys.argv:
         print(json.dumps({"unit": unit, "genre": genre, "items": rep}, indent=1)); return
     print(f"unit: {unit}; {nw} words, {n} sentences, {len(pars)} paragraphs" + ("; sizes held to the reviewed kappa sections" if K else ""))

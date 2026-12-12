@@ -24,13 +24,14 @@ async function main(LEVEL) {
     if (!A.parent) throw new Error('args.parent (the plan node the new ' + LEVEL + ' goes under) or args.unit (an existing plan node) is required')
     if (!A.goal) throw new Error('args.goal (the user\'s words: what this ' + LEVEL + ' must say) is required for a new unit')
     STATE = await load([], [A.parent])
-    await lockFiles([A.file], 'new ' + LEVEL + ' under ' + A.parent)     // before the new unit is placed in it
     const parent = STATE.nodes.get(A.parent)
     node = Object.assign({ title: A.heading || A.goal, plan_status: 'trial' }, await rootFields(LEVEL, null), { heading_placed: false })
     if (!ctxHolder(parent)) node.context = { motivation: A.motivation, reader: A.reader, genre: A.genre }
     else if (A.motivation || A.reader) notes.push('the context above ' + A.parent + ' is kept; args.motivation and args.reader were not used')
     const err = await createRoot(node, parent)
     if (err) throw new Error('the new ' + LEVEL + ' could not be made: ' + err)
+    // its lock now that it has an id, before any text of it is written
+    await lockUnits([node.id], 'new ' + LEVEL + ' under ' + A.parent, 'its plan node ' + node.id + ' was made, no text was written')
   }
   if (isDone(node)) {
     refuseDone(node, 'not written')
@@ -41,8 +42,8 @@ async function main(LEVEL) {
   const unplaced = [node].concat(leaves(node)).filter(n => n.unit === 'paragraph' && !n.place && !isDone(n) && ledgerOf(n.id).rounds > 0)
   if (unplaced.length) throw new Error('no paragraph below a marker line `% plan: <id>` (none, more than one, or a bare one after drafted rounds) for ' +
     unplaced.map(n => n.id).join(', '))
-  // every file the run will write, before any agent writes: the unit's own and those of its loaded descendants
-  await lockFiles([...STATE.nodes.values()].filter(n => !n.partial).map(n => n.file), node.id)
+  // the unit the run writes, before any agent writes: its lock covers every unit below it
+  await lockUnits([node.id], LEVEL + ' ' + node.id)
   const waiting = await walk(node, summary)
   return finish(node, waiting, summary)
 }
@@ -89,7 +90,7 @@ async function reviseEntry(summary) {
   list = list.filter(p => !refused.includes(p.unit))
   const unplaced = list.filter(p => !STATE.nodes.get(p.unit).place || STATE.nodes.get(p.unit).unit !== 'paragraph')
   if (unplaced.length) throw new Error('not a paragraph placed by one marker line `% plan: <id>`: ' + unplaced.map(p => p.unit).join(', '))
-  await lockFiles(list.map(p => STATE.nodes.get(p.unit).file), list.map(p => p.unit).join(','))
+  await lockUnits(list.map(p => p.unit), 'revise-paragraph')
   budget_check([list.length * (COST.paragraph[0] + 2), list.length * (COST.paragraph[1] + 2)], 'revising ' + list.length + ' paragraph(s)')
   const nodes = []
   const setupFailed = {}
