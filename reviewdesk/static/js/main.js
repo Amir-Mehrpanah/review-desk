@@ -157,20 +157,29 @@ function makeEditor() {
   // the page's zoom; kept per viewer in localStorage. cm.refresh() remeasures the lines, so
   // marks, icons, gutters and popovers follow the new size.
   const wrap = cm.getWrapperElement();
-  const setFont = (px) => { wrap.style.setProperty('--rd-editor-font', px + 'px'); cm.refresh(); };
   let fontPx = EDITOR_FONT.def;
+  const setFont = (px) => {   // the line at the top of the view stays at the top
+    const top = cm.getScrollInfo().top, line = cm.lineAtHeight(top, 'local');
+    const off = top - cm.heightAtLine(line, 'local');
+    wrap.style.setProperty('--rd-editor-font', px + 'px'); cm.refresh();
+    cm.scrollTo(null, cm.heightAtLine(line, 'local') + off * px / fontPx);
+    fontPx = px;
+  };
   try { fontPx = Number(localStorage.getItem('rd-editor-font')) || EDITOR_FONT.def; } catch (e) { /* private mode */ }
-  fontPx = Math.min(EDITOR_FONT.max, Math.max(EDITOR_FONT.min, fontPx));
-  if (fontPx !== EDITOR_FONT.def) setFont(fontPx);
+  const saved = Math.min(EDITOR_FONT.max, Math.max(EDITOR_FONT.min, fontPx));
+  fontPx = EDITOR_FONT.def;
+  if (saved !== EDITOR_FONT.def) setFont(saved);
+  // capture phase on the wrapper: CodeMirror's own wheel handler (on its scroller, inside)
+  // never sees a Ctrl+wheel, so the text does not scroll while it grows
   wrap.addEventListener('wheel', (ev) => {
     if (!ev.ctrlKey && !ev.metaKey) return;
-    ev.preventDefault();
+    ev.preventDefault(); ev.stopPropagation();
     if (!ev.deltaY) return;
     const next = Math.min(EDITOR_FONT.max, Math.max(EDITOR_FONT.min, fontPx + (ev.deltaY < 0 ? EDITOR_FONT.step : -EDITOR_FONT.step)));
     if (next === fontPx) return;
-    fontPx = next; setFont(fontPx);
+    setFont(next);
     try { localStorage.setItem('rd-editor-font', String(fontPx)); } catch (e) { /* private mode */ }
-  }, { passive: false });
+  }, { passive: false, capture: true });
   cm.addKeyMap(findBar(cm));   // search box: Ctrl+F, Enter next, Shift+Enter previous, Esc closes
   cm.on('change', () => {
     const cur = S.current && S.docs.get(S.current);

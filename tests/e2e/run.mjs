@@ -3772,6 +3772,32 @@ section('editor', 'editor search; Ctrl+wheel text size; logging in again after t
     const after = await look();
     check('the editor\'s text size survives a reload (per viewer, localStorage), the comment mark still over its text',
       after.font === grown.font && aligned(after), JSON.stringify(after));
+    // scrolled down: Ctrl+wheel does not scroll the text; the line at the top of the view stays there
+    const topLine = () => page.evaluate(() => { const { cm } = window.reviewDesk; return cm.lineAtHeight(cm.getScrollInfo().top, 'local'); });
+    // the file is short: padded at its end for this check, the padding removed after it
+    const pad = await page.evaluate(() => {
+      const { cm } = window.reviewDesk, end = cm.lineCount();
+      const wasRO = cm.getOption('readOnly'); cm.setOption('readOnly', false);
+      cm.replaceRange('\n' + Array.from({ length: 200 }, (_, k) => '% pad ' + k).join('\n'), { line: end });
+      cm.setOption('readOnly', wasRO);
+      const i = cm.getScrollInfo(); cm.scrollTo(null, (i.height - i.clientHeight) / 2);
+      return end;
+    });
+    await idle();
+    const top0 = await topLine();
+    await page.mouse.move(box.x, box.y);
+    await page.keyboard.down('Control');
+    for (const dy of [-100, -100, 100]) await page.mouse.wheel(0, dy);
+    await page.keyboard.up('Control');
+    await idle();
+    const top1 = await topLine();
+    check('Ctrl+wheel does not scroll the editor: the line at the top of the view stays at the top',
+      top0 > 0 && top1 === top0, JSON.stringify({ top0, top1 }));
+    await page.evaluate((end) => {
+      const { cm } = window.reviewDesk, wasRO = cm.getOption('readOnly'); cm.setOption('readOnly', false);
+      cm.replaceRange('', { line: end - 1, ch: cm.getLine(end - 1).length }, { line: cm.lineCount() });
+      cm.setOption('readOnly', wasRO);
+    }, pad);
     await page.evaluate(() => { try { localStorage.removeItem('rd-editor-font'); } catch (e) { /* blocked */ } });
   }
 
