@@ -2426,21 +2426,28 @@ section('edit', 'edit and save, changes on disk, 409 refusals; the top bar and s
   const both = onDisk.replace(line0, line0 + ' x') + '% appended on disk by an agent\n';
   check('a change made on disk apart from unsaved edits is merged into the editor at once, the edits still unsaved; the save writes both',
     merged && /unsaved/.test(mergedState) && fs.readFileSync(srcFile, 'utf8') === both, JSON.stringify([merged, mergedState]));
-  // a change made on disk where there are unsaved edits too is never overwritten, in the editor or on disk: a notice, then 409
+  // a paragraph changed on disk where there are unsaved edits too: the editor keeps its own text there, marked
+  // amber and named by its lines, the disk's change elsewhere merged in; the next save writes the editor's text
   await page.evaluate(() => { const { cm } = window.reviewDesk; cm.replaceRange(' y', { line: 0, ch: cm.getLine(0).length }); });
-  const theirs = both.replace(line0 + ' x', '% line one changed by another editor');
+  const theirs = both.replace(line0 + ' x', '% line one changed by another editor')
+    .replace('% appended on disk by an agent', '% appended, then changed on disk');
   fs.writeFileSync(srcFile, theirs);
-  const notice = await page.waitForFunction(() => /changed on disk where you have unsaved edits too/.test(document.getElementById('message').textContent),
+  const notice = await page.waitForFunction(() => /lines? 1(-\d+)? also changed on disk/.test(document.getElementById('message').textContent),
     null, { timeout: 15000 }).then(() => true, () => false);
-  const keptEdit = await page.evaluate(() => / x y$/.test(window.reviewDesk.cm.getLine(0)) && !/line one changed by another editor/.test(window.reviewDesk.cm.getValue()));
-  check('a change made on disk where there are unsaved edits keeps the edits and says so', notice && keptEdit, JSON.stringify([notice, keptEdit]));
-  expect409 = true;
+  const kept = await page.evaluate(() => { const { cm } = window.reviewDesk, v = cm.getValue();
+    return { mine: / x y$/.test(cm.getLine(0)), theirsHere: /line one changed by another editor/.test(v), elsewhere: /% appended, then changed on disk/.test(v),
+             marked: !!cm.getWrapperElement().querySelector('.rd-conflict'), firstMarked: /rd-conflict/.test(cm.lineInfo(0).bgClass || ''),
+             state: document.getElementById('file-state').textContent }; });
+  check('a paragraph changed on disk where there are unsaved edits too keeps the editor\'s text there, marked and named by its lines; the disk\'s change elsewhere is merged in',
+    notice && kept.mine && !kept.theirsHere && kept.elsewhere && kept.marked && kept.firstMarked && /unsaved/.test(kept.state) &&
+    fs.readFileSync(srcFile, 'utf8') === theirs, JSON.stringify([notice, kept, await page.textContent('#message')]));
   await page.evaluate(() => { document.getElementById('message').textContent = ''; window.reviewDesk.cm.focus(); });
   await page.keyboard.press('Control+s');
-  await page.waitForFunction(() => /where you edited it too/.test(document.getElementById('message').textContent), null, { timeout: 5000 }).catch(() => {});
-  expect409 = false;
-  check('a save of edits overlapping a change made on disk is refused (409) and writes nothing',
-    /where you edited it too/.test(await page.textContent('#message')) && fs.readFileSync(srcFile, 'utf8') === theirs, await page.textContent('#message'));
+  await page.waitForFunction(() => /Saved .* to the working tree/.test(document.getElementById('message').textContent), null, { timeout: 5000 }).catch(() => {});
+  const afterSave = await page.evaluate(() => !window.reviewDesk.cm.getWrapperElement().querySelector('.rd-conflict'));
+  check('the next save writes the editor\'s text for that paragraph with the disk\'s change elsewhere, and the marks go',
+    fs.readFileSync(srcFile, 'utf8') === theirs.replace('% line one changed by another editor', line0 + ' x y') && afterSave,
+    JSON.stringify([await page.textContent('#message'), afterSave]));
   // put the disk back and drop the edits: in step again
   await page.evaluate(() => { const { cm, S } = window.reviewDesk; cm.setValue(S.docs.get(S.current).saved); });
   fs.writeFileSync(srcFile, onDisk);
@@ -3679,7 +3686,7 @@ section('plansync', 'the plan sync icon beside the build info: turning while a s
   check('plan sync: the saved paragraph got its marker on disk', at > 0 && /^% plan: \S+$/.test(lines[at - 1]), JSON.stringify(lines.slice(Math.max(0, at - 2), at + 1)));
 });
 
-section('editor', 'editor search; Ctrl+wheel text size; logging in again after the session ended', async () => {
+section('editor', 'editor search; Ctrl+wheel text size; layout changes keep the top line; logging in again after the session ended', async () => {
   await login();
   await openFile(plan.hitlFile);
   // editor search: whitespace-run matching, Enter steps and keeps the box, the "k of n" count, Esc closes
@@ -3799,6 +3806,88 @@ section('editor', 'editor search; Ctrl+wheel text size; logging in again after t
       cm.setOption('readOnly', wasRO);
     }, pad);
     await page.evaluate(() => { try { localStorage.removeItem('rd-editor-font'); } catch (e) { /* blocked */ } });
+  }
+
+  // -- a layout change (PDF off and on, a window resize) keeps the line at the top of the editor's view --
+  {
+    // what is on screen: the line under the top edge of the editor's view, and how far down it that edge is
+    const seen = () => page.evaluate(() => {
+      const sc = document.querySelector('.CodeMirror-scroll').getBoundingClientRect();
+      const code = document.querySelector('.CodeMirror-code').getBoundingClientRect();
+      const el = document.elementFromPoint(code.left + 40, sc.top + 2), div = el && el.closest('.CodeMirror-code > div');
+      const r = div && div.getBoundingClientRect(), num = div && div.querySelector('.CodeMirror-linenumber');
+      return { line: num ? Number(num.textContent) : null, frac: r ? (sc.top - r.top) / r.height : null };
+    });
+    const same = (a, b) => a.line != null && a.line === b.line && Math.abs(a.frac - b.frac) < 0.1;
+    // the file is short: padded at its end with long lines that wrap, the padding removed after the check
+    const pad = await page.evaluate(() => {
+      const { cm } = window.reviewDesk, end = cm.lineCount();
+      const wasRO = cm.getOption('readOnly'); cm.setOption('readOnly', false);
+      const long = (k) => '% pad ' + k + ' ' + Array.from({ length: 40 + (k % 7) * 10 }, (_, j) => 'word' + j).join(' ');
+      cm.replaceRange('\n' + Array.from({ length: 200 }, (_, k) => long(k)).join('\n'), { line: end });
+      cm.setOption('readOnly', wasRO);
+      cm.refresh();
+      const i = cm.getScrollInfo(); cm.scrollTo(null, (i.height - i.clientHeight) / 2 + 7);
+      return end;
+    });
+    await idle();
+    const s0 = await seen();
+    await page.click('.pane-toggle[data-pane="pdf"]');
+    await idle();
+    const s1 = await seen();
+    await page.click('.pane-toggle[data-pane="pdf"]');
+    await idle();
+    const s2 = await seen();
+    const vp = page.viewportSize();
+    await page.setViewportSize({ width: Math.round(vp.width * 0.75), height: vp.height });
+    await idle();
+    const s3 = await seen();
+    await page.setViewportSize(vp);
+    await idle();
+    const s4 = await seen();
+    await page.focus('.vsplit[data-left="editor"]');                 // the divider beside the editor, by keyboard
+    for (let k = 0; k < 3; k++) await page.keyboard.press('Shift+ArrowLeft');
+    await idle();
+    const s5 = await seen();
+    await page.click('.pane-toggle[data-pane="editor"]');            // the editor itself hidden and shown
+    await page.click('.pane-toggle[data-pane="editor"]');
+    await idle();
+    const s6 = await seen();
+    check('a layout change keeps the first visible line of the source: PDF off, PDF on, a narrower window, the window back, a divider moved, the source hidden and shown',
+      s0.line > pad && [s1, s2, s3, s4, s5, s6].every((x) => same(s0, x)), JSON.stringify({ pad, s0, s1, s2, s3, s4, s5, s6 }));
+    // other code that scrolls the editor keeps its own place: opening the file at a line shows that line,
+    // also after a layout change that follows
+    let at = pad + 150;
+    await page.evaluate(([f, n]) => window.reviewDesk.openFile(f, { line: n }), [plan.hitlFile, at]);
+    await idle();
+    const o0 = await seen();
+    const inView = () => page.evaluate((n) => {
+      const sc = document.querySelector('.CodeMirror-scroll').getBoundingClientRect();
+      const num = [...document.querySelectorAll('.CodeMirror-linenumber')].find((e) => e.textContent === String(n));
+      const r = num && num.getBoundingClientRect();
+      return !!r && r.top >= sc.top && r.bottom <= sc.bottom; }, at);
+    const shown0 = await inView();
+    await page.click('.pane-toggle[data-pane="pdf"]');
+    await idle();
+    const o1 = await seen();
+    await page.click('.pane-toggle[data-pane="pdf"]');
+    await idle();
+    check('opening a file at a line scrolls to that line; a layout change after it keeps the first visible line',
+      shown0 && o0.line !== s0.line && same(o0, o1) && await inView(), JSON.stringify({ at, o0, o1, shown0 }));
+    // opened at a line while the editor is hidden (keep: the layout unchanged): shown again, it shows that line, not the old top
+    at = pad + 60;
+    await page.click('.pane-toggle[data-pane="editor"]');
+    await page.evaluate(([f, n]) => window.reviewDesk.openFile(f, { line: n, keep: true }), [plan.hitlFile, at]);
+    await page.click('.pane-toggle[data-pane="editor"]');
+    await idle();
+    const h0 = await seen();
+    check('opened at a line while the source editor was hidden, the editor shown again shows that line',
+      await inView() && h0.line !== o0.line, JSON.stringify({ at, h0 }));
+    await page.evaluate((end) => {
+      const { cm } = window.reviewDesk, wasRO = cm.getOption('readOnly'); cm.setOption('readOnly', false);
+      cm.replaceRange('', { line: end - 1, ch: cm.getLine(end - 1).length }, { line: cm.lineCount() });
+      cm.setOption('readOnly', wasRO);
+    }, pad);
   }
 
   // the session ends (401): logging in again keeps the project and the unsaved edits

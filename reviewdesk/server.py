@@ -910,8 +910,8 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(409, "the paragraph at {}:{} has no plan node to go under: {}".format(path, line, para["reason"]))
         nodes, saved = got["tree"]["nodes"], {}
 
-        def save(new_text):
-            saved.update(source.save(path, new_text, sha))
+        def save(new_text):   # a change on disk since the read: merged by paragraph
+            saved.update(source.save(path, new_text, sha, text, partial=False))
 
         try:
             node_id = planmarks.add_node(got["entry"]["plan_dir"], got["tree"], set(got["markers"].by_id) | set(nodes),

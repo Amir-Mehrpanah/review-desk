@@ -479,7 +479,7 @@ def _move(plan_dir, archive_dir, name, into_archive):
 
 def apply(plan_dir, plan, read_raw, save, opts):
     """Make the changes of `plan`: the new plan files, the marker edits of each
-    source file (`read_raw(name)` -> (text, sha), `save(name, text, sha)`; a
+    source file (`read_raw(name)` -> (text, sha), `save(name, new text, sha, text)`; a
     file that cannot be saved takes its new nodes back and is an error), the
     moves, the restores and the archive. -> [error texts]"""
     errors = []
@@ -496,7 +496,7 @@ def apply(plan_dir, plan, read_raw, save, opts):
         try:
             if text is None:
                 raise repo.Conflict("{} is gone".format(name))
-            save(name, edit_text(text, ops), sha)
+            save(name, edit_text(text, ops), sha, text)
         except repo.Conflict as error:
             errors.append("{}: {}".format(name, error))
             for node_id in [i for i, f in plan.files_of.items() if f == name and i in made]:
@@ -602,8 +602,8 @@ def _sources(entry):
             data, sha = src.read(name)
             return (data.decode("utf-8", errors="replace") if data is not None else None), sha
 
-        def save(name, text, sha):
-            src.save(name, text, sha)
+        def save(name, text, sha, base):   # a change on disk since the read: merged by paragraph
+            src.save(name, text, sha, base, partial=False)
     else:
         def read_raw(name):
             path = os.path.join(root, name)
@@ -613,7 +613,7 @@ def _sources(entry):
                 data = handle.read()
             return data.decode("utf-8", errors="replace"), repo.blob_sha(data)
 
-        def save(name, text, sha):
+        def save(name, text, sha, base):
             if read_raw(name)[1] != sha:
                 raise repo.Conflict("{} changed on disk during the sync; nothing was written".format(name))
             source.Source._write(os.path.join(root, name), text.encode("utf-8"))

@@ -7,8 +7,9 @@ Three uses, all from the server:
   save (Ctrl+S) writes it back there: no commit, no branch. The save names
   the blob id the editor loaded, and its text; if the file changed on disk
   since (VS Code, Claude), the editor's edits of that text are merged into
-  the file on disk (git merge-file), and only edits that overlap a change on
-  disk are refused, nothing written. The write is atomic (a temporary file in
+  the file on disk by paragraph (merge.py): edits in different paragraphs always
+  merge; a paragraph both changed keeps the disk's text, the rest is written, and
+  the save names that paragraph so the editor keeps its own text there, unsaved. The write is atomic (a temporary file in
   the same directory, renamed over it, mode kept).
 - HEAD for the diff gutter is this repository's HEAD as it is now, so a saved
   edit shows as an uncommitted change at once, and a line committed after the
@@ -31,6 +32,7 @@ import subprocess
 import tempfile
 
 from . import diff, repo
+from . import merge as merge_mod
 
 MAX_MESSAGE = 2000
 
@@ -89,51 +91,52 @@ class Source:
         return data, repo.blob_sha(data)
 
     def merge(self, path, base, text):
-        """The edits that turned `base` into `text` (the editor's), applied to the
-        working-tree file as it is now (git merge-file).
-        -> {"text": the merged text, or None when an edit overlaps a change on disk,
+        """The edits that turned `base` into `text` (the editor's), merged by paragraph
+        with the changes made on disk since (merge.py): edits in different paragraphs
+        always merge; only a paragraph both changed differently is a conflict.
+        -> {"text": the merged text, the editor's own in a conflicting paragraph,
+            "written": the same with the disk's text there (what a save writes),
+            "conflicts": [{"start", "end"}: lines of those paragraphs in "text"],
             "disk": the file's text now, "sha": its blob id}; Conflict when it is gone."""
         current, current_sha = self.read(path)
         if current is None:
             raise repo.Conflict("{} is not in the working tree any more; nothing was written".format(path))
         disk = current.decode("utf-8")
         if base == disk:
-            return {"text": text, "disk": disk, "sha": current_sha}
-        with tempfile.TemporaryDirectory(prefix="review-desk-merge-") as tmp:
-            names = []
-            for name, value in (("mine", text), ("base", base), ("disk", disk)):
-                names.append(os.path.join(tmp, name))
-                with open(names[-1], "w", encoding="utf-8", newline="") as handle:
-                    handle.write(value)
-            proc = subprocess.run(["git", "merge-file", "-p"] + names, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if proc.returncode < 0 or proc.returncode > 127:
-            raise repo.RepoError("git merge-file failed: {}".format(proc.stderr.decode("utf-8", "replace").strip()))
-        merged = proc.stdout.decode("utf-8") if proc.returncode == 0 else None
-        return {"text": merged, "disk": disk, "sha": current_sha}
+            merged = {"text": text, "written": text, "conflicts": []}
+        else:
+            merged = merge_mod.merge(base, text, disk)
+        return dict(merged, disk=disk, sha=current_sha)
 
-    def save(self, path, text, base_sha, base=None):
+    def save(self, path, text, base_sha, base=None, partial=True):
         """Write `text` into the working-tree file; nothing is committed or staged.
 
         `base_sha` is the blob id the editor loaded and `base` its text: if the file
         on disk is not that any more, the editor's edits of `base` are merged into
-        it (merge); an edit overlapping a change on disk, or no `base` of that
-        blob id: Conflict and nothing is written.
-        -> {"sha", "changed", "text": the text written (the merged one when merged)}"""
+        it by paragraph (merge). A paragraph both changed keeps the disk's text and
+        is named in "conflicts"; with `partial` False such a paragraph is a Conflict
+        and nothing is written. No `base` of that blob id: Conflict, nothing written.
+        -> {"sha", "changed", "text": the text written, "conflicts": [{"start", "end"}],
+            "editor": the merged text with the editor's own paragraphs where they conflict}"""
         full = self.path_of(path)
         current, current_sha = self.read(path)
         if current is None:
             raise repo.Conflict("{} is not in the working tree any more; nothing was written".format(path))
+        merged = {"written": text, "text": text, "conflicts": []}
         if base_sha != current_sha:
             if base is None or repo.blob_sha(base.encode("utf-8")) != base_sha:
                 raise repo.Conflict("{} changed on disk since you opened it; nothing was written".format(path))
-            text = self.merge(path, base, text)["text"]
-            if text is None:
-                raise repo.Conflict("{} changed on disk where you edited it too; nothing was written".format(path))
+            merged = self.merge(path, base, text)
+            if merged["conflicts"] and not partial:
+                raise repo.Conflict("{} changed on disk in the same paragraph ({}); nothing was written".format(
+                    path, conflict_lines(merged["conflicts"])))
+        text = merged["written"]
+        out = {"text": text, "conflicts": merged["conflicts"], "editor": merged["text"]}
         data = text.encode("utf-8")
         if data == current:
-            return {"sha": current_sha, "changed": False, "text": text}
+            return dict(out, sha=current_sha, changed=False)
         self._write(full, data)
-        return {"sha": repo.blob_sha(data), "changed": True, "text": text}
+        return dict(out, sha=repo.blob_sha(data), changed=True)
 
     @staticmethod
     def _write(full, data):
@@ -255,6 +258,12 @@ class Source:
         out = new.encode("utf-8")
         self._write(self.path_of(path), out)
         return {"sha": repo.blob_sha(out)}
+
+def conflict_lines(conflicts):
+    """[{"start", "end"}] -> "lines 9-12, line 20"."""
+    return ", ".join("line {}".format(c["start"]) if c["end"] <= c["start"] else
+                     "lines {}-{}".format(c["start"], c["end"]) for c in conflicts)
+
 
 def parse_hunk(value):
     """A hunk from a request -> the dict apply_hunks takes, or ValueError."""

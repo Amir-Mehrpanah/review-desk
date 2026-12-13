@@ -70,16 +70,100 @@ class WorkingTreeSaveTest(unittest.TestCase):
         with open(self.file) as handle:
             self.assertEqual(handle.read(), both)
 
-    def test_edits_overlapping_a_change_on_disk_are_refused(self):
+    SECTION = ("\\section{Bands}\n\\label{sec:bands}\n\n"
+               "% plan: p1\nOpening one.\nOpening two.\nOpening three.\n\n"
+               "\\paragraph{Choice.}\n% plan: p2\nChoice one.\nChoice two.\n\n"
+               "\\paragraph{Prior.}\n% plan: p3\nPrior one.\nPrior two.\n")
+
+    def write_section(self):
+        helpers.write(self.file, self.SECTION)
+        return self.SECTION, self.src.read("sec/intro.tex")[1]
+
+    def test_edits_in_paragraphs_next_to_each_other_both_merge(self):
+        # an agent rewrites the second paragraph on disk while the editor changed the
+        # last line of the first, one blank line between them (git merge-file refused this)
+        base, loaded = self.write_section()
+        helpers.write(self.file, base.replace("Choice one.\n", "The agent's choice.\n"))
+        mine = base.replace("Opening three.", "Opening three, edited.").replace("Prior two.", "Prior two, edited.")
+        both = mine.replace("Choice one.\n", "The agent's choice.\n")
+        merged = self.src.merge("sec/intro.tex", base, mine)
+        self.assertEqual((merged["text"], merged.get("conflicts")), (both, []))
+        out = self.src.save("sec/intro.tex", mine, loaded, base)
+        self.assertEqual((out["text"], out.get("conflicts"), out["changed"]), (both, [], True))
+        with open(self.file) as handle:
+            self.assertEqual(handle.read(), both)
+        # and the other way round: the agent's paragraph above the editor's, a heading between
+        base, loaded = self.write_section()
+        helpers.write(self.file, base.replace("Opening three.", "The agent's opening."))
+        mine = base.replace("\\paragraph{Choice.}", "\\paragraph{A choice.}").replace("Choice one.", "My choice.")
+        out = self.src.save("sec/intro.tex", mine, loaded, base)
+        self.assertEqual((out["text"], out.get("conflicts")),
+                         (mine.replace("Opening three.", "The agent's opening."), []))
+
+    def test_a_paragraph_added_on_disk_next_to_an_edited_heading_merges(self):
+        # an agent adds a paragraph (with its plan marker) right above the paragraph whose
+        # \paragraph heading the editor changed: git merge-file called these one overlap
+        base, loaded = self.write_section()
+        added = "% plan: new\nThe agent's new paragraph.\n\n"
+        helpers.write(self.file, base.replace("\\paragraph{Choice.}", added + "\\paragraph{Choice.}"))
+        mine = base.replace("\\paragraph{Choice.}", "\\paragraph{A better choice.}")
+        out = self.src.save("sec/intro.tex", mine, loaded, base)
+        both = mine.replace("\\paragraph{A better choice.}", added + "\\paragraph{A better choice.}")
+        self.assertEqual((out["text"], out.get("conflicts")), (both, []))
+        with open(self.file) as handle:
+            self.assertEqual(handle.read(), both)
+        # both add a paragraph in the same gap: both are kept, the disk's first
+        base, loaded = self.write_section()
+        helpers.write(self.file, base.replace("\\paragraph{Choice.}", added + "\\paragraph{Choice.}"))
+        mine = base.replace("\\paragraph{Choice.}", "My new paragraph.\n\n\\paragraph{Choice.}")
+        out = self.src.save("sec/intro.tex", mine, loaded, base)
+        self.assertEqual((out["text"], out.get("conflicts")),
+                         (base.replace("\\paragraph{Choice.}", added + "My new paragraph.\n\n\\paragraph{Choice.}"), []))
+
+    def test_a_paragraph_both_changed_conflicts_alone_and_the_rest_is_saved(self):
+        base, loaded = self.write_section()
+        theirs = base.replace("Choice two.", "The agent's choice two.").replace("Prior one.", "The agent's prior.")
+        helpers.write(self.file, theirs)
+        mine = base.replace("Choice one.", "My choice one.").replace("Opening one.", "My opening.")
+        out = self.src.save("sec/intro.tex", mine, loaded, base)
+        written = theirs.replace("Opening one.", "My opening.")          # the paragraph both changed: the disk's
+        editor = written.replace("\\paragraph{Choice.}\n% plan: p2\nChoice one.\nThe agent's choice two.\n",
+                                 "\\paragraph{Choice.}\n% plan: p2\nMy choice one.\nChoice two.\n")
+        self.assertEqual((out["text"], out["changed"]), (written, True))
+        self.assertEqual(out.get("editor"), editor)                       # the editor keeps mine there
+        self.assertEqual(out.get("conflicts"), [{"start": 9, "end": 12}])  # \paragraph{Choice.} .. Choice two.
+        with open(self.file) as handle:
+            self.assertEqual(handle.read(), written)
+        merged = self.src.merge("sec/intro.tex", base, mine)              # the editor's merge onto the disk
+        self.assertEqual((merged["text"], merged["conflicts"]), (editor, [{"start": 9, "end": 12}]))
+        # a second save from the written text keeps the editor's paragraph: nothing is lost
+        out = self.src.save("sec/intro.tex", editor, out["sha"], written)
+        self.assertEqual((out["text"], out["conflicts"]), (editor, []))
+
+    def test_the_same_change_on_both_sides_is_no_conflict(self):
+        base, loaded = self.write_section()
+        helpers.write(self.file, base.replace("Choice one.", "Choice 1."))
+        out = self.src.save("sec/intro.tex", base.replace("Choice one.", "Choice 1."), loaded, base)
+        self.assertEqual(out.get("conflicts"), [])
+
+    def test_an_all_or_nothing_save_is_refused_only_where_it_conflicts(self):
+        base, loaded = self.write_section()
+        theirs = base.replace("Prior one.", "The agent's prior.")
+        helpers.write(self.file, theirs)
+        out = self.src.save("sec/intro.tex", base.replace("Choice one.", "x"), loaded, base, partial=False)
+        self.assertEqual(out["text"], theirs.replace("Choice one.", "x"))
+        with self.assertRaises(repo.Conflict) as caught:
+            self.src.save("sec/intro.tex", base.replace("Prior two.", "y"), loaded, base, partial=False)
+        self.assertIn("lines 14-17", str(caught.exception))
+        with open(self.file) as handle:
+            self.assertEqual(handle.read(), theirs.replace("Choice one.", "x"))
+
+    def test_a_base_that_is_not_the_blob_loaded_is_refused(self):
         base, loaded = helpers.INTRO, self.src.read("sec/intro.tex")[1]
         theirs = base.replace("Second", "Other")
         helpers.write(self.file, theirs)
-        mine = base.replace("Second", "The second")
-        self.assertIsNone(self.src.merge("sec/intro.tex", base, mine)["text"])
         with self.assertRaises(repo.Conflict):
-            self.src.save("sec/intro.tex", mine, loaded, base)
-        with self.assertRaises(repo.Conflict):   # a base that is not the blob loaded: no merge
-            self.src.save("sec/intro.tex", mine, loaded, base + "x")
+            self.src.save("sec/intro.tex", base.replace("First", "1st"), loaded, base + "x")
         with open(self.file) as handle:
             self.assertEqual(handle.read(), theirs)
 

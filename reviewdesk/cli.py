@@ -503,7 +503,8 @@ def cmd_plan(args):
         print(args.node_id)
         return
     node_id = planmarks.add_node(plan_dir, tree, set(markers.by_id) | set(tree["nodes"]), args.file, read(args.file),
-                                 args.line, args.parent, lambda text: src.save(args.file, text, sha),
+                                 args.line, args.parent,
+                                 lambda text: src.save(args.file, text, sha, read(args.file), partial=False),
                                  main=args.file == project["main"])
     print(node_id)
 

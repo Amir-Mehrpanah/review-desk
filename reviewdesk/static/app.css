@@ -246,6 +246,8 @@ details.body summary { cursor: pointer; color: var(--muted); }
 #editor { flex: 1; min-height: 0; position: relative; }
 /* --rd-editor-font: the editor's text size, set by Ctrl+wheel over it (main.js EDITOR_FONT) */
 #editor .CodeMirror { position: absolute; inset: 0; height: auto; font: var(--rd-editor-font, 12.5px)/1.5 ui-monospace, Menlo, Consolas, monospace; }
+/* no browser scroll anchoring: main.js (keepTop) keeps the top line across a size change itself */
+#editor .CodeMirror-scroll { overflow-anchor: none; }
 /* CodeMirror colours through the tokens above: the same as the vendored default in light mode */
 .CodeMirror { background: var(--cm-bg); color: var(--cm-text); }
 .CodeMirror-gutters { background-color: var(--cm-gutter-bg); border-right-color: var(--cm-gutter-line); }
@@ -282,6 +284,8 @@ div.CodeMirror span.CodeMirror-nonmatchingbracket { color: var(--cm-nomatch); }
            background: var(--panel); color: var(--text); box-shadow: 0 4px 14px var(--page-shadow); font-size: 12.5px; }
 .cmt-pop p { margin: 3px 0; overflow-wrap: anywhere; }
 .rd-flash { background: var(--flash) !important; transition: background 1.2s; }
+/* a paragraph also changed on disk: the editor's own text, kept unsaved (main.js markConflicts) */
+.rd-conflict { background: var(--warn-bg); box-shadow: inset 3px 0 var(--warn); }
 
 /* pdf: PDF.js's PDFViewer (vendor/pdfjs/pdf_viewer.css) in an absolutely positioned scroller */
 #pdf { flex: 1; position: relative; overflow: hidden; background: var(--pdf-canvas); min-height: 0; }

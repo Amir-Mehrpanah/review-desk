@@ -140,6 +140,8 @@ $('logout').addEventListener('click', async () => {
 
 // ---- editor ----------------------------------------------------------------
 const EDITOR_FONT = { def: 12.5, min: 8, max: 32, step: 1 };   // px: the editor's text size under Ctrl+wheel
+let remeasure = () => {};   // cm.refresh() keeping the line at the top of the view (makeEditor)
+let whenShown = (fn) => fn();   // fn() scrolls the editor: now, or once a hidden editor is shown (makeEditor)
 const toggleLineComment = (ed) => ed.isReadOnly() ? CM.Pass : ed.toggleComment();
 function makeEditor() {
   cm = CM($('editor'), {
@@ -153,16 +155,63 @@ function makeEditor() {
       'Alt-Up': 'swapLineUp', 'Alt-Down': 'swapLineDown',
     },
   });
+  const wrap = cm.getWrapperElement();
+  // The line at the top of the view stays there when the editor's size or text size changes.
+  // With lineWrapping a new width changes the heights of the wrapped lines, and the same
+  // scrollTop in pixels would show another line. Every size change of the editor (a pane shown
+  // or hidden, a divider dragged, the window resized, the editor itself shown) reaches the
+  // ResizeObserver below: cm.refresh() remeasures the lines, then the view goes back to the
+  // line and the same fraction of its height, as recorded at the last scroll or edit at the
+  // old size. A scroll made in the meantime by other code (opening a file at a line while the
+  // editor was hidden, another file swapped in) is kept: no place is put back then. A
+  // scroll asked for while the editor is hidden (whenShown) runs once it is shown and measured.
+  let place = null, size = null;
+  const sizeNow = () => ({ w: wrap.clientWidth, h: wrap.clientHeight });
+  const topPlace = () => {
+    const top = cm.getScrollInfo().top, line = cm.lineAtHeight(top, 'local');
+    return { doc: cm.getDoc(), at: cm.getDoc().scrollTop, line,
+             frac: (top - cm.heightAtLine(line, 'local')) / (cm.getLineHandle(line).height || 1) };
+  };
+  const putTop = (p) => {   // up to three tries: each scroll measures the lines it brings into view
+    for (let k = 0; k < 3; k++) {
+      const y = cm.heightAtLine(p.line, 'local') + p.frac * (cm.getLineHandle(p.line).height || 0);
+      if (Math.abs(cm.getScrollInfo().top - y) < 1) break;
+      cm.scrollTo(null, y);
+    }
+  };
+  const keepTop = (change) => {   // change() resizes the lines; cm.refresh() remeasures them
+    const p = place && place.doc === cm.getDoc() && (place.run || place.line < cm.lineCount()) ? place : null;
+    if (change) change();
+    cm.refresh();
+    if (!wrap.clientWidth) return;   // hidden: no view to keep; the observer puts it back when shown
+    if (p && p.run) p.run(); else if (p) putTop(p);
+    place = topPlace();
+  };
+  remeasure = () => keepTop();
+  whenShown = (fn) => { if (wrap.clientWidth) fn(); else place = { doc: cm.getDoc(), run: fn }; };
+  const record = () => {   // a scroll or an edit at the size the place was taken at
+    const s = sizeNow();
+    if (size && s.w === size.w && s.h === size.h) place = topPlace();
+  };
+  cm.on('scroll', record);
+  cm.on('changes', record);
+  new ResizeObserver(() => {
+    const s = sizeNow();
+    if (!s.w || !s.h) { size = null; return; }   // hidden: remeasured when shown, also at the same size
+    if (size && s.w === size.w && s.h === size.h) return;
+    const sc = cm.getScrollInfo(), at = cm.getDoc().scrollTop;
+    // put back unless other code scrolled meanwhile; a scroll to the new end is the browser's clamp
+    if (place && !place.run && place.at !== at && at < sc.height - sc.clientHeight - 1) place = null;
+    size = s;
+    keepTop();
+  }).observe(wrap);
   // Ctrl+wheel over the editor sets its text size (the CSS variable --rd-editor-font), not
   // the page's zoom; kept per viewer in localStorage. cm.refresh() remeasures the lines, so
   // marks, icons, gutters and popovers follow the new size.
-  const wrap = cm.getWrapperElement();
   let fontPx = EDITOR_FONT.def;
-  const setFont = (px) => {   // the line at the top of the view stays at the top
-    const top = cm.getScrollInfo().top, line = cm.lineAtHeight(top, 'local');
-    const off = top - cm.heightAtLine(line, 'local');
-    wrap.style.setProperty('--rd-editor-font', px + 'px'); cm.refresh();
-    cm.scrollTo(null, cm.heightAtLine(line, 'local') + off * px / fontPx);
+  const setFont = (px) => {
+    if (wrap.clientWidth) place = topPlace();
+    keepTop(() => wrap.style.setProperty('--rd-editor-font', px + 'px'));
     fontPx = px;
   };
   try { fontPx = Number(localStorage.getItem('rd-editor-font')) || EDITOR_FONT.def; } catch (e) { /* private mode */ }
@@ -221,11 +270,30 @@ function replaceText(doc, text) {
   doc.replaceRange(text.slice(a, text.length - b), doc.posFromIndex(a), doc.posFromIndex(old.length - b), '+disk');
 }
 
+// A paragraph changed both on disk and in the editor (the server's merge by paragraph): the
+// editor keeps its own text there, unsaved, with an amber background on its lines; the disk
+// keeps the other text until the next save writes the editor's. The marks go at that save.
+function conflictLines(conflicts) {
+  return conflicts.map((c) => c.end > c.start ? `lines ${c.start}-${c.end}` : `line ${c.start}`).join(', ');
+}
+function markConflicts(entry, path, conflicts) {
+  for (const h of entry.conflictMarks || []) entry.doc.removeLineClass(h, 'background', 'rd-conflict');
+  entry.conflictMarks = [];
+  for (const c of conflicts || []) {
+    for (let n = c.start; n <= Math.max(c.start, c.end) && n <= entry.doc.lineCount(); n++) {
+      entry.conflictMarks.push(entry.doc.addLineClass(n - 1, 'background', 'rd-conflict'));
+    }
+  }
+  if (conflicts && conflicts.length) {
+    say(`${path}: ${conflictLines(conflicts)} also changed on disk. Your text there is kept in the editor, unsaved (amber); the rest is merged. Ctrl+S saves your text over the disk's.`, true);
+  }
+}
+
 // The file changed on disk (an agent, another editor; /live tells): the editor shows
 // the disk's text, never a second, older version. Unsaved edits are kept: they are merged
-// into the disk's text (the server's git merge-file) and the editor shows the result, still
-// unsaved, its base now the disk's version. Only edits overlapping the change on disk
-// cannot be merged: a notice, and saving them is refused (409) so the disk's version is kept.
+// into the disk's text by paragraph (the server's merge) and the editor shows the result,
+// still unsaved, its base now the disk's version. A paragraph changed on both sides keeps
+// the editor's text, marked (markConflicts); the next save writes it.
 async function syncFromDisk(path, diskSha) {
   const entry = S.docs.get(path);
   if (!entry || !diskSha || diskSha === entry.sha || entry.saving) return;   // saving: the desk's own write
@@ -233,15 +301,9 @@ async function syncFromDisk(path, diskSha) {
     const mine = entry.doc.getValue();
     const out = await api(`/api/p/${S.project}/file`, { path, text: mine, base: entry.saved, merge: true });
     if (S.docs.get(path) !== entry || entry.saving || entry.doc.getValue() !== mine) return;   // typed meanwhile: the next poll merges
-    if (out.text == null) {
-      if (entry.diskNotice !== out.sha) {
-        entry.diskNotice = out.sha;
-        say(`${path} changed on disk where you have unsaved edits too; they are kept, but saving will be refused. Copy your text, reload the page, and apply it again.`, true);
-      }
-      return;
-    }
     entry.sha = out.sha; entry.saved = out.disk;
     replaceText(entry.doc, out.text);
+    markConflicts(entry, path, out.conflicts);
     entry.dirty = entry.doc.getValue() !== entry.saved;
     if (S.current === path) { drawCommentMarks(); if (statusMarks) statusMarks.drawGutter(); updateFileState(); }
     if (diffDesk) diffDesk.update();
@@ -302,16 +364,22 @@ async function openFile(path, at = {}) {
     endLine = at.pubEnd && curLineOf(path, at.pubEnd);
     if (!line) say(`Line ${at.pub} of ${path} in the last build is not in the file as it is now (changed since): no line to go to`);
   }
+  remeasure();   // measured at the editor's size now (just shown, say) before placing the line
   if (line) {
     const from = Math.max(0, Math.min(line - 1, cm.lineCount() - 1));
     const to = Math.max(from, Math.min((endLine || line) - 1, cm.lineCount() - 1));
     const whole = at.whole || (endLine && endLine > line);      // at.whole: select the lines, also a single one
     cm.setSelection({ line: from, ch: 0 }, { line: to, ch: whole ? cm.getLine(to).length : 0 }, { scroll: false });
-    const top = cm.charCoords({ line: from, ch: 0 }, 'local').top;
-    cm.scrollTo(null, Math.max(0, top - cm.getScrollInfo().clientHeight / 3));
+    // again once the lines scrolled to are measured (wrapped lines off screen have estimated heights)
+    whenShown(() => {
+      for (let k = 0; k < 3; k++) {
+        const y = Math.max(0, cm.charCoords({ line: from, ch: 0 }, 'local').top - cm.getScrollInfo().clientHeight / 3);
+        if (Math.abs(cm.getScrollInfo().top - y) < 1) break;
+        cm.scrollTo(null, y);
+      }
+    });
     flashLine(from);
   }
-  cm.refresh();
   return line || true;
 }
 
@@ -399,8 +467,9 @@ function updateStale() {
 }
 
 // Save (Ctrl+S / Cmd+S in the editor; there is no button): the text goes into the project's working tree on disk (no commit, no branch);
-// when the file changed on disk since it was loaded, the edits are merged into it (the editor
-// then shows the merged text); refused (409) only where they overlap the change on disk.
+// when the file changed on disk since it was loaded, the edits are merged into it by paragraph
+// (the editor then shows the merged text). A paragraph changed on both sides keeps the disk's
+// text on disk and the editor's in the editor, unsaved and marked; everything else is written.
 async function save() {
   const path = S.current, entry = path && S.docs.get(path);
   if (!entry || !entry.dirty) { if (entry) say('No unsaved changes'); return; }
@@ -408,18 +477,29 @@ async function save() {
   entry.saving = true;
   try {
     const out = await api(`/api/p/${S.project}/file`, { path, text, base_sha: entry.sha, base: entry.saved });
-    if (out.text !== text) {   // merged with a change on disk: the editor shows it, with what was typed since the save began
+    const conflicts = out.conflicts || [], editor = conflicts.length ? out.editor : out.text;
+    // based: the editor's text is now an edit of the text written. Else it still is an edit of
+    // the old base, which is kept, and the next /live poll merges it onto the disk (syncFromDisk)
+    let based = true;
+    markConflicts(entry, path, []);
+    if (editor !== text) {   // merged with a change on disk: the editor shows it, with what was typed since the save began
       const now = entry.doc.getValue();
-      const shown = now === text ? out : await api(`/api/p/${S.project}/file`, { path, text: now, base: text, merge: true });
-      if (shown.text != null && entry.doc.getValue() === now) replaceText(entry.doc, shown.text);
-      else say(`${path}: saved merged with a change on disk; reload the page to see it`, true);
+      if (now === text) replaceText(entry.doc, editor);
+      else if (conflicts.length) based = false;
+      else {
+        const shown = await api(`/api/p/${S.project}/file`, { path, text: now, base: text, merge: true });
+        if (entry.doc.getValue() === now && !(shown.conflicts || []).length) replaceText(entry.doc, shown.text);
+        else based = false;
+      }
     }
-    entry.sha = out.sha; entry.saved = out.text; entry.dirty = entry.doc.getValue() !== out.text; entry.saving = false;
+    if (based) { entry.sha = out.sha; entry.saved = out.text; }
+    entry.dirty = entry.doc.getValue() !== entry.saved; entry.saving = false;
     S.repo = out.repo;
     if (diffDesk) diffDesk.update();   // diff gutter
     updateStale();
     if (groundingMarks) groundingMarks.load(S.project).catch((e) => say(e.message, true));   // the saved text's places now, not at the next poll
     say(out.changed ? `Saved ${path} to the working tree (not committed)` : 'Nothing changed');
+    if (based) markConflicts(entry, path, conflicts);   // after the line above: its notice stays
     refreshPlanCheck();               // plan markers: every save
     await refreshReview();
   } catch (e) {
@@ -2347,11 +2427,9 @@ async function boot() {
   layout = new Layout($('panes'), {
     change: ({ shown }) => {
       placeDetail();
-      if (shown.includes('editor')) cm.refresh();
       if (shown.includes('files')) drawFiles();
       window.reviewDesk.selComment.place();   // the selection icons go with their pane when it is hidden
     },
-    resized: () => cm.refresh(),
   });
   placeDetail();
   wire();
