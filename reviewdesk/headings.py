@@ -13,6 +13,7 @@ ones.
 that compare equal when they name the same section.
 """
 import bisect
+import functools
 import re
 
 LEVELS = {"part": -1, "chapter": 0, "section": 1, "subsection": 2, "subsubsection": 3, "paragraph": 4}
@@ -105,7 +106,12 @@ def _skip_space(text, pos):
 
 def scan(text):
     """Events of one file in order: ("heading", line, level, starred, title, short)
-    and ("input", line, target)."""
+    and ("input", line, target).  Memoized by the text; every call gets its own list."""
+    return list(_scan(text))
+
+
+@functools.lru_cache(maxsize=512)
+def _scan(text):
     clean = strip_comments(text)
     starts = [0] + [m.end() for m in re.finditer("\n", clean)]
 
@@ -134,7 +140,7 @@ def scan(text):
     for match in _INPUT.finditer(clean):
         events.append((match.start(), ("input", line_of(match.start()), match.group(2).strip())))
     events.sort(key=lambda e: e[0])
-    return [e[1] for e in events]
+    return tuple(e[1] for e in events)
 
 
 class Index:

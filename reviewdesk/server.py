@@ -89,6 +89,8 @@ class App:
         self.plan_cache = {}
         self.sync_lock = threading.Lock()   # SyncTeX lookups: the last bundle's index and its gzipped lines
         self.sync_cache = None
+        self.sources = {}                        # latex_root -> Source, see source()
+        self.source_lock = threading.Lock()
         self.plan_sync_lock = threading.Lock()   # plan sync (plansync.py): per project, a run in this process and one more asked
         self.plan_sync_runs = {}
 
@@ -137,9 +139,16 @@ class App:
         if not self.config:
             return None
         try:
-            return source_mod.Source.at(self.config.project(project)["latex_root"])
+            root = self.config.project(project)["latex_root"]
         except config_mod.ConfigError:
             return None
+        with self.source_lock:   # two git processes per Source.at; only found repositories are kept
+            if root not in self.sources:
+                found = source_mod.Source.at(root)
+                if found is None:
+                    return None
+                self.sources[root] = found
+            return self.sources[root]
 
     def store(self, project):   # with the project's mention -> model table (store.models_of)
         return store.Store(self.data_dir, project, store.models_of(self.config, project))
