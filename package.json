@@ -1,0 +1,8 @@
+{
+  "name": "review-desk",
+  "private": true,
+  "description": "Build tools of the review desk's page: esbuild bundles static/js (reviewdesk/assets.py). Not needed to run the desk.",
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

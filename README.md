@@ -19,6 +19,9 @@ its own data in `var/`.
 - LuaLaTeX, only for warm builds and the two fast compile levels.
 - The Claude Code CLI (`claude`), only for `@claude` requests.
 - Node 18+ and `playwright-core`, only for the browser tests.
+- Node and `npm install` in the repository (esbuild, pinned in `package.json`),
+  optional: the server then sends the page as one bundled script and one
+  stylesheet, cached by the browser; without it, the files one by one.
 - The Claude skills (orchestrator, relay, academic-writing,
   academic-critique, citation-grounding, rigorous-math), only for the writing
   loop and citation grounding. They are part of plaude
