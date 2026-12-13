@@ -44,6 +44,7 @@ TIMES = {
     "tests.test_planmarks": (0.0, 0.1),
     "tests.test_plannode": (3.1, 4.2),
     "tests.test_plansync": (0.2, 0.2),
+    "tests.test_render": (0.0, 0.0),
     "tests.test_repo": (5.2, 5.3),
     "tests.test_scancache": (0.1, 0.0),
     "tests.test_server": (3.8, 6.2),
@@ -51,6 +52,7 @@ TIMES = {
     "tests.test_store": (0.6, 1.4),
     "tests.test_synctex": (0.0, 0.0),
     "tests.test_texfork": (0.0, 80.0),
+    "tests.test_ui": (1.5, 1.5),
 }
 
 

@@ -27,6 +27,7 @@ from . import linemarks   # exact line positions: the PDF change bars
 from . import diffmarks   # exact word positions: the diff underline
 from . import synctex as synctex_mod   # the SyncTeX lookups the page asks for
 from . import agent as agent_mod   # the Goal tab's requests name the desk's command
+from . import render, assets as assets_mod   # the comments pane rendered here (htmx); the page's bundled assets
 
 # The Goal tab's requests to Claude (a Claude chat on the plan node, store.ask_loop): fixed texts
 ANGLES_REQUEST = """Propose angles for plan node {node}; do not write the paragraph, and change no source file. Its goal \
@@ -50,6 +51,7 @@ report (when it waits for an angle choice, say so: the angles to choose from are
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 MAX_BODY = 4 * 1024 * 1024
+GZIP_MIN = 1024   # HTML and JSON bodies larger than this go gzipped to a client that accepts it
 CHUNK = 256 * 1024
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
        "img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; "
@@ -93,6 +95,24 @@ class App:
         self.source_lock = threading.Lock()
         self.plan_sync_lock = threading.Lock()   # plan sync (plansync.py): per project, a run in this process and one more asked
         self.plan_sync_runs = {}
+        self.assets = assets_mod.Assets()        # the page's assets (assets.py): one by one until make_server bundles them
+        self.labels_lock = threading.Lock()      # anchor labels (labels): the plan's titles and the hitl items, by their source
+        self.labels_cache = {}
+
+    def labels(self, project, directory, manifest):
+        """What the comments pane's anchor labels need: plan node id -> title (the live plan,
+        App.plan) and the bundle's hitl items. -> (titles, items)"""
+        data = self.plan(project, directory, manifest)
+        with self.labels_lock:
+            cached = self.labels_cache.get(project)
+            if cached and cached[0] is data and cached[1] == directory:
+                return cached[2], cached[3]
+        nodes = json.loads(data.decode("utf-8")).get("nodes") or {}
+        titles = {i: n.get("title") or i for i, n in nodes.items()}
+        items = util.read_json(os.path.join(directory, "hitl.json"), default={"items": []}).get("items") or []
+        with self.labels_lock:
+            self.labels_cache[project] = (data, directory, titles, items)
+        return titles, items
 
     def plan_sync_soon(self, project):
         """A plan sync of the project in a thread, when its config turns them on (plansync.auto): after a
@@ -353,12 +373,39 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         headers = {"Cache-Control": "no-store"}
         headers.update(extra or {})
-        self._headers(status, "application/json; charset=utf-8", len(body), headers)
+        self.send_body(body, "application/json; charset=utf-8", status, headers)
+
+    def gzip_ok(self):
+        return any(part.split(";")[0].strip() == "gzip" for part in self.headers.get("Accept-Encoding", "").split(","))
+
+    def send_body(self, body, ctype, status=200, headers=None):
+        """A response body, gzipped when larger than GZIP_MIN and the client accepts gzip.
+        With an ETag header and a matching If-None-Match: 304, no body."""
+        headers = dict(headers or {})
+        etag = headers.get("ETag")
+        if etag:
+            headers["Vary"] = "Accept-Encoding"
+            if status == 200 and etag in [t.strip() for t in self.headers.get("If-None-Match", "").split(",")]:
+                return self._headers(304, ctype, 0, headers)
+        if len(body) > GZIP_MIN and self.gzip_ok():
+            body = gzip.compress(body, 6)
+            headers["Content-Encoding"] = "gzip"
+            headers["Vary"] = "Accept-Encoding"
+        self._headers(status, ctype, len(body), headers)
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def send_html(self, text, status=200, etag=None, extra=None):
+        """An HTML page or fragment (never cached: an ETag revalidates it, see send_body)."""
+        headers = {"Cache-Control": "no-store"}
+        if etag:
+            headers["ETag"] = etag
+        headers.update(extra or {})
+        self.send_body(text.encode("utf-8"), "text/html; charset=utf-8", status, headers)
+
     def send_file(self, path, ctype=None, extra=None):
-        """Stream a file in chunks, honouring a single Range; never reads it whole."""
+        """Stream a file in chunks, honouring a single Range; a JSON or HTML file up to MAX_BODY
+        goes whole instead, gzipped when the client takes it (send_body)."""
         try:
             size = os.path.getsize(path)
             handle = open(path, "rb")
@@ -368,6 +415,9 @@ class Handler(BaseHTTPRequestHandler):
             ctype = ctype or mimetypes.guess_type(path)[0] or "application/octet-stream"
             if ctype.startswith("text/") or ctype == "application/json":
                 ctype += "; charset=utf-8"
+            if ctype.startswith(("application/json", "text/html")) and size <= MAX_BODY and \
+                    not (extra or {}).get("Content-Encoding") and not self.headers.get("Range"):
+                return self.send_body(handle.read(), ctype, headers=extra)   # gzipped when larger than GZIP_MIN
             start, end, status = 0, size - 1, 200
             headers = {"Accept-Ranges": "bytes"}
             headers.update(extra or {})
@@ -394,6 +444,19 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(block)
                 left -= len(block)
+
+    def read_form(self):
+        """An htmx post (application/x-www-form-urlencoded) -> {name: last value}"""
+        if "application/x-www-form-urlencoded" not in self.headers.get("Content-Type", ""):
+            raise HttpError(415, "send a form")
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise HttpError(400, "bad Content-Length")
+        if length > MAX_BODY:
+            raise HttpError(413, "request too large")
+        pairs = urllib.parse.parse_qsl(self.rfile.read(length).decode("utf-8", errors="replace"), keep_blank_values=True)
+        return dict(pairs)
 
     def read_json(self):
         if "application/json" not in self.headers.get("Content-Type", ""):
@@ -468,9 +531,11 @@ class Handler(BaseHTTPRequestHandler):
         get = self.command in ("GET", "HEAD")
         post = self.command == "POST"
         if get and not parts:
-            return self.send_file(os.path.join(STATIC, "index.html"), extra={"Cache-Control": "no-cache"})
+            return self.index(query)
         if get and parts[0] == "static":
             return self.static(parts[1:])
+        if get and parts[0] == "assets" and len(parts) == 2:
+            return self.asset(parts[1])
         if parts[:2] == ["api", "session"] and len(parts) == 2:
             return self.session()
         if parts[:1] != ["api"]:
@@ -525,11 +590,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"version": 1, "labels": []})
                 return self.send_file(path, "application/json", {"Cache-Control": "no-cache"})
             if get and what == "plan" and not rest:   # the plan on disk now (App.plan)
-                data = self.app.plan(project, directory, manifest)
-                self._headers(200, "application/json; charset=utf-8", len(data), {"Cache-Control": "no-store"})
-                if self.command != "HEAD":
-                    self.wfile.write(data)
-                return None
+                return self.send_body(self.app.plan(project, directory, manifest), "application/json; charset=utf-8",
+                                      headers={"Cache-Control": "no-store"})
             if get and what == "hitl" and not rest:
                 return self.send_file(os.path.join(directory, what + ".json"), "application/json",
                                       {"Cache-Control": "no-cache"})
@@ -583,6 +645,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.pdf_words(directory, manifest)
             if what == "comments":
                 return self.comments(project, directory, manifest, rest, user)
+            if what == "ui" and rest:   # the comments pane as HTML (render.py), for htmx
+                return self.ui(project, directory, manifest, rest, query, user)
             if what == "angles":
                 return self.angles(project, rest, user)
             if post and what == "goal" and len(rest) in (1, 2):   # the Goal tab of a plan node
@@ -609,8 +673,209 @@ class Handler(BaseHTTPRequestHandler):
         path = os.path.join(STATIC, *rest)
         if not os.path.isfile(path):
             raise HttpError(404, "not found")
-        cache = "public, max-age=604800" if rest[0] == "vendor" else "no-cache"
-        return self.send_file(path, extra={"Cache-Control": cache})
+        if rest[0] == "vendor":
+            return self.send_file(path, extra={"Cache-Control": "public, max-age=604800"})
+        # the page's own files (served one by one without a bundle): revalidated, a 304 when unchanged
+        st = os.stat(path)
+        etag = '"{:x}-{:x}"'.format(st.st_mtime_ns, st.st_size)
+        if self.headers.get("If-None-Match") == etag:
+            return self._headers(304, mimetypes.guess_type(path)[0] or "application/octet-stream", 0,
+                                 {"ETag": etag, "Cache-Control": "no-cache"})
+        return self.send_file(path, extra={"Cache-Control": "no-cache", "ETag": etag})
+
+    def asset(self, name):
+        """A bundled asset (assets.py): its name holds its content's hash, so it never changes."""
+        path = self.app.assets.path(name)
+        if not path:
+            raise HttpError(404, "not found")
+        ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        headers = {"Cache-Control": "public, max-age=31536000, immutable", "Vary": "Accept-Encoding"}
+        if self.gzip_ok() and os.path.isfile(path + ".gz"):
+            headers["Content-Encoding"] = "gzip"
+            return self.send_file(path + ".gz", ctype, headers)
+        return self.send_file(path, ctype, headers)
+
+    def index(self, query):
+        """The page, with the comments list and the selected thread (?thread=) rendered in
+        it for the project of ?project=, else the cookie rd_project, else the first one."""
+        user = self.app.auth.identify(self.headers.get("Cookie"))
+        poll = poll_ms(query)
+        projects = [m["project"] for m in bundle.list_projects(self.app.data_dir)]
+        cookie = re.search(r"(?:^|;\s*)rd_project=([^;]+)", self.headers.get("Cookie", ""))
+        wanted = (query.get("project") or [None])[0] or (urllib.parse.unquote(cookie.group(1)) if cookie else None)
+        project = wanted if wanted in projects else (projects[0] if projects else None)
+        sel = (query.get("thread") or [""])[0]
+        comments = '<div id="comments-list" data-project=""></div>'
+        detail = render.placeholder()
+        if user and project:
+            directory, manifest = self.app.bundle(project)
+            ctx = self.ui_ctx(project, directory, manifest, user, poll)
+            threads = self.comment_threads(project, directory, manifest, user)
+            comments = render.comments_list(threads, ctx, "", True, sel)[0]
+            thread = next((t for t in threads if t["id"] == sel), None)
+            if thread:
+                detail = render.thread_detail(thread, ctx, self.steps(project, thread))
+            else:
+                sel = ""
+        with open(os.path.join(STATIC, "index.html"), encoding="utf-8") as handle:
+            page = handle.read()
+        for key, value in (("assets:head", self.app.assets.head()), ("assets:body", self.app.assets.body()),
+                           ("ui:comments", comments), ("ui:detail", detail), ("ui:sel", render.esc(sel)),
+                           ("ui:poll", str(poll))):
+            page = page.replace("<!--{}-->".format(key), value)
+        etag = '"{}"'.format(repo.blob_sha(page.encode("utf-8"))[:20])
+        return self.send_html(page, etag=etag, extra={"Cache-Control": "private, no-cache"})
+
+    # ---- the comments pane, rendered here (render.py) and swapped in by htmx ----------
+    def ui_ctx(self, project, directory, manifest, user, poll):
+        """What the fragments need besides the threads (render.Ctx)."""
+        titles, items = self.app.labels(project, directory, manifest)
+        return render.Ctx(project, user.name, titles, items, manifest["bundle_id"],
+                          self.app.store(project).default_model(user.name), poll)
+
+    def steps(self, project, thread):
+        """A working request's last steps (store.activity), for its Details."""
+        if (thread.get("request") or {}).get("state") != "working":
+            return None
+        return self.app.store(project).activity(thread["id"])
+
+    def ui(self, project, directory, manifest, rest, query, user):
+        """GET ui/comments: the comments list (render.comments_list; its ETag: a 304 when
+        unchanged); ui/thread/ID: a thread's detail; ui/thread/ID/view: its messages and
+        request chip (polled while a request is pending); ui/compose?anchor=JSON[&ask=1]: a
+        new comment's composer. POST (forms): ui/comments (a new comment, or a draft posted),
+        ui/drafts (what is typed in a composer, kept as a draft), ui/thread/ID/ reply, status,
+        delete, stop, discard. A post answers with the fragments to swap, out of band: the
+        list, and the detail when it shows the thread acted on (the form field sel), with
+        HX-Trigger events for the page's own code (main.js)."""
+        post = self.command == "POST"
+        params = {k: v[-1] for k, v in query.items()}
+        if post:
+            params.update(self.read_form())
+        ctx = self.ui_ctx(project, directory, manifest, user, poll_ms({"poll": [params.get("poll", "")]}))
+        sel = params.get("sel") or ""
+        open_only, q = params.get("open") == "1", params.get("q", "")
+        if not post:
+            if rest == ["compose"]:
+                try:
+                    target = json.loads(params.get("anchor") or "")
+                except ValueError:
+                    raise HttpError(400, "anchor must be JSON")
+                if not isinstance(target, dict) or target.get("type") != "source":
+                    raise HttpError(400, "a new comment's composer is for source text")
+                return self.send_html(render.new_comment(ctx, target, params.get("ask") == "1"))
+            threads = self.comment_threads(project, directory, manifest, user)
+            by_id = {t["id"]: t for t in threads}
+            if rest == ["comments"]:
+                text, etag = render.comments_list(threads, ctx, q, open_only, sel)
+                return self.send_html(text, etag=etag)
+            if len(rest) == 2 and rest[0] == "thread":
+                thread = by_id.get(rest[1])
+                return self.send_html(render.thread_detail(thread, ctx, thread and self.steps(project, thread)))
+            if len(rest) == 3 and rest[0] == "thread" and rest[2] == "view":
+                thread = by_id.get(rest[1])
+                if thread is None:
+                    return self.send_html(render.thread_detail(None, ctx), extra={"HX-Retarget": "#detail", "HX-Reswap": "innerHTML"})
+                text, etag = render.thread_view(thread, ctx, self.steps(project, thread))
+                return self.send_html(text, etag=etag)
+            raise HttpError(404, "not found")
+        st = self.app.store(project)
+        events, show = {}, None   # show: the thread whose detail goes out with the list
+        if rest in (["comments"], ["drafts"]):
+            return self.ui_compose(project, directory, manifest, rest[0], params, user, ctx, q, open_only, st)
+        if len(rest) != 3 or rest[0] != "thread":
+            raise HttpError(404, "not found")
+        tid, action = rest[1], rest[2]
+        try:
+            if action == "reply":
+                st.reply(tid, user.name, params.get("text"))
+                events["desk-reply-sent"] = {"thread": tid}
+                show = tid
+            elif action == "status":
+                st.set_status(tid, user.name, params.get("status"))
+                events["desk-say"] = {"text": "Comment resolved" if params.get("status") == "resolved" else "Comment reopened"}
+                if params.get("status") == "resolved":
+                    events["desk-reply-sent"] = {"thread": tid}   # a resolved thread keeps no reply draft
+            elif action == "delete":
+                if params.get("all") == "1":
+                    st.delete_thread(tid, user.name)
+                    events["desk-say"] = {"text": "Comment deleted"}
+                else:
+                    was = st.thread(tid)
+                    answered = store.answers_to(was, params.get("message") or "")
+                    st.delete_message(tid, user.name, params.get("message") or "")
+                    events["desk-say"] = {"text": "Message and Claude's answer deleted" if answered else "Message deleted"}
+            elif action == "stop":
+                working = (st.requests().get(tid) or {}).get("state") == "working"
+                st.stop(tid, user.name)   # out of the queue first: the session ends as stopped
+                agent_mod.stop(project, tid)   # its running session, if any: the process group killed
+                events["desk-say"] = {"text": "Claude stopped" if working else "Request cancelled"}
+            elif action == "discard":
+                st.discard_draft(tid, user.name)
+                events["desk-say"] = {"text": "Draft deleted"}
+                if sel == tid:
+                    events["desk-select"] = {"id": None}
+            else:
+                raise HttpError(404, "not found")
+        except store.NotYours as error:
+            raise HttpError(403, str(error))
+        except (store.Busy, store.NothingPending) as error:
+            raise HttpError(409, str(error))
+        if action != "discard" and sel == tid:
+            show = tid
+        return self.ui_answer(project, directory, manifest, user, ctx, q, open_only, sel, show, events)
+
+    def ui_answer(self, project, directory, manifest, user, ctx, q, open_only, sel, show, events, extra=""):
+        """A post's answer: the list and (show) a thread's detail, out of band; `extra` HTML."""
+        threads = self.comment_threads(project, directory, manifest, user)
+        parts = [render.comments_list(threads, ctx, q, open_only, show or sel, oob=True)[0], extra]
+        if show:
+            thread = next((t for t in threads if t["id"] == show), None)
+            parts.append(render.detail_oob(render.thread_detail(thread, ctx, thread and self.steps(project, thread))))
+        elif "desk-select" in events and events["desk-select"]["id"] is None:
+            parts.append(render.detail_oob(render.placeholder()))
+        headers = {"HX-Trigger": json.dumps(events)} if events else None
+        return self.send_html("".join(parts), extra=headers)
+
+    def ui_compose(self, project, directory, manifest, what, params, user, ctx, q, open_only, st):
+        """POST ui/comments: post the composer's text, a new comment on its anchor, or its
+        draft (submit_draft) when it has one; POST ui/drafts: keep the text as a draft (made,
+        changed, or deleted when the box is left empty)."""
+        draft_id, text, ask = params.get("draft") or "", params.get("text") or "", params.get("ask") == "1"
+        try:
+            target = json.loads(params.get("anchor") or "{}")
+        except ValueError:
+            raise HttpError(400, "anchor must be JSON")
+        events = {}
+        try:
+            if what == "comments":
+                if draft_id:
+                    thread = st.submit_draft(draft_id, user.name, text)
+                else:
+                    if isinstance(target, dict) and target.get("type") == "source":
+                        target = self.source_anchor(project, directory, manifest, target)
+                    thread = st.add_thread(user.name, target, text, claude_chat=ask)
+                events["desk-select"] = {"id": thread["id"]}
+                events["desk-say"] = {"text": "Asked Claude" if thread.get("claude_chat") else "Comment added"}
+                return self.ui_answer(project, directory, manifest, user, ctx, q, open_only, thread["id"], thread["id"], events)
+            if draft_id and not text.strip():
+                st.discard_draft(draft_id, user.name)
+                draft_id = ""
+            elif draft_id:
+                st.edit_draft(draft_id, user.name, text)
+            elif text.strip():
+                if isinstance(target, dict) and target.get("type") == "source":
+                    target = self.source_anchor(project, directory, manifest, target)
+                draft_id = st.add_draft(user.name, target, text, claude_chat=ask)["id"]
+                events["desk-draft"] = {"id": draft_id}
+            else:
+                return self.send_html("", status=204)
+        except store.NotYours as error:
+            raise HttpError(403, str(error))
+        except store.NoDraft:   # posted or deleted already (a late save): nothing to keep
+            return self.send_html("", status=204)
+        return self.ui_answer(project, directory, manifest, user, ctx, q, open_only, draft_id or params.get("sel") or "",
+                              None, events, render.draft_box(ctx, draft_id, oob=True))
 
     def session(self):
         auth = self.app.auth
@@ -948,36 +1213,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "POST" and len(rest) == 2 and rest[1] == "activity":
             return self.send_json(st.activity(rest[0]))   # a working request's last steps: its Details
         if self.command != "POST":
-            threads =[t for t in st.threads() if t["status"] != "removed"]   # gone with their text
-            threads += st.drafts(user.name)   # drafts: their author's only
-            texts = {}
-            for thread in threads:
-                target = thread["anchor"]
-                if target["type"] == "pdf":   # an older comment on a PDF spot: shown at its spot, no source place
-                    target.pop("src", None)
-                if target["type"] == "source":
-                    name = target["file"]
-                    if name not in texts:
-                        try:
-                            texts[name] = self.app.file_text(project, manifest, directory, name)[0]
-                        except HttpError:
-                            texts[name] = None
-                    if texts[name] is not None:   # (a file not among the sources: no place, nothing removed)
-                        thread["at"] = st.place(thread, texts[name])
-            threads = [t for t in threads if t["status"] != "removed"]
-            # a source comment's exact place in the PDF: the build's mark at its start, when
-            # its anchor is still the range of the text that build compiled (commentmarks.py);
-            # builds mark no drafts
-            pins = commentmarks.load(os.path.join(directory, "commentmarks.json"))
-            for thread in threads:
-                mark = thread["status"] != "draft" and commentmarks.mark_for(pins, thread)
-                if mark:
-                    thread["mark"] = mark
-            requests = st.requests()
-            for thread in threads:
-                if thread["id"] in requests:
-                    thread["request"] = requests[thread["id"]]
-            return self.send_json(threads)
+            return self.send_json(self.comment_threads(project, directory, manifest, user, st))
         body = self.read_json()
         if not rest or rest == ["drafts"]:   # a new comment, or a new draft (store.add_draft)
             target = body.get("anchor")
@@ -1019,6 +1255,42 @@ class Handler(BaseHTTPRequestHandler):
             agent_mod.stop(project, rest[0])   # its running session, if any: the process group killed
             return self.send_json(thread)
         raise HttpError(404, "not found")
+
+    def comment_threads(self, project, directory, manifest, user, st=None):
+        """The threads as the page shows them: not removed ones, one's own drafts; a source
+        comment's place in the file on disk now (`at`), its build's mark in the PDF (`mark`),
+        a pending request (`request`)."""
+        st = st or self.app.store(project)
+        threads = [t for t in st.threads() if t["status"] != "removed"]   # gone with their text
+        threads += st.drafts(user.name)   # drafts: their author's only
+        texts = {}
+        for thread in threads:
+            target = thread["anchor"]
+            if target["type"] == "pdf":   # an older comment on a PDF spot: shown at its spot, no source place
+                target.pop("src", None)
+            if target["type"] == "source":
+                name = target["file"]
+                if name not in texts:
+                    try:
+                        texts[name] = self.app.file_text(project, manifest, directory, name)[0]
+                    except HttpError:
+                        texts[name] = None
+                if texts[name] is not None:   # (a file not among the sources: no place, nothing removed)
+                    thread["at"] = st.place(thread, texts[name])
+        threads = [t for t in threads if t["status"] != "removed"]
+        # a source comment's exact place in the PDF: the build's mark at its start, when
+        # its anchor is still the range of the text that build compiled (commentmarks.py);
+        # builds mark no drafts
+        pins = commentmarks.load(os.path.join(directory, "commentmarks.json"))
+        for thread in threads:
+            mark = thread["status"] != "draft" and commentmarks.mark_for(pins, thread)
+            if mark:
+                thread["mark"] = mark
+        requests = st.requests()
+        for thread in threads:
+            if thread["id"] in requests:
+                thread["request"] = requests[thread["id"]]
+        return threads
 
     def pdf_words(self, directory, manifest):
         """The source range of a selection in the PDF (commentmarks.Words.select): body
@@ -1279,17 +1551,30 @@ class Handler(BaseHTTPRequestHandler):
                                     args=json.dumps(args, ensure_ascii=False))
 
 
-def make_server(data_dir, port, quiet=False, secure_cookies=False, config=None):
+def poll_ms(query):
+    """The page's poll interval in ms: its ?poll= (the browser tests), else 4000."""
+    try:
+        value = int((query.get("poll") or [""])[0])
+    except ValueError:
+        return 4000
+    return value if 50 <= value <= 600000 else 4000
+
+
+def make_server(data_dir, port, quiet=False, secure_cookies=False, config=None, bundle_assets=False):
     """An HTTP server bound to 127.0.0.1 (always), not yet serving. `config`
-    (a config.Config) is needed only for the Compile button."""
-    handler = type("BoundHandler", (Handler,), {"app": App(data_dir, secure_cookies, config), "quiet": quiet})
+    (a config.Config) is needed only for the Compile button. bundle_assets: the page's
+    assets bundled (assets.build), else served one by one."""
+    app = App(data_dir, secure_cookies, config)
+    if bundle_assets:
+        app.assets = assets_mod.build()
+    handler = type("BoundHandler", (Handler,), {"app": app, "quiet": quiet})
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     server.daemon_threads = True
     return server
 
 
 def serve(data_dir, port, quiet=False, secure_cookies=False, config=None):
-    server = make_server(data_dir, port, quiet=quiet, secure_cookies=secure_cookies, config=config)
+    server = make_server(data_dir, port, quiet=quiet, secure_cookies=secure_cookies, config=config, bundle_assets=True)
     server.RequestHandlerClass.app.builds.warm_all()   # the warm LuaLaTeX servers of the first builds
     print("review desk on http://127.0.0.1:{}/  (data: {})".format(server.server_address[1], data_dir), flush=True)
     try:

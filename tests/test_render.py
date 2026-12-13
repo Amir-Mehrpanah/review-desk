@@ -1,0 +1,184 @@
+import datetime
+import json
+import re
+import unittest
+
+from reviewdesk import render
+
+
+def thread(tid, text, author="Ann Lee", status="open", anchor=None, **extra):
+    t = {"id": tid, "status": status, "author": author, "created": "2026-12-01T10:00:00Z",
+         "updated": extra.pop("updated", "2026-12-01T10:00:00Z"),
+         "anchor": anchor or {"type": "plan", "node": "01-intro"},
+         "messages": [{"id": "m-" + tid, "author": author, "time": "2026-12-01T10:00:00Z", "text": text}]}
+    t.update(extra)
+    return t
+
+
+def ctx(**kw):
+    return render.Ctx("demo", kw.pop("user", "Ann Lee"), {"01-intro": "Intro"},
+                      [{"id": "h1", "text": "Keep the formula?", "plain": True}], "b1", None, kw.pop("poll", 4000))
+
+
+def threads_json(html):
+    found = re.search(r'<script type="application/json" id="threads-json"[^>]*>(.*?)</script>', html, re.S)
+    return json.loads(found.group(1))
+
+
+class ListTest(unittest.TestCase):
+    def test_rows_are_the_listed_threads_newest_first_and_carry_all_threads_as_json(self):
+        ts = [thread("c-1", "first", updated="2026-12-01T10:00:00Z"),
+              thread("c-2", "second", updated="2026-12-02T10:00:00Z"),
+              thread("c-3", "closed", status="resolved")]
+        html, etag = render.comments_list(ts, ctx())
+        self.assertEqual(re.findall(r'data-id="(c-\d)"', html), ["c-2", "c-1"])   # open only, newest first
+        self.assertEqual([t["id"] for t in threads_json(html)], ["c-1", "c-2", "c-3"])   # all, for the marks and pins
+        html_all = render.comments_list(ts, ctx(), open_only=False)[0]
+        self.assertEqual(re.findall(r'data-id="(c-\d)"', html_all), ["c-2", "c-1", "c-3"])
+        self.assertIn('class="chip ok">resolved', html_all)
+        self.assertIn('row-reopen', html_all)
+        self.assertEqual(re.findall(r'data-id="(c-\d)"', render.comments_list(ts, ctx(), q="SECOND")[0]), ["c-2"])
+        self.assertIn("No open comments.", render.comments_list([], ctx())[0])
+
+    def test_text_is_escaped_and_the_json_cannot_end_its_script(self):
+        evil = '</script><script>alert(1)</script> & "quotes"'
+        html = render.comments_list([thread("c-1", evil, author='<b>x</b>')], ctx(user="<b>x</b>"))[0]
+        self.assertNotIn("<script>alert", html)
+        self.assertEqual(html.count("</script>"), 1)
+        self.assertIn("&lt;/script&gt;&lt;script&gt;alert(1)", html)
+        self.assertEqual(threads_json(html)[0]["messages"][0]["text"], evil)
+
+    def test_the_etag_follows_the_content_and_is_the_same_out_of_band(self):
+        ts = [thread("c-1", "a")]
+        html, etag = render.comments_list(ts, ctx())
+        self.assertEqual(render.comments_list(ts, ctx())[1], etag)
+        oob, oob_etag = render.comments_list(ts, ctx(), oob=True)
+        self.assertEqual(oob_etag, etag)
+        self.assertIn('hx-swap-oob="true"', oob)
+        self.assertNotIn("hx-swap-oob", html)
+        self.assertIn('data-etag="{}"'.format(etag.strip('"')), html)
+        self.assertNotEqual(render.comments_list([thread("c-1", "b")], ctx())[1], etag)
+        self.assertNotEqual(render.comments_list(ts, ctx(), selected="c-1")[1], etag)
+
+    def test_the_list_polls_faster_while_a_request_is_pending(self):
+        idle = render.comments_list([thread("c-1", "a")], ctx(poll=1000))[0]
+        busy = render.comments_list([thread("c-1", "a", request={"state": "queued", "time": "2026-12-01T10:00:00Z"})],
+                                    ctx(poll=1000))[0]
+        self.assertIn('hx-trigger="every 5000ms, desk-refresh"', idle)
+        self.assertIn('hx-trigger="every 1000ms, desk-refresh"', busy)
+        self.assertIn('class="chip request queued"', busy)
+
+    def test_row_actions_resolve_and_delete_post_with_htmx_and_a_draft_has_delete_only(self):
+        mine, theirs = thread("c-1", "mine"), thread("c-2", "theirs", author="Bob")
+        draft = thread("c-3", "half", status="draft")
+        html = render.comments_list([mine, theirs, draft], ctx())[0]
+        row = lambda tid: re.search(r'<div class="row thread-row[^"]*" data-id="{}">.*?</span></div>'.format(tid), html, re.S).group(0)
+        self.assertIn('hx-post="/api/p/demo/ui/thread/c-1/status"', row("c-1"))
+        self.assertIn('hx-disabled-elt="this"', row("c-1"))
+        self.assertIn("&quot;status&quot;:&quot;resolved&quot;", row("c-1"))
+        self.assertIn('ui/thread/c-1/delete', row("c-1"))
+        self.assertNotIn("row-delete", row("c-2"))                      # not all of its messages are mine
+        self.assertNotIn("row-resolve", row("c-3"))
+        self.assertIn('ui/thread/c-3/discard', row("c-3"))
+        self.assertIn('class="chip draft"', row("c-3"))
+
+    def test_anchor_labels(self):
+        c = ctx()
+        self.assertEqual(render.anchor_label({"type": "source", "file": "a.tex", "line": 3, "end_line": 5}, c), "a.tex:3-5")
+        self.assertEqual(render.anchor_label({"type": "source", "file": "a.tex", "line": 3, "end_line": 3}, c), "a.tex:3")
+        self.assertEqual(render.anchor_label({"type": "plan", "node": "01-intro"}, c), "Plan: Intro")
+        self.assertEqual(render.anchor_label({"type": "plan", "node": "zz"}, c), "Plan: zz")
+        self.assertEqual(render.anchor_label({"type": "hitl", "item": "h1"}, c), "To decide Keep the formula?")
+        self.assertEqual(render.anchor_label({"type": "pdf", "page": 2}, c), "PDF p2")
+
+
+class DetailTest(unittest.TestCase):
+    def test_a_thread_has_its_reply_form_outside_the_polled_part(self):
+        t = thread("c-1", "a question", anchor={"type": "source", "file": "a.tex", "line": 2, "end_line": 2, "quote": "q"})
+        html = render.thread_detail(t, ctx())
+        view = re.search(r'<div id="thread-view".*?</div></div></div>', html, re.S).group(0)
+        self.assertNotIn("<textarea", view)
+        self.assertIn('hx-trigger="desk-refresh"', view)                 # nothing pending: not polled
+        self.assertIn('name="text"', html)
+        self.assertIn('hx-post="/api/p/demo/ui/thread/c-1/reply"', html)
+        self.assertIn('hx-sync="this:drop"', html)
+        self.assertIn('data-reply-for="c-1"', html)
+        self.assertIn("<blockquote>q</blockquote>", html)
+        self.assertIn('data-status="open"', html)
+
+    def test_a_resolved_thread_has_no_reply_box_only_reopen(self):
+        t = thread("c-1", "done", status="resolved", status_by="Bob")
+        html = render.thread_detail(t, ctx())
+        self.assertNotIn("<textarea", html)
+        self.assertNotIn('type="submit"', html)
+        self.assertIn(">Reopen</button>", html)
+        self.assertIn("resolved by Bob", html)
+
+    def test_only_ones_own_messages_have_delete(self):
+        t = thread("c-1", "mine")
+        t["messages"].append({"id": "m-2", "author": "Bob", "time": "2026-12-01T11:00:00Z", "text": "theirs"})
+        t["messages"].append({"id": "m-3", "author": "Claude", "time": "2026-12-01T12:00:00Z", "text": "answer",
+                              "answers": ["m-c-1"], "model": "opus"})
+        html = render.thread_detail(t, ctx())
+        self.assertEqual(html.count('class="msg-delete"'), 1)
+        self.assertIn("Delete this message and Claude&#x27;s answer?", html)
+        self.assertIn("Claude · Opus", html)
+
+    def test_a_pending_request_is_polled_and_a_working_one_shows_its_steps(self):
+        queued = thread("c-1", "@claude?", request={"state": "queued", "time": "2026-12-01T10:00:00Z"})
+        html, etag = render.thread_view(queued, ctx(poll=700))
+        self.assertIn('hx-trigger="every 700ms, desk-refresh"', html)
+        self.assertIn("queued — waiting for Claude", html)
+        self.assertIn("Cancel this request?", html)
+        self.assertNotIn("request-details", html)
+        working = thread("c-1", "@claude?", request={"state": "working", "time": "2026-12-01T10:00:00Z", "note": "reading",
+                                                     "step": "Read a.tex", "step_time": "2026-12-01T10:01:00Z"})
+        steps = [{"time": "2026-12-01T10:00:30Z", "text": "List files"}, {"time": "2026-12-01T10:01:00Z", "text": "Read a.tex"},
+                 {"time": "soon", "text": "Odd"}, {"id": "x"}]
+        html = render.thread_view(working, ctx(), steps)[0]
+        self.assertIn("Claude is working…", html)
+        self.assertIn('<span class="request-step-text">Read a.tex</span>', html)
+        self.assertEqual(re.findall(r"<li>.*?<span>(.*?)</span></li>", html), ["Odd", "Read a.tex", "List files"])
+        self.assertEqual(html.count("<time "), 2)                         # no time it cannot read
+        self.assertIn("Stop Claude? Changes it already made stay.", html)
+        self.assertIn('id="stop-c-1"', html)
+        self.assertNotEqual(render.thread_view(working, ctx(), steps[:1])[1], render.thread_view(working, ctx(), steps)[1])
+
+    def test_a_gone_thread_and_a_draft(self):
+        self.assertIn("This comment is gone.", render.thread_detail(None, ctx()))
+        draft = thread("c-9", "half written", status="draft", claude_chat=True,
+                       anchor={"type": "source", "file": "a.tex", "line": 1, "end_line": 1, "quote": "x"})
+        html = render.thread_detail(draft, ctx())
+        self.assertIn('data-draft="c-9"', html)
+        self.assertIn(">half written</textarea>", html)
+        self.assertIn('name="draft" value="c-9"', html)
+        self.assertIn("Delete draft", html)
+        self.assertIn('<input type="hidden" name="ask" value="1">', html)
+        self.assertIn("Ask Claude", html)
+
+    def test_a_new_comment_composer_posts_its_anchor_and_keeps_drafts(self):
+        anchor = {"type": "source", "file": "a.tex", "line": 4, "end_line": 4, "quote": "<q>", "sha": "abc", "dirty": False}
+        html = render.new_comment(ctx(), anchor)
+        value = re.search(r'name="anchor" value="([^"]*)"', html).group(1)
+        self.assertEqual(json.loads(value.replace("&quot;", '"').replace("&lt;", "<").replace("&gt;", ">")), anchor)
+        self.assertIn('hx-post="/api/p/demo/ui/comments"', html)
+        self.assertIn('hx-post="/api/p/demo/ui/drafts"', html)
+        self.assertIn('hx-trigger="input changed delay:800ms, blur"', html)
+        self.assertIn('<span id="composer-draft"><input type="hidden" name="draft" value=""></span>', html)
+        self.assertIn("<h2>a.tex:4</h2>", html)
+        self.assertIn('hx-swap-oob="true"', render.draft_box(ctx(), "c-1", oob=True))
+
+
+class TimeTest(unittest.TestCase):
+    def test_ago_and_when(self):
+        now = datetime.datetime(2026, 12, 1, 11, 5, 30, tzinfo=datetime.timezone.utc)
+        self.assertEqual(render.ago("2026-12-01T11:05:18Z", now), "12 s ago")
+        self.assertEqual(render.ago("2026-12-01T11:02:00Z", now), "3 min ago")
+        self.assertEqual(render.ago("2026-12-01T10:00:00Z", now), "1 h 5 min ago")
+        self.assertEqual(render.ago("never", now), "")
+        self.assertRegex(render.when("2026-12-01T10:00:00Z"), r"^2026-12-0[12] \d\d:\d\d$")
+        self.assertEqual(render.when("soon"), "soon")
+
+
+if __name__ == "__main__":
+    unittest.main()

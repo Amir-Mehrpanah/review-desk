@@ -402,3 +402,28 @@ h2 .draft-icon { width: 14px; height: 14px; }
 .row-act.row-delete:hover { color: var(--err); }
 .thread-row { flex-wrap: wrap; }
 .row-confirm { flex: 1 0 100%; display: flex; gap: 6px; align-items: center; margin: 2px 0; }
+/* the comments pane, rendered on the server (render.py): a confirmation is a <details> whose summary
+   is the button (main.js wireComments: Esc and Cancel close it); its question pops up beside it */
+details.confirm > summary { list-style: none; cursor: pointer; }
+details.confirm > summary::-webkit-details-marker { display: none; }
+.thread-row, .msg { position: relative; }
+.row-del[open] > .row-confirm, .msg-del[open] > .msg-confirm {
+  position: absolute; right: 6px; top: calc(100% - 2px); z-index: 3; margin: 0; padding: 4px 8px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 5px; box-shadow: 0 2px 6px rgba(0, 0, 0, .15); }
+.msg-del { float: right; margin-left: auto; }
+.msg-del[open] > .msg-confirm { top: 1.8em; right: 0; }
+summary.msg-delete { display: inline-block; }
+.request-chip .stop-confirm { flex: 0 0 auto; margin-left: auto; }
+.request-chip .request-details + .stop-confirm { margin-left: 0; }
+.request-chip .stop-confirm > summary.request-stop { display: inline-block; margin-left: 0; }
+.request-chip .stop-confirm[open] { flex: 1 0 100%; }
+.request-chip .stop-confirm[open] > summary { display: none; }
+/* a server-rendered chip's Details: its steps shown instead of the one-line step while open (main.js openChip) */
+.request-chip[data-chip] .request-activity { display: none; }
+.request-chip[data-chip].open .request-activity { display: block; }
+.request-chip[data-chip].open .request-step { display: none; }
+button.htmx-request, form.htmx-request button { cursor: progress; }
+.request-chip summary.request-stop { border: 1px solid var(--err); border-radius: 4px; }
+.request-chip summary.request-stop:hover { background: var(--err); color: var(--panel); }
+/* a swap of the thread's polled part (htmx) keeps the panel's scroll as it is: no scroll anchoring */
+.detail { overflow-anchor: none; }

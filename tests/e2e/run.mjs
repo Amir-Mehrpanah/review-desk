@@ -102,6 +102,7 @@ const commentOnLine = async () => {
       sel: window.reviewDesk.cm.somethingSelected(), file: window.reviewDesk.S.current, active: document.activeElement.className }))));
   });
   await page.click('.sel-comment');
+  await composed();
 };
 // the settings panel (gear): open it, act on a control in it, close it with Esc
 const inSettings = async (fn) => {
@@ -121,6 +122,10 @@ const hlVisible = async () => {
 const tokenColor = (name) => page.evaluate((n) => { const p = document.createElement('span'); p.style.color = `var(${n})`;
   document.body.append(p); const c = getComputedStyle(p).color; p.remove(); return c; }, name);
 const cmtPopShown = () => page.evaluate(() => !document.getElementById('cmt-pop').hidden);
+// a new comment's composer (the server's, render.py new_comment) in the detail panel, its box focused
+const composed = () => page.waitForSelector('#detail form.new-comment textarea:focus', { timeout: 5000 }).catch(() => {});
+// what is shown of a confirmation (a <details>: render.py confirm), by its selector: none when it is closed
+const shownCount = (sel) => page.locator(`${sel}:visible`).count();
 // WCAG contrast of two CSS colours
 const contrast = (a, b) => {
   const lum = (c) => { const v = c.match(/\d+(\.\d+)?/g).slice(0, 3).map((x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; });
@@ -197,8 +202,9 @@ async function addComment(line, text) {
     cm.setSelection({ line: l - 1, ch: 0 }, { line: l - 1, ch: cm.getLine(l - 1).length }); }, line);
   await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 });
   await page.click('.sel-comment');
-  await page.fill('#detail textarea', text);
-  await page.click('#detail form.composer button[type=submit]');
+  await composed();
+  await page.fill('#detail form.new-comment textarea', text);
+  await page.click('#detail form.new-comment button[type=submit]');
   const t = await page.waitForFunction((x) => (window.reviewDesk.S.threads || []).find((t) => t.messages[0].text === x), text, { timeout: 10000 })
     .then((h) => h.jsonValue());
   await page.waitForSelector(`#detail .thread[data-thread="${t.id}"]`);
@@ -703,8 +709,9 @@ section('requests', 'a source comment with @claude: its request chip queued, cla
     cm.setSelection({ line: line - 1, ch: 0 }, { line: line - 1, ch: cm.getLine(line - 1).length }); }, plan.clickLine);
   await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
   await page.click('.sel-comment');
+  await composed();
   check('selection comment: Esc hides the icon; a click on it opens the composer on the selected lines and hides it',
-    escHidden && await page.evaluate(() => document.activeElement === document.querySelector('#detail textarea') &&
+    escHidden && await page.evaluate(() => document.activeElement === document.querySelector('#detail form.new-comment textarea') &&
       document.querySelector('.sel-comment').hidden));
   // hiding the pane that holds the selection takes the selection icons with it
   const iconsShown = () => page.evaluate(() => [...document.querySelectorAll('.sel-comment')].filter((b) => !b.hidden).length);
@@ -722,7 +729,8 @@ section('requests', 'a source comment with @claude: its request chip queued, cla
     cm.setSelection({ line: line - 1, ch: 0 }, { line: line - 1, ch: cm.getLine(line - 1).length }); }, plan.clickLine);
   await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
   await page.click('.sel-comment');
-  await page.fill('#detail textarea', 'Is this sentence needed here? @claude what does the plan say?');
+  await composed();
+  await page.fill('#detail form.new-comment textarea', 'Is this sentence needed here? @claude what does the plan say?');
   await page.click('#detail form.composer button[type=submit]');
   await page.waitForSelector('#detail .thread');
   check('source comment shows as a thread with the session author',
@@ -793,7 +801,7 @@ section('requests', 'a source comment with @claude: its request chip queued, cla
   // Details: the session's recent steps, newest first with their times, fetched while open; a new step
   // joins the list in place (the thread not redrawn, the scroll kept); Hide details closes it
   {
-    const chipSel = `#detail .thread[data-thread="${mine.id}"] > .request-chip`;
+    const chipSel = `#detail .thread[data-thread="${mine.id}"] .request-chip`;
     // the plan file put back above is read again first (a plan change redraws the panel, as it should)
     await page.waitForFunction((id) => !/e2e scroll check/.test((window.reviewDesk.S.plan.nodes[id] || {}).note || ''),
       plan.node, { timeout: 15000 }).catch(() => {});
@@ -812,7 +820,7 @@ section('requests', 'a source comment with @claude: its request chip queued, cla
     step('Check the citation');
     await page.waitForFunction((sel) => { const li = document.querySelector(`${sel} .request-activity li span`);
       return li && li.textContent === 'Check the citation'; }, chipSel, { timeout: 15000 }).catch(() => {});
-    const after = { list: await items(), top: await scrollOf(), stepLines: await page.locator(`${chipSel} .request-step`).count(),
+    const after = { list: await items(), top: await scrollOf(), stepLines: await shownCount(`${chipSel} .request-step`),
       kept: await page.evaluate(() => (document.querySelector('#detail .thread') || { dataset: {} }).dataset.e2eKept === '1') };
     // a scrolled Details list keeps the steps in view when a newer step comes on top (the redraw it causes)
     for (let i = 1; i <= 12; i++) step(`Filler step ${i}`);
@@ -832,35 +840,19 @@ section('requests', 'a source comment with @claude: its request chip queued, cla
       scrolled.scroll > 0 && later.scroll > scrolled.scroll && later.text === scrolled.text && Math.abs(later.at - scrolled.at) <= 1,
       JSON.stringify({ scrolled, later }));
     await page.click(`${chipSel} .request-details`);
-    const closed = { lists: await page.locator(`${chipSel} .request-activity`).count(),
+    const closed = { lists: await shownCount(`${chipSel} .request-activity`),
       expanded: await page.getAttribute(`${chipSel} .request-details`, 'aria-expanded').catch(() => null),
       label: await page.textContent(`${chipSel} .request-details`).catch(() => ''), step: await stepText() };
     await page.evaluate(() => { document.getElementById('detail').style.flex = ''; });
-    // a reply it cannot read (an older server answers the activity URL with the thread list) draws no time it cannot parse
-    const odd = await page.evaluate(async (id) => {
-      const real = window.fetch;
-      window.fetch = async (url, o) => String(url).endsWith(`/comments/${id}/activity`)
-        ? new Response(JSON.stringify([{ id: 'x', messages: [] }, { time: 'soon', text: 'Odd step' }, { time: 1796552718, text: 'Epoch step' }]),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }) : real(url, o);
-      try {
-        const sel = `#detail .thread[data-thread="${id}"] > .request-chip`;
-        document.querySelector(`${sel} .request-details`).click();
-        for (let i = 0; i < 100 && !document.querySelector(`${sel} .request-activity li`); i++) await new Promise((r) => setTimeout(r, 50));
-        const list = document.querySelector(`${sel} .request-activity`);
-        const out = { text: list ? list.textContent : '', items: list ? list.querySelectorAll('li').length : 0, times: list ? list.querySelectorAll('time').length : -1 };
-        document.querySelector(`${sel} .request-details`).click();
-        return out;
-      } finally { window.fetch = real; }
-    }, mine.id);
+    // (a step it cannot read, such as a time it cannot parse: the server draws no time for it, test_render.py)
     const want = ['Edit sections/related.tex', 'Search the related work', 'Reading chapters/x.tex', 'List the chapter files'];
     check('request chip: Details lists the session\'s steps newest first with their times; a new step joins the list without redrawing the thread (scroll kept); while open, the one-line step gives way to the list (its newest step in full); Hide details closes it and brings the line back',
       expanded === 'true' && JSON.stringify(opened.map((x) => x[0])) === JSON.stringify(want) && opened.every((x) => x[1]) &&
       JSON.stringify(after.list.map((x) => x[0])) === JSON.stringify(['Check the citation', ...want]) &&
       top > 0 && after.top === top && after.kept && after.stepLines === 0 &&
       closed.lists === 0 && closed.expanded === 'false' && closed.label === 'Details' && closed.step === 'Newest step' &&
-      !after.list.some((x) => /Invalid Date/.test(x[0])) &&
-      odd.items === 2 && odd.times === 0 && !/Invalid Date/.test(odd.text) && odd.text.includes('Odd step'),
-      JSON.stringify({ expanded, opened, top, after, closed, odd }));
+      !after.list.some((x) => /Invalid Date/.test(x[0])),
+      JSON.stringify({ expanded, opened, top, after, closed }));
   }
   // -- answer from the CLI as Claude while a reply is being typed: the page shows it with the box still
   // in use (no click, no focus change), its text, focus and caret kept --
@@ -979,14 +971,14 @@ section('marks', 'comment highlights, resolved glyphs and PDF pins, their popove
   await page.evaluate(() => { const b = document.getElementById('open-only'); if (b.checked) b.click(); });
   const rsel = mine.id;
   await page.evaluate(() => {   // a short list with room above the row: the row must be scrolled to
-    const list = document.getElementById('side-list');
+    const list = document.getElementById('comments-pane');
     list.style.cssText = 'flex: none; height: 24px; padding-top: 400px; overflow: auto'; list.scrollTop = 0;
   });
   await page.evaluate(() => { window.reviewDesk.S.selected = null; });
   await page.click(iconSel);
   await page.waitForTimeout(300);
   const rlook = await page.evaluate(([sel, id]) => {
-    const row = document.querySelector(`#side-list .thread-row[data-id="${id}"]`), list = document.getElementById('side-list');
+    const row = document.querySelector(`#comments-list .thread-row[data-id="${id}"]`), list = document.getElementById('comments-pane');
     const r = row && row.getBoundingClientRect(), l = list.getBoundingClientRect();
     return { color: getComputedStyle(document.querySelector(sel)).color, row: !!row, selected: !!row && row.classList.contains('selected'),
              visible: !!r && r.top >= l.top - 1 && r.bottom <= l.bottom + 1 };
@@ -1078,7 +1070,7 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
       path.resolve(here, '..', '..'), args.data, args.project, mine.id, args.user]);
     execFileSync(cli, ['--data', args.data, 'queue', 'claim', args.project, mine.id, 'looking again']);
     step('Read the plan again');
-    const chipSel = `#detail .thread[data-thread="${mine.id}"] > .request-chip`;
+    const chipSel = `#detail .thread[data-thread="${mine.id}"] .request-chip`;
     await page.waitForSelector(`${chipSel}.working .request-step`, { timeout: 15000 }).catch(() => {});
     // Stop: at the end of the "Claude is working…" line (the step below it), red (--err)
     const look = await page.evaluate((sel) => {
@@ -1095,13 +1087,13 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
       look.label === 'Claude is working…' && look.sameLine && look.atEnd && look.detailsBefore && look.stepBelow && look.red, JSON.stringify(look));
     await page.click(`${chipSel} .request-stop`);
     const question = await page.textContent(`${chipSel} .request-confirm`).catch(() => '');
-    await page.click(`${chipSel} .request-confirm button.quiet`);
-    const kept = { working: await page.locator(`${chipSel}.working`).count(), asking: await page.locator(`${chipSel} .request-confirm`).count(),
+    await page.click(`${chipSel} .request-confirm button.cancel`);
+    const kept = { working: await page.locator(`${chipSel}.working`).count(), asking: await shownCount(`${chipSel} .request-confirm`),
       stop: await page.isVisible(`${chipSel} .request-stop`) };
     await page.click(`${chipSel} .request-stop`);
     step('Write the answer');
     await page.waitForFunction((x) => (document.querySelector('#detail .request-step-text') || {}).textContent === x, 'Write the answer', { timeout: 15000 }).catch(() => {});
-    const askingAfterStep = await page.locator(`${chipSel} .request-confirm`).count();
+    const askingAfterStep = await shownCount(`${chipSel} .request-confirm`);
     await page.click(`${chipSel} .request-confirm button.danger`);
     const lastText = (id) => { const t = [...document.querySelectorAll(`#detail .thread[data-thread="${id}"] .msg-text`)].pop(); return t ? t.textContent : ''; };
     await page.waitForFunction((id) => { const t = [...document.querySelectorAll(`#detail .thread[data-thread="${id}"] .msg-text`)].pop();
@@ -1155,7 +1147,7 @@ section('pdfcomments', 'comments from the PDF (Alt+click, a selection), Ctrl+whe
       quote: (document.querySelector('#detail blockquote') || {}).textContent || '' }));
     check('Alt+click on a word in the PDF opens the composer on that word in the source',
       wordBox.head === `${plan.hitlFile}:${plan.select.line}` && wordBox.quote.trim() === plan.select.word + '.', JSON.stringify(wordBox));
-    await page.fill('#detail textarea', 'Is this the right word?');
+    await page.fill('#detail form.new-comment textarea', 'Is this the right word?');
     await page.click('#detail form.composer button[type=submit]');
     await page.waitForSelector('#detail .thread');
     const wt = JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString())
@@ -1257,6 +1249,7 @@ section('pdfcomments', 'comments from the PDF (Alt+click, a selection), Ctrl+whe
     await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
     await page.evaluate(() => { window.reviewDesk.S.selected = null; document.getElementById('detail').textContent = ''; });
     await page.click('.sel-comment');
+    await composed();
     await page.waitForFunction((f) => ((document.querySelector('#detail h2') || {}).textContent || '').startsWith(f + ':'),
       plan.hitlFile, { timeout: 5000 }).catch(() => {});
     const pdfComposer = await page.evaluate(() => ({ head: document.querySelector('#detail h2').textContent,
@@ -1264,7 +1257,7 @@ section('pdfcomments', 'comments from the PDF (Alt+click, a selection), Ctrl+whe
     check('selection comment: the icon opens the composer on the source words the PDF selection holds',
       pdfComposer.head === `${plan.hitlFile}:${plan.select.line}` && pdfComposer.quote.includes(plan.select.word) && pdfComposer.focused,
       JSON.stringify(pdfComposer));
-    await page.fill('#detail textarea', '@claude is this wording right?');
+    await page.fill('#detail form.new-comment textarea', '@claude is this wording right?');
     await page.click('#detail form.composer button[type=submit]');
     await page.waitForSelector('#detail .thread');
     const pq = JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString());
@@ -1317,6 +1310,7 @@ section('pdfcomments', 'comments from the PDF (Alt+click, a selection), Ctrl+whe
     check('ask Claude: a text selection shows the comment icon and a sparkles "Ask Claude" icon side by side, no circle, same hit area',
       pair.both && pair.side && /Ask Claude/.test(pair.label) && /Ask Claude/.test(pair.title) && pair.svg && pair.clear && pair.hit, JSON.stringify(pair));
     await page.click('.sel-ask');
+    await composed();
     await page.waitForSelector('#detail form.composer.ask-claude textarea', { timeout: 5000 }).catch(() => {});
     const askBox = await page.evaluate(() => { const t = document.querySelector('#detail form.composer.ask-claude textarea');
       return { ok: !!t, focused: !!t && document.activeElement === t, placeholder: t && t.placeholder,
@@ -1353,20 +1347,20 @@ section('pdfcomments', 'comments from the PDF (Alt+click, a selection), Ctrl+whe
     const trash = await page.evaluate(() => { const ms = [...document.querySelectorAll('#detail .thread .msg')];
       return ms.map((m) => !!m.querySelector('.msg-delete[aria-label="Delete message"] svg')); });
     await lastTrash();
-    const asked = await page.evaluate(() => { const c = document.querySelector('#detail .msg-confirm');
+    const asked = await page.evaluate(() => { const c = document.querySelector('#detail details[open] > .msg-confirm');
       return { shown: !!c && c.textContent.includes('Delete this message?'), focus: document.activeElement && document.activeElement.textContent }; });
     await page.keyboard.press('Escape');
-    const afterEsc = await page.evaluate((x) => ({ confirm: !!document.querySelector('#detail .msg-confirm'),
+    const afterEsc = await page.evaluate((x) => ({ confirm: !!document.querySelector('#detail details[open] > .msg-confirm'),
       kept: [...document.querySelectorAll('#detail .msg-text')].some((e) => e.textContent === x) }), extra);
     await lastTrash();
-    await page.click('#detail .msg-confirm button.quiet');
-    const afterCancel = await page.evaluate((x) => !document.querySelector('#detail .msg-confirm') &&
+    await page.click('#detail details[open] > .msg-confirm button.cancel');
+    const afterCancel = await page.evaluate((x) => !document.querySelector('#detail details[open] > .msg-confirm') &&
       [...document.querySelectorAll('#detail .msg-text')].some((e) => e.textContent === x), extra);
     check('delete message: own messages carry a trash icon; it asks "Delete this message?" in the thread, Esc and Cancel keep it',
       trash.length >= 2 && trash.every(Boolean) && asked.shown && asked.focus === 'Delete' && !afterEsc.confirm && afterEsc.kept && afterCancel,
       JSON.stringify([trash, asked, afterEsc, afterCancel]));
     await lastTrash();
-    await page.click('#detail .msg-confirm button.danger');
+    await page.click('#detail details[open] > .msg-confirm button.danger');
     await page.waitForFunction((x) => ![...document.querySelectorAll('#detail .msg-text')].some((e) => e.textContent === x), extra, { timeout: 5000 }).catch(() => {});
     const gone = await page.evaluate((x) => ![...document.querySelectorAll('#detail .msg-text')].some((e) => e.textContent === x), extra);
     const stored = JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString())
@@ -1381,8 +1375,8 @@ section('pdfcomments', 'comments from the PDF (Alt+click, a selection), Ctrl+whe
     await page.waitForFunction((x) => [...document.querySelectorAll('#detail .msg.claude .msg-text')].some((e) => e.textContent === x),
       answerText, { timeout: 30000 }).catch(() => {});
     await page.locator('#detail .thread .msg .msg-delete').first().click();
-    const askedBoth = await page.evaluate(() => (document.querySelector('#detail .msg-confirm') || {}).textContent || '');
-    await page.click('#detail .msg-confirm button.danger');
+    const askedBoth = await page.evaluate(() => (document.querySelector('#detail details[open] > .msg-confirm') || {}).textContent || '');
+    await page.click('#detail details[open] > .msg-confirm button.danger');
     await page.waitForFunction(([q, a]) => ![...document.querySelectorAll('#detail .msg-text')].some((e) => e.textContent === q || e.textContent === a),
       [askText, answerText], { timeout: 5000 }).catch(() => {});
     const bothGone = await page.evaluate(([q, a]) => ![...document.querySelectorAll('#detail .msg-text')].some((e) => e.textContent === q || e.textContent === a),
@@ -1821,6 +1815,7 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
     await selectLine(draftLine);
     await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
     await page.click('.sel-comment');
+    await composed();
     await page.keyboard.type('@claude a half-written draft');
     await selectLine(elsewhere);   // a selection elsewhere: the box is left
     await page.waitForSelector('.thread-row.draft', { timeout: 8000 }).catch(() => {});
@@ -1875,6 +1870,7 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
     await selectLine(elsewhere);
     await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
     await page.click('.sel-comment');
+    await composed();
     await page.keyboard.type('x');
     await page.keyboard.press('Backspace');
     await selectLine(draftLine);
@@ -1886,6 +1882,7 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
     await selectLine(draftLine);
     await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
     await page.click('.sel-comment');
+    await composed();
     await page.keyboard.type('a draft posted with the keys');
     await selectLine(elsewhere);
     await page.waitForSelector('.thread-row.draft', { timeout: 8000 }).catch(() => {});
@@ -1919,7 +1916,7 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
     const asked = await page.evaluate((sel) => { const c = document.querySelector(`${sel} .row-confirm`);
       return c && { text: c.textContent, focus: document.activeElement === c.querySelector('button.danger') }; }, rowSel);
     await page.keyboard.press('Escape');
-    const kept = await page.evaluate((sel) => !!document.querySelector(sel) && !document.querySelector(`${sel} .row-confirm`), rowSel);
+    const kept = await page.evaluate((sel) => !!document.querySelector(sel) && !document.querySelector(`${sel} details[open] .row-confirm`), rowSel);
     await page.click(`${rowSel} .row-delete`);
     await page.click(`${rowSel} .row-confirm button.danger`);
     await page.waitForFunction((id) => !window.reviewDesk.S.threads.some((x) => x.id === id), id, { timeout: 5000 }).catch(() => {});
@@ -1931,6 +1928,7 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
     await selectLine(draftLine);
     await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 }).catch(() => {});
     await page.click('.sel-comment');
+    await composed();
     await page.keyboard.type('a draft to delete');
     await selectLine(elsewhere);
     await page.waitForSelector('.thread-row.draft', { timeout: 8000 }).catch(() => {});
@@ -3290,7 +3288,8 @@ section('anchors', 'a comment through edits on disk; a comment on unsaved edits 
       cm.setSelection({ line: l - 1, ch: 8 }, { line: l - 1, ch: 8 + n }); }, [line, twin.length]);
     await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 });
     await page.click('.sel-comment');
-    await page.fill('#detail textarea', 'Twin check: keep this on the first line.');
+    await composed();
+    await page.fill('#detail form.new-comment textarea', 'Twin check: keep this on the first line.');
     await page.click('#detail form.composer button[type=submit]');
     await page.waitForSelector('#detail .thread');
     const listed = () => JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString())
@@ -3333,7 +3332,8 @@ section('anchors', 'a comment through edits on disk; a comment on unsaved edits 
       cm.setSelection({ line: l - 1, ch: 2 }, { line: l - 1, ch: 8 }); }, [line + 1]);
     await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 });
     await page.click('.sel-comment');
-    await page.fill('#detail textarea', 'Stale copy check.');
+    await composed();
+    await page.fill('#detail form.new-comment textarea', 'Stale copy check.');
     expect409 = true;
     await page.click('#detail form.composer button[type=submit]');
     await page.waitForFunction(() => /not the saved file/.test(document.getElementById('message').textContent), null, { timeout: 5000 }).catch(() => {});

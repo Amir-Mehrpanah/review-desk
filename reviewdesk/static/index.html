@@ -5,17 +5,16 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Review desk</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/static/vendor/codemirror/codemirror.css">
-<link rel="stylesheet" href="/static/vendor/codemirror/dialog.css">
-<link rel="stylesheet" href="/static/vendor/pdfjs/pdf_viewer.css">
-<link rel="stylesheet" href="/static/app.css">
-<link rel="stylesheet" href="/static/diff.css">
-<link rel="stylesheet" href="/static/statusmarks.css"><!-- status marks -->
-<link rel="stylesheet" href="/static/selcomment.css"><!-- selection comment -->
-<link rel="stylesheet" href="/static/grounding.css"><!-- grounding -->
-<script src="/static/js/theme.js"></script>
+<!-- htmx (vendor/htmx): no eval (the CSP); script tags kept, for the threads' JSON in the comments list (the CSP
+     runs no inline script); a 304 (an unchanged fragment) swaps nothing -->
+<meta name="htmx-config" content='{"allowEval":false,"historyEnabled":false,"defaultSettleDelay":0,"includeIndicatorStyles":false,"defaultSwapStyle":"outerHTML","responseHandling":[{"code":"204","swap":false},{"code":"304","swap":false},{"code":"[23]..","swap":true},{"code":"[45]..","swap":false,"error":true}]}'>
+<!-- the page's CSS and theme.js (assets.py: bundled, or the files one by one) -->
+<!--assets:head-->
 </head>
-<body>
+<!-- every htmx request (the comments pane, render.py) sends the filter, "open only", the selected thread and the poll interval -->
+<body hx-include="#side-filter, #open-only, #sel-thread, #desk-poll">
+<input type="hidden" id="sel-thread" name="sel" value="<!--ui:sel-->">
+<input type="hidden" id="desk-poll" name="poll" value="<!--ui:poll-->">
 <header id="top">
   <span class="brand">Review desk</span>
   <select id="project" title="Project" aria-label="Project"></select>
@@ -132,13 +131,16 @@
       <button type="button" class="pane-close" data-pane="side" aria-label="Hide the human-in-the-loop pane" title="Hide the human-in-the-loop pane">&times;</button>
     </div>
     <div class="tab-tools">
-      <input id="side-filter" type="search" placeholder="Filter" aria-label="Filter the list">
-      <label id="open-only-wrap" hidden><input id="open-only" type="checkbox" checked> open only</label>
+      <input id="side-filter" name="q" type="search" placeholder="Filter" aria-label="Filter the list">
+      <label id="open-only-wrap" hidden><input id="open-only" name="open" value="1" type="checkbox" checked> open only</label>
       <label id="settled-wrap" title="Also list the items that are approved or wait for a revision"><input id="show-settled" type="checkbox"> show settled</label>
     </div>
     <div id="side-list" class="list" tabindex="0"></div>
+    <!-- the comments list, rendered on the server (render.py comments_list) and polled by htmx -->
+    <div id="comments-pane" class="list" hidden><!--ui:comments--></div>
     <div class="hsplit" id="split-detail" title="Drag to resize"></div>
-    <div id="detail" class="detail"><p class="muted">Select a plan node, an item to decide, or a comment.</p></div>
+    <!-- the selection's detail: a thread (rendered on the server, swapped in by htmx), or a plan node or an item to decide (main.js) -->
+    <div id="detail" class="detail"><!--ui:detail--></div>
   </section>
   <p id="no-panes" class="muted" hidden>All panes are hidden. Show one with the buttons above.</p>
 </main>
@@ -160,17 +162,6 @@
   </form>
 </div>
 
-<script src="/static/vendor/codemirror/codemirror.js"></script>
-<script src="/static/vendor/codemirror/stex.js"></script>
-<script src="/static/vendor/codemirror/searchcursor.js"></script>
-<script src="/static/vendor/codemirror/dialog.js"></script>
-<script src="/static/vendor/codemirror/search.js"></script>
-<script src="/static/vendor/codemirror/jump-to-line.js"></script>
-<script src="/static/vendor/codemirror/active-line.js"></script>
-<script src="/static/vendor/codemirror/comment.js"></script>
-<script src="/static/vendor/codemirror/sublime.js"></script>
-<script src="/static/vendor/pdfjs/pdf.min.js"></script>
-<script src="/static/vendor/pdfjs/pdf_viewer.js"></script>
-<script type="module" src="/static/js/main.js"></script>
+<!--assets:body-->
 </body>
 </html>

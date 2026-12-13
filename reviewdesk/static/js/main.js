@@ -1,4 +1,7 @@
-// Review desk: the page. Plain ES modules, no build step.
+// Review desk: the page. Plain ES modules: the server bundles them with esbuild when it is
+// installed (reviewdesk/assets.py) and serves them one by one when it is not. The comments
+// list and a thread's detail are rendered by the server (reviewdesk/render.py) and swapped in
+// by htmx; this code draws the rest (see "the comments pane" below).
 import { CiteHover } from './citehover.js';
 import { SyncIndex, LabelIndex } from './sync.js';
 import { PdfView } from './pdfview.js';
@@ -8,7 +11,7 @@ import { hitlPane } from './hitlpane.js';
 import { DiffDesk } from './diff.js';         // diff gutter
 import { StatusMarks } from './statusmarks.js';   // status marks
 import { statusMenu } from './statusmarks.js';   // status edit
-import { SelComment, SPARKLES, ICON_OUTLINE } from './selcomment.js';   // selection comment; a draft's outline glyph
+import { SelComment, SPARKLES } from './selcomment.js';   // selection comment; the sparkles of a Claude chat
 import { Grounding } from './grounding.js';   // grounding
 import { CommentMarks } from './commentmarks.js';   // comment highlights
 import { findBar } from './findbar.js';   // editor search box
@@ -80,17 +83,6 @@ function when(iso) {
   if (isNaN(d)) return iso || '';
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-function anchorLabel(a) {
-  if (a.type === 'source') return `${a.file}:${a.line}${a.end_line > a.line ? '-' + a.end_line : ''}`;
-  if (a.type === 'pdf') return `PDF p${a.page}`;
-  if (a.type === 'plan') return `Plan: ${(S.plan.nodes[a.node] || {}).title || a.node}`;
-  if (a.type === 'hitl') {
-    const item = S.hitl.items.find((i) => i.id === a.item);
-    return `To decide ${item && item.plain ? item.text.slice(0, 40) : a.item}`;
-  }
-  return '?';
 }
 
 // ---- state -----------------------------------------------------------------
@@ -650,7 +642,10 @@ function drawList() {
     list.scrollTop = scroll;
   };
   draw($('list'), $('filter'), drawPlan);
-  draw($('side-list'), $('side-filter'), S.sideTab === 'hitl' ? hitl.drawList : drawComments);
+  // the comments list is the server's (render.py, swapped in by htmx): only shown or hidden here
+  $('side-list').hidden = S.sideTab !== 'hitl';
+  $('comments-pane').hidden = S.sideTab !== 'comments';
+  if (S.sideTab === 'hitl') draw($('side-list'), $('side-filter'), hitl.drawList);
   $('count-plan').textContent = Object.keys(S.plan.nodes).length || '';
   $('count-hitl').textContent = hitl.openCount() || '';
   $('count-comments').textContent = openCount(S.threads) || '';
@@ -913,75 +908,6 @@ function anglesChip(unit) {
     (angles.choice ? '✓ ' : '') + angles.proposals.length + ' angle' + (angles.proposals.length > 1 ? 's' : ''));
 }
 
-function drawComments(list, filter) {
-  const rows = S.threads.filter((t) => listed(t) &&
-    (!filter || (anchorLabel(t.anchor) + ' ' + t.messages.map((m) => m.author + ' ' + m.text).join(' ')).toLowerCase().includes(filter)))
-    .sort((a, b) => (b.updated || b.created).localeCompare(a.updated || a.created));
-  for (const t of rows) {
-    const first = t.messages[0];
-    const lastMsg = t.messages[t.messages.length - 1];
-    const draft = t.status === 'draft';
-    const row = h('div', {
-      class: 'row thread-row' + (t.status === 'resolved' ? ' resolved' : '') + (draft ? ' draft' : '') +
-        (isSelected({ kind: 'thread', id: t.id }) ? ' selected' : ''),
-      dataset: { id: t.id }, onclick: () => select({ kind: 'thread', id: t.id }),
-    },
-      h('span', { class: 'row-main' },
-        h('span', { class: 'row-note' }, draft ? draftIcon() : null, t.claude_chat ? claudeBadge() : null, anchorLabel(t.anchor)),
-        h('span', { class: 'row-title clamp' }, first.text),
-        h('span', { class: 'row-note' }, `${first.author} · ${when(t.updated || t.created)}` +
-          (t.messages.length > 1 ? ` · ${t.messages.length - 1} repl${t.messages.length > 2 ? 'ies' : 'y'}` : ''))),
-      t.request ? h('span', { class: 'chip request ' + t.request.state, title: requestLabel(t.request) },
-        t.request.state === 'working' ? 'Claude working' : '@claude queued') : null,
-      t.status === 'resolved' ? h('span', { class: 'chip ok' }, 'resolved') : null,
-      draft ? h('span', { class: 'chip draft', title: 'Not posted yet: only you see it. Click to finish it' }, 'Draft') : null);
-    row.append(rowActions(t, row));
-    list.append(row);
-  }
-  if (!rows.length) list.append(h('p', { class: 'muted pad' }, $('open-only').checked ? 'No open comments.' : 'No comments yet.'));
-}
-
-// A comments list row's own buttons, so the thread need not be opened: Resolve (Reopen once
-// resolved) and Delete, a draft Delete only; the same endpoints as the detail panel. Delete asks
-// first, in the row (Esc or Cancel keeps it). A thread can be deleted when all of its messages
-// are one's own or Claude's (store.delete_thread). Their clicks and keys stay off the row's open.
-const RESOLVE = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false">' +
-  '<path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
-const REOPEN = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false">' +
-  '<path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3M4.5 4v4h4"/></svg>';
-function rowActions(t, row) {
-  const draft = t.status === 'draft', mine = S.user && t.messages.every((m) => m.author === S.user.name || m.author === 'Claude');
-  const icon = (cls, label, svg, onclick) => {
-    const b = h('button', { type: 'button', class: 'row-act ' + cls, title: label, 'aria-label': label, onclick });
-    b.innerHTML = svg;
-    return b;
-  };
-  const box = h('span', { class: 'row-actions', onclick: (ev) => ev.stopPropagation(), onkeydown: (ev) => ev.stopPropagation() });
-  if (!draft) {
-    const open = t.status === 'open';
-    box.append(icon(open ? 'row-resolve' : 'row-reopen', open ? 'Resolve' : 'Reopen', open ? RESOLVE : REOPEN,
-      () => act(`comments/${t.id}/status`, { status: open ? 'resolved' : 'open' }, () => { if (open) setReplyDraft(t.id, ''); say(open ? 'Comment resolved' : 'Comment reopened'); })));
-  }
-  if (!draft && !mine) return box;
-  const del = icon('row-delete', draft ? 'Delete draft' : 'Delete comment', TRASH, () => {
-    if (row.querySelector('.msg-confirm')) return;
-    const cancel = () => { ask.remove(); del.focus(); };
-    const yes = h('button', { type: 'button', class: 'danger', onclick: () => draft
-      ? draftOp(async () => { await api(`/api/p/${S.project}/comments/${t.id}/discard`, {}); forgetDraft(t.id); say('Draft deleted'); await refreshReview(true); })
-      : act(`comments/${t.id}/delete`, { all: true }, () => say('Comment deleted')) }, 'Delete');
-    const question = draft ? 'Delete this draft?' : 'Delete this comment and its replies?';
-    // msg-confirm: in the row (the list redraws only on a change of the comments)
-    const ask = h('div', { class: 'msg-confirm row-confirm', role: 'group', 'aria-label': question,
-      onclick: (ev) => ev.stopPropagation(),
-      onkeydown: (ev) => { ev.stopPropagation(); if (ev.key === 'Escape') { ev.preventDefault(); cancel(); } } },
-      h('span', {}, question), yes, h('button', { type: 'button', class: 'quiet', onclick: cancel }, 'Cancel'));
-    row.append(ask);
-    yes.focus();
-  });
-  box.append(del);
-  return box;
-}
-
 // The hitl items: list, detail panel with verdicts, going to a place (hitlpane.js).
 const hitl = hitlPane({
   S, select: (sel) => select(sel), isSelected, threadsOn, commentChip, openFile, goRange, say, when,
@@ -998,9 +924,14 @@ async function select(sel, opts = {}) {
   S.selected = sel;
   S.pinIdle = false;   // a click elsewhere on the PDF greys the selected comment's pin again
   keepPlace();
+  // a thread opened: its own view (a draft's box made from a selection is shown as the draft once opened)
+  const d = $('detail');
+  if (sel.kind === 'thread' && !d.querySelector(`:scope > .thread-detail[data-thread="${sel.id}"], textarea[data-draft="${sel.id}"]`)) {
+    loadDetail('thread:' + sel.id, `thread/${sel.id}`).catch((e) => say(e.message, true));
+  }
   render();
   // selected from the source or the PDF: its row in the lists is scrolled into view
-  for (const row of document.querySelectorAll('#list .row.selected, #side-list .row.selected')) row.scrollIntoView({ block: 'nearest' });
+  for (const row of document.querySelectorAll('#list .row.selected, #side-list .row.selected, #comments-list .row.selected')) row.scrollIntoView({ block: 'nearest' });
   if (opts.stay) return;
   const t = sel.kind === 'thread' ? S.threads.find((x) => x.id === sel.id)
     : { anchor: { plan: { type: 'plan', node: sel.id }, hitl: { type: 'hitl', item: sel.id } }[sel.kind] };
@@ -1095,16 +1026,107 @@ async function pdfWords(a, b, opts = {}) {
 
 // Redraw what shows the selection: the lists, the detail panel and the PDF pins.
 // force false (a poll): the detail panel waits while a confirmation or a composition holds it (busyTyping).
-function render(force = true) { drawList(); drawDetail(force); updatePins(); if (diffDesk) diffDesk.update(); /* diff gutter */
+function render(force = true) { drawList(); syncSelection(); drawDetail(force); updatePins(); if (diffDesk) diffDesk.update(); /* diff gutter */
   if (statusMarks) statusMarks.update(); /* status marks */ }
 
-// A new comment on source text (selected in the editor or in the PDF): its composer, focused.
+// A new comment on source text (selected in the editor or in the PDF): its composer (the
+// server's, render.py new_comment), focused once it is in.
 function compose(sel) {
   S.selected = sel;
   ensureDetail();
   render();
-  const area = $('detail').querySelector('textarea');
-  if (area) area.focus();
+  loadCompose(sel).then(() => {
+    const area = S.selected === sel && $('detail').querySelector('form.new-comment textarea');
+    if (area) area.focus();
+  }).catch((e) => say(e.message, true));
+}
+
+// ---- the comments pane: rendered on the server (render.py), swapped in by htmx ----------
+// The comments list and a thread's detail are the server's HTML: each action is a form or
+// button posted by htmx, whose answer puts the list and the detail as they now are in place.
+// The page's code only shows or hides them, tells the server what is selected (#sel-thread),
+// reads the threads the list carries (#threads-json) for the marks, pins and the panes it
+// still draws, and keeps what htmx does not: Ctrl+Enter, the confirmations' Esc and Cancel,
+// a chip's Details, the reply boxes' unsent text across threads.
+const ui = (path) => `/api/p/${S.project}/ui/${path}`;
+let urlThread = new URLSearchParams(location.search).get('thread');   // the thread the page was loaded with (loadProject)
+const detailLoad = { key: null, promise: null };
+// load fragment `path` into the detail panel, once per `key` at a time
+function loadDetail(key, path) {
+  if (detailLoad.key === key) return detailLoad.promise;
+  detailLoad.key = key;
+  detailLoad.promise = htmx.ajax('GET', ui(path), { source: '#detail', target: '#detail', swap: 'innerHTML' })
+    .finally(() => { if (detailLoad.key === key) detailLoad.key = null; });
+  return detailLoad.promise;
+}
+// what the detail panel shows of the server's: 'thread:ID' (a thread, or a draft's composer),
+// 'source:...' (a new comment's composer), or null (the page's own drawing, or nothing)
+function detailKey() {
+  const d = $('detail');
+  const t = d.querySelector(':scope > .thread-detail');
+  if (t) return 'thread:' + t.dataset.thread;
+  const draft = d.querySelector('#composer-draft input[name=draft]');
+  if (draft && draft.value) return 'thread:' + draft.value;
+  return d.querySelector('form.new-comment') ? d.dataset.compose || 'source:?' : null;
+}
+function composeAnchor(sel) {
+  return { type: 'source', file: sel.file, line: sel.line, ch: sel.ch, end_line: sel.end_line, quote: sel.quote,
+           ...(sel.base ? { base: sel.base, start: sel.start, end: sel.end } : { sha: sel.sha, dirty: sel.dirty }) };
+}
+function loadCompose(sel) {
+  const anchor = composeAnchor(sel), key = 'source:' + JSON.stringify([anchor, !!sel.ask]);
+  if (detailLoad.key === key) return detailLoad.promise;
+  if (detailKey() === key) return Promise.resolve();
+  $('detail').dataset.compose = key;
+  return loadDetail(key, `compose?anchor=${encodeURIComponent(JSON.stringify(anchor))}${sel.ask ? '&ask=1' : ''}`);
+}
+// the selected thread as the server should know it (sent with every htmx request), its row
+// marked, and in the URL (?thread=), so a reload renders it in the page
+function syncSelection() {
+  const id = S.selected && S.selected.kind === 'thread' ? S.selected.id : '';
+  $('sel-thread').value = id;
+  for (const row of document.querySelectorAll('#comments-list .thread-row')) row.classList.toggle('selected', row.dataset.id === id);
+  if (!placed) return;   // the URL's thread is still to be selected (loadProject)
+  const url = new URL(location.href);
+  if (S.project) url.searchParams.set('project', S.project);
+  if (id) url.searchParams.set('thread', id); else url.searchParams.delete('thread');
+  if (url.href !== location.href) history.replaceState(history.state, '', url);
+}
+// the comments list fetched again (htmx; a 304 when it did not change); the first time, the
+// one rendered in the page is used as it is
+function reloadComments() {
+  if (!S.project) return Promise.resolve();
+  const list = $('comments-list');
+  if (S.listFresh && list && list.dataset.project === S.project) { S.listFresh = false; readThreads(); return Promise.resolve(); }
+  S.listFresh = false;
+  return htmx.ajax('GET', ui('comments'), { source: '#comments-list', target: '#comments-list', swap: 'outerHTML' })
+    .then(() => { readThreads(); });
+}
+// the threads the comments list carries (#threads-json), when new: S.threads, and what shows them updated
+let threadsStamp = null;
+function readThreads() {
+  const el = document.getElementById('threads-json'), list = $('comments-list');
+  if (!el || !S.project || !list || list.dataset.project !== S.project || el.dataset.stamp === threadsStamp) return;
+  threadsStamp = el.dataset.stamp;
+  const was = S.threads;
+  S.threads = JSON.parse(el.textContent);
+  document.dispatchEvent(new CustomEvent('desk:threads', { detail: { was } }));
+}
+// desk:threads: the marks, pins, plan tree and counts; the detail panel when it shows a thread that changed
+function onThreads(was) {
+  drawList(); syncSelection(); drawCommentMarks(); updatePins();
+  if (groundingMarks) groundingMarks.refreshPop();
+  if (statusMarks) statusMarks.update();
+  const sel = S.selected;
+  if (sel && (sel.kind === 'plan' || sel.kind === 'hitl')) {   // the panes the page still draws
+    if (JSON.stringify(withoutSteps(was)) !== JSON.stringify(withoutSteps(S.threads))) drawDetail(false);
+    else for (const t of S.threads) if (t.request) updateChips(t);   // only a step: the chips in place
+  } else if (sel && sel.kind === 'thread' && detailKey() === 'thread:' + sel.id) {
+    const now = S.threads.find((t) => t.id === sel.id), before = (was || []).find((t) => t.id === sel.id);
+    const root = $('detail').querySelector(':scope > .thread-detail'), shown = root ? root.dataset.status : 'draft';
+    if (!now || now.status !== shown) loadDetail('thread:' + sel.id + ':' + (now ? now.status : 'gone'), `thread/${sel.id}`);
+    else if (root && JSON.stringify(now) !== JSON.stringify(before)) htmx.trigger('#thread-view', 'desk-refresh');
+  }
 }
 
 // ---- detail panel -----------------------------------------------------------
@@ -1133,9 +1155,16 @@ function draftKey(el) {
 // is kept when the selection drawn is the same one (a refresh), and starts at the top
 // only for another selection.
 function drawDetail(force) {
+  const sel0 = S.selected;
+  if (sel0 && sel0.kind === 'thread') {   // the server's (render.py thread_detail)
+    if (detailKey() !== 'thread:' + sel0.id) loadDetail('thread:' + sel0.id, `thread/${sel0.id}`).catch((e) => say(e.message, true));
+    return;
+  }
+  if (sel0 && sel0.kind === 'source') { loadCompose(sel0).catch((e) => say(e.message, true)); return; }   // render.py new_comment
   if (!force && busyTyping()) { detailBehind = true; return; }
   detailBehind = false;
   const box = $('detail');
+  delete box.dataset.compose;
   const scroll = box.dataset.sel === JSON.stringify(S.selected) ? box.scrollTop : 0;
   const boxes = () => box.querySelectorAll('textarea, input[type=text]');
   const drafts = new Map([...boxes()].filter((el) => el.value).map((el) => [draftKey(el), el.value]));
@@ -1153,15 +1182,6 @@ function drawDetail(force) {
     detailPlan(box, S.plan.nodes[sel.id]);
   } else if (sel.kind === 'hitl') {
     hitl.detail(box, S.hitl.items.find((i) => i.id === sel.id));
-  } else if (sel.kind === 'thread') {
-    const t = S.threads.find((x) => x.id === sel.id);
-    if (t && t.status === 'draft') draftView(box, t);
-    else if (t) box.append(threadView(t, true)); else box.append(h('p', { class: 'muted' }, 'This comment is gone.'));
-  } else if (sel.kind === 'source') {
-    const anchor = { type: 'source', file: sel.file, line: sel.line, ch: sel.ch, end_line: sel.end_line, quote: sel.quote,
-                     ...(sel.base ? { base: sel.base, start: sel.start, end: sel.end } : { sha: sel.sha, dirty: sel.dirty }) };
-    box.append(h('h2', {}, anchorLabel(anchor)), quoteBlock(sel.quote),
-      composer(sel.ask ? 'Ask Claude' : 'Comment on these lines', anchor, { ask: !!sel.ask, sel }));
   }
   for (const el of boxes()) {
     const key = draftKey(el);
@@ -1285,10 +1305,6 @@ function goalView(box, n, gd) {
   }
 }
 
-function quoteBlock(q) {
-  return q ? h('blockquote', {}, q.length > 400 ? q.slice(0, 400) + ' …' : q) : '';
-}
-
 // A review action: post, then fetch the comments and angles again and redraw.
 // `done(result)` runs before the refresh (to clear a box or change the selection).
 async function act(path, body, done) {
@@ -1333,18 +1349,13 @@ function forgetDraft(id) {
   if (!S.threads.some((t) => t.id === id && t.status === 'draft')) return;
   S.threads = S.threads.filter((t) => t.id !== id);
   drawList(); drawCommentMarks(); updatePins();
+  reloadComments().catch(() => {});
 }
 // one's draft on a plan node or hitl item (their composers show it): its anchor and kind
 function myDraft(anchor, ask) {
   if (anchor.type !== 'plan' && anchor.type !== 'hitl') return null;
   return S.threads.find((t) => t.status === 'draft' && t.anchor.type === anchor.type && !!t.claude_chat === !!ask &&
     (anchor.type === 'plan' ? t.anchor.node === anchor.node : t.anchor.item === anchor.item)) || null;
-}
-// the outline glyph of a draft, in the comments list
-function draftIcon() {
-  const b = h('span', { class: 'draft-icon', title: 'Draft comment', role: 'img', 'aria-label': 'Draft comment' });
-  b.innerHTML = ICON_OUTLINE;
-  return b;
 }
 // a source anchor as sent: its place was taken from the editor's copy of the file; edited since? (sha, dirty)
 // (from the PDF's words: the range of the text the build compiled, `base`; the server checks it)
@@ -1372,7 +1383,7 @@ async function writeDraft(w, anchor, opts, text, leaving) {
     }
     w.last = value;
     S.threads = S.threads.map((x) => x.id === t.id ? { ...x, messages: t.messages, updated: t.updated } : x);
-    drawList();   // only its text changed
+    reloadComments().catch(() => {});   // only its text changed: its row
     return;
   } else {
     let t;
@@ -1386,31 +1397,16 @@ async function writeDraft(w, anchor, opts, text, leaving) {
     w.id = t.id; w.last = value;
     writers.set('draft:' + t.id, w);
     S.threads = [...S.threads, t];
-    if (opts.sel && S.selected === opts.sel) {   // the selection's box is now the draft's (drawDetail keeps its text)
-      S.selected = { kind: 'thread', id: t.id };
-      $('detail').dataset.sel = JSON.stringify(S.selected);
-      keepPlace();
-    }
   }
   await refreshReview(false);   // made or gone: its place (at), marks, pins and row
 }
 
-// A draft (one's own, status "draft"): its place and the composer with its text.
-function draftView(box, t) {
-  box.append(h('h2', {}, draftIcon(), t.claude_chat ? claudeBadge() : null,
-    h('a', { href: '#', title: 'Go there', onclick: (ev) => { ev.preventDefault(); goAnchor(t); } }, anchorLabel(t.anchor)),
-    ' ', h('span', { class: 'chip draft' }, 'Draft')));
-  if (t.anchor.quote) box.append(quoteBlock(t.anchor.quote));
-  const label = t.claude_chat ? 'Ask Claude' : { source: 'Comment on these lines', plan: 'Comment on this node', hitl: 'Comment on this item' }[t.anchor.type] || 'Comment';
-  box.append(composer(label, t.anchor, { ask: !!t.claude_chat, draft: t }));
-}
-
 // opts.ask: a chat with Claude (sparkles): the thread's messages go to Claude without @claude
 // opts.angle: a plan node's angle unit: "Add as angle" posts the box's text as an angle of it (angles/<unit>/propose)
-// opts.sel: the selection whose box this is (a new source comment); opts.draft: the draft it shows
-// (else one's draft on its plan node or hitl item: myDraft)
+// (a plan node's or hitl item's box: one's draft there shows in it, myDraft; a new comment on source
+// text and a draft opened are the server's: render.py composer)
 function composer(label, anchor, opts = {}) {
-  const draft = opts.draft || myDraft(anchor, opts.ask);
+  const draft = myDraft(anchor, opts.ask);
   const key = draft ? 'draft:' + draft.id : JSON.stringify([anchor, !!opts.ask]);
   if (!writers.has(key)) writers.set(key, { id: draft ? draft.id : null, last: draft ? draft.messages[0].text : '', timer: 0 });
   const w = writers.get(key);
@@ -1434,7 +1430,6 @@ function composer(label, anchor, opts = {}) {
       const done = (t) => {
         text.value = '';
         forgetDraft(t.id);
-        if (anchor.type === 'source' || anchor.type === 'pdf') S.selected = { kind: 'thread', id: t.id };
       };
       // a draft: posted as it is now (store.submit_draft); else a new comment
       const t = w.id ? await act(`comments/${w.id}/submit`, { text: text.value }, done)
@@ -1501,17 +1496,9 @@ function setReplyDraft(id, text) {
   try { localStorage.setItem('rd-replies-' + S.project, JSON.stringify(texts)); } catch (e) { /* private mode */ }
 }
 
-function threadView(t, withAnchor) {
+// a thread under a plan node or an item to decide (the comments pane's own threads are the server's: render.py)
+function threadView(t) {
   const box = h('div', { class: 'thread' + (t.status === 'resolved' ? ' resolved' : ''), dataset: { thread: t.id } });
-  if (withAnchor) {
-    box.append(h('h2', {}, t.claude_chat ? claudeBadge() : null,
-      h('a', { href: '#', title: 'Go there', onclick: (ev) => { ev.preventDefault(); goAnchor(t); } }, anchorLabel(t.anchor))));
-    if (t.anchor.quote) box.append(quoteBlock(t.anchor.quote));
-    if (t.at && t.at.status === 'moved') box.append(h('p', { class: 'meta muted' }, `The text moved; now at line ${t.at.line}.`));
-    if (t.anchor.type === 'pdf' && t.anchor.bundle && t.anchor.bundle !== S.manifest.bundle_id) {
-      box.append(h('p', { class: 'meta muted' }, 'Placed on an earlier PDF; the spot may have shifted.'));
-    }
-  }
   for (const m of t.messages) {
     const msg = h('div', { class: 'msg' + (m.author === 'Claude' ? ' claude' : ''), dataset: { msg: m.id } });
     msg.append(h('div', { class: 'msg-head' }, h('b', {}, authorName(m)), ' ', h('span', { class: 'muted' }, when(m.time)),
@@ -1521,7 +1508,7 @@ function threadView(t, withAnchor) {
     box.append(msg);
   }
   if (t.request) box.append(requestChip(t.request, t));
-  if (t.claude_chat && !withAnchor) box.prepend(h('div', { class: 'ask-head' }, claudeBadge(), 'Chat with Claude'));
+  if (t.claude_chat) box.prepend(h('div', { class: 'ask-head' }, claudeBadge(), 'Chat with Claude'));
   // a resolved thread: no reply box, no Reply button and no reply draft; Reopen brings them back
   const resolved = t.status === 'resolved';
   if (resolved) setReplyDraft(t.id, '');
@@ -1571,10 +1558,6 @@ function trashButton(t, m, msg) {
 // A pending @claude request: queued until Claude claims it (`queue claim`), then working.
 // While Claude works, the session's latest step (store.step: a tool call's description,
 // "Reading FILE", its latest text) shows under the line, with how long ago it started.
-function requestLabel(r) {
-  return r.state === 'working' ? 'Claude is working…' + (r.note ? ' ' + r.note : '') + (r.step ? ' — ' + r.step : '')
-    : 'queued — waiting for Claude';
-}
 // Stop (thread t's request): asks first, in the chip (Esc or Cancel keeps it running); then
 // POST comments/ID/stop ends the session (or takes the queued request back) and the thread
 // says "Stopped by NAME."; a request that finished meanwhile is a 409, and the page refreshes.
@@ -1670,16 +1653,6 @@ function withoutSteps(threads) {
     const { step, step_time, ...request } = t.request;
     return { ...t, request };
   });
-}
-// A new step shown without a redraw (which would move the scroll, focus, selection and
-// hover the user has): each chip of a working request replaced, and the list chip's title.
-function updateSteps() {
-  for (const t of S.threads) {
-    if (!t.request) continue;
-    updateChips(t);
-    const row = $('side-list').querySelector(`.thread-row[data-id="${t.id}"] .chip.request`);
-    if (row) row.title = requestLabel(t.request);
-  }
 }
 // thread t's request chips drawn again in place
 function updateChips(t) {
@@ -1798,22 +1771,21 @@ function anglesView(unit, gnode) {
 }
 
 // ---- data -------------------------------------------------------------------
-async function refreshReview(force) {
+// The angles and the build's status, and (comments, unless false: htmx polls the list itself)
+// the comments list; a change of the threads is drawn by onThreads (desk:threads).
+async function refreshReview(force, comments = true) {
   if (!S.project) return;
-  const [threads, angles, status] = await Promise.all([
-    api(`/api/p/${S.project}/comments`), api(`/api/p/${S.project}/angles`), api(`/api/p/${S.project}/status`)]);
-  const changed = JSON.stringify([threads, angles]) !== JSON.stringify([S.threads, S.angles]);
-  // only a working request's step changed (store.step, every few seconds): its chips updated in place
-  const stepOnly = changed && JSON.stringify([withoutSteps(threads), angles]) === JSON.stringify([withoutSteps(S.threads), S.angles]);
-  S.threads = threads; S.angles = angles; S.repo = status.repo;
+  const [angles, status] = await Promise.all([api(`/api/p/${S.project}/angles`), api(`/api/p/${S.project}/status`),
+    comments ? reloadComments() : null]);
+  const changed = JSON.stringify(angles) !== JSON.stringify(S.angles);
+  S.angles = angles; S.repo = status.repo;
   const watched = B.watch;          // a build this page saw running reloads the page itself (buildDone)
   if (!B.reloading) showBuild(status.compile);
   const fromBuild = status.compile && status.compile.build && status.compile.build.bundle === status.bundle;
   if (status.bundle !== S.manifest.bundle_id && !(fromBuild && watched)) newBundle(status.bundle);
   updateStale();
-  if (stepOnly && !force) updateSteps();
-  else if (changed || force) { drawList(); drawDetail(force); drawCommentMarks(); updatePins(); if (groundingMarks) groundingMarks.refreshPop(); }
-  else if (detailBehind) drawDetail();   // a redraw skipped while typing, with comments that did not change since
+  if (changed || force) { drawList(); drawDetail(force); }
+  else if (detailBehind) drawDetail();   // a redraw skipped while typing, with angles that did not change since
   if (statusMarks) statusMarks.update();   // status marks: a new plan after a republish
   if (activity.open.size) await refreshActivity();   // the Details open, each a fetch
 }
@@ -1821,6 +1793,8 @@ async function refreshReview(force) {
 async function loadProject(id) {
   storePlace();                     // the place in the project being left
   S.project = id; placed = false;
+  // the server renders this project's comments in the page next time (server.py index)
+  document.cookie = `rd_project=${encodeURIComponent(id)}; path=/; max-age=31536000; SameSite=Strict`;
   S.docs.clear(); S.selected = null; S.planCheck = null; S.planStamp = undefined; S.planFiles = undefined;
   clearEditor();
   const loading = say('Loading…');   // cleared at the end unless the reviewer was told something meanwhile (a save)
@@ -1830,6 +1804,10 @@ async function loadProject(id) {
   await refreshReview(true);
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem('rd-place-' + id) || 'null'); } catch (e) { /* private mode */ }
+  // a thread named in the URL (?thread=, rendered in the page by the server) is the one selected
+  const named = urlThread;
+  urlThread = null;   // the page's first project only
+  if (named && S.threads.some((t) => t.id === named)) saved = { ...(saved || {}), sel: { kind: 'thread', id: named } };
   await putPlace(saved || {});
   unsay(loading);
 }
@@ -2297,6 +2275,130 @@ function wireSettings() {
 }
 
 // ---- wiring -----------------------------------------------------------------
+// The comments pane's htmx requests and answers (see "the comments pane" above).
+const kept = { open: new Set(), chips: new Set(), scroll: new Map(), focus: null };   // what a swap must not undo
+// after a swap, in the same task (before the page is drawn): the confirmations and Details open again, a
+// Details list scrolled as it was (the steps in view stay in place), the focus back in a confirmation
+function restoreUi() {
+  for (const d of document.querySelectorAll('details.confirm[id]')) if (kept.open.has(d.id) && !d.open) d.open = true;
+  for (const chip of document.querySelectorAll('.request-chip[data-chip]')) {
+    openChip(chip, kept.chips.has(chip.dataset.chip));
+    const list = chip.querySelector('.request-activity'), was = kept.scroll.get(chip.dataset.chip);
+    if (list && was && was[0]) list.scrollTop = was[0] + list.scrollHeight - was[1];
+  }
+  kept.scroll.clear();
+  if (kept.focus) {
+    const box = document.getElementById(kept.focus[0]), b = box && box.open && box.querySelector(kept.focus[1]);
+    if (b) b.focus();
+    kept.focus = null;
+  }
+}
+function wireComments() {
+  document.addEventListener('desk:threads', (ev) => onThreads(ev.detail.was));
+  document.addEventListener('htmx:configRequest', (ev) => {
+    const elt = ev.detail.elt, p = ev.detail.parameters;
+    // a fragment polled again: the server answers 304, and nothing is swapped, when it did not change
+    if (ev.detail.verb === 'get' && elt.dataset && elt.dataset.etag) ev.detail.headers['If-None-Match'] = `"${elt.dataset.etag}"`;
+    // a source anchor as sent: edited in the editor since it was taken? (sentAnchor; the server refuses one that was)
+    if (p.anchor) { try { p.anchor = JSON.stringify(sentAnchor(JSON.parse(p.anchor))); } catch (e) { /* not JSON: the server says so */ } }
+  });
+  // the polls wait while the page is hidden; it refreshes when shown again (visibilitychange)
+  document.addEventListener('htmx:beforeRequest', (ev) => {
+    if ((document.hidden || !S.user) && ev.detail.elt.dataset && ev.detail.elt.dataset.poll) ev.preventDefault();
+  });
+  document.addEventListener('htmx:responseError', (ev) => {
+    const xhr = ev.detail.xhr;
+    let data = null;
+    try { data = JSON.parse(xhr.responseText); } catch (e) { /* not JSON */ }
+    if (xhr.status === 401) { showLogin(); return; }
+    if (xhr.status === 409 && data && data.gone) refreshReview(true).catch(() => {});   // deleted elsewhere
+    say((data && data.error) || xhr.statusText || `Request failed (${xhr.status})`, true);
+  });
+  document.addEventListener('htmx:sendError', () => say('No answer from the server', true));
+  // the server's events (HX-Trigger, server.py ui): a thread selected (posted), a draft made, a reply sent, a message
+  const selected = (id) => { S.selected = id ? { kind: 'thread', id } : null; syncSelection(); updatePins(); keepPlace(); };
+  document.addEventListener('desk-select', (ev) => selected(ev.detail.id));
+  document.addEventListener('desk-draft', (ev) => { if (ev.detail.id) selected(ev.detail.id); });
+  document.addEventListener('desk-reply-sent', (ev) => setReplyDraft(ev.detail.thread, ''));
+  document.addEventListener('desk-say', (ev) => say(ev.detail.text));
+  // what a swap must not undo: a confirmation open, a chip's Details open, its list's scroll, the focus in a confirmation
+  const remember = (ev) => {
+    const root = ev.detail.target;
+    if (!root || !root.querySelectorAll) return;
+    for (const list of root.querySelectorAll('.request-chip.open[data-chip] .request-activity')) {
+      kept.scroll.set(list.closest('.request-chip').dataset.chip, [list.scrollTop, list.scrollHeight]);
+    }
+    const f = document.activeElement, box = f && root.contains(f) && f.closest('details.confirm[id]');
+    if (box) kept.focus = [box.id, f.classList.contains('cancel') ? 'button.cancel' : 'button.danger'];
+  };
+  document.addEventListener('htmx:beforeSwap', remember);
+  document.addEventListener('htmx:oobBeforeSwap', remember);
+  document.addEventListener('htmx:afterSwap', restoreUi);
+  document.addEventListener('htmx:oobAfterSwap', restoreUi);
+  document.addEventListener('htmx:load', (ev) => {
+    const root = ev.detail.elt;
+    if (!root.querySelectorAll) return;
+    // a reply box shows its unsent text again (kept per thread across a reload: replyStore)
+    for (const box of root.querySelectorAll('textarea[data-reply-for]')) if (!box.value) box.value = replyStore()[box.dataset.replyFor] || '';
+    if (root.id === 'comments-list' || root.querySelector('#threads-json')) readThreads();
+  });
+  // a confirmation: its question focused when it opens; Esc or Cancel closes it
+  document.addEventListener('toggle', (ev) => {
+    const d = ev.target;
+    if (!d.matches || !d.matches('details.confirm[id]')) return;
+    if (d.open) kept.open.add(d.id); else kept.open.delete(d.id);
+  }, true);
+  const closeConfirm = (d) => { d.open = false; d.querySelector('summary').focus(); };
+  document.addEventListener('click', (ev) => {
+    const t = ev.target;
+    const ask = t.closest('details.confirm > summary');
+    if (ask) {   // opened here, its question focused at once
+      ev.preventDefault();
+      const d = ask.parentElement;
+      d.open = !d.open;
+      if (d.open) { kept.open.add(d.id); d.querySelector('button.danger').focus(); } else kept.open.delete(d.id);
+      return;
+    }
+    const cancel = t.closest('details.confirm button.cancel');
+    if (cancel) { closeConfirm(cancel.closest('details')); return; }
+    const yes = t.closest('details.confirm button.danger');   // answered: not opened again by the swap after it
+    if (yes) kept.open.delete(yes.closest('details').id);
+    const details = t.closest('.request-chip [data-activity]');
+    if (details) { const chip = details.closest('.request-chip'); openChip(chip, !kept.chips.has(chip.dataset.chip)); details.focus(); return; }
+    const go = t.closest('#detail a.go-anchor');
+    if (go) {
+      ev.preventDefault();
+      const thread = S.threads.find((x) => x.id === go.dataset.go);
+      if (thread) goAnchor(thread).catch((e) => say(e.message, true));
+      return;
+    }
+    const row = t.closest('#comments-list .thread-row');
+    if (row && !t.closest('.row-actions')) select({ kind: 'thread', id: row.dataset.id });
+  });
+  document.addEventListener('keydown', (ev) => {
+    const t = ev.target;
+    if (ev.key === 'Escape' && t.closest) {
+      const d = t.closest('details.confirm[open]');
+      if (d) { ev.preventDefault(); ev.stopPropagation(); closeConfirm(d); }
+    }
+    // Ctrl+Enter (Cmd+Enter) in a box of a server-rendered form sends it, as its button does; an empty box sends nothing
+    if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey) && !ev.isComposing && t.matches('textarea') && t.form && t.form.hasAttribute('hx-post')) {
+      ev.preventDefault();
+      if (t.value.trim()) t.form.requestSubmit();
+    }
+  }, true);
+  document.addEventListener('input', (ev) => {
+    if (ev.target.matches('textarea[data-reply-for]')) setReplyDraft(ev.target.dataset.replyFor, ev.target.value);
+  });
+}
+// a server-rendered request chip's Details (its last steps, in the chip): open or closed, and so it stays across polls
+function openChip(chip, open) {
+  if (open) kept.chips.add(chip.dataset.chip); else kept.chips.delete(chip.dataset.chip);
+  chip.classList.toggle('open', open);
+  const b = chip.querySelector('[data-activity]');
+  if (b) { b.setAttribute('aria-expanded', String(open)); b.textContent = open ? 'Hide details' : 'Details'; }
+}
+
 function wire() {
   wireSettings();
   for (const b of document.querySelectorAll('.tabs button[data-tab]')) {
@@ -2306,8 +2408,14 @@ function wire() {
     });
   }
   $('filter').addEventListener('input', drawList);
-  $('side-filter').addEventListener('input', drawList);
-  $('open-only').addEventListener('change', () => { drawList(); drawCommentMarks(); updatePins(); });
+  // the comments list's filter and "open only" are the server's (sent with each htmx request)
+  let filtering = 0;
+  $('side-filter').addEventListener('input', () => {
+    drawList();
+    clearTimeout(filtering);
+    if (S.sideTab === 'comments') filtering = setTimeout(() => reloadComments().catch(() => {}), 200);
+  });
+  $('open-only').addEventListener('change', () => { drawCommentMarks(); updatePins(); reloadComments().catch(() => {}); });
   // the Comments toggle: comment marks in the editor and pins in the PDF (a new comment's pin stays)
   try { S.commentsHidden = localStorage.getItem('rd-comments') === 'off'; } catch (e) { /* storage blocked: shown */ }
   $('comments-toggle').setAttribute('aria-pressed', String(!S.commentsHidden));
@@ -2347,6 +2455,7 @@ function wire() {
   window.addEventListener('pagehide', storePlace);
   window.addEventListener('beforeunload', (ev) => { if (dirtyFiles().length) { ev.preventDefault(); ev.returnValue = ''; } });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && S.project) refreshReview().catch(() => {}); });
+  wireComments();
   // what held a redraw back ended (busyTyping): the redraw skipped meanwhile (catchUp)
   $('detail').addEventListener('compositionstart', () => { composing = true; });
   $('detail').addEventListener('compositionend', () => { composing = false; catchUp(); });
@@ -2355,7 +2464,8 @@ function wire() {
     composing = false;
     catchUp();
   });
-  // the comments every 20 s; every 4 s while an @claude request is queued or being worked on (TIMING)
+  // the angles and the build's status every 20 s; every 4 s while an @claude request is queued or being
+  // worked on (TIMING); the comments list polls itself at the same pace (htmx, render.py comments_list)
   let lastRefresh = Date.now();
   setInterval(() => {
     if (document.hidden || !S.project || !S.user) return;
@@ -2363,7 +2473,7 @@ function wire() {
     const pending = (S.threads || []).some((t) => t.request);
     if (!pending && Date.now() - lastRefresh < 5 * TIMING.poll) { live.then(() => { polls++; }); return; }
     lastRefresh = Date.now();
-    Promise.all([live, refreshReview().catch(() => {})]).then(() => { polls++; });
+    Promise.all([live, refreshReview(false, false).catch(() => {})]).then(() => { polls++; });
   }, TIMING.poll);
 
   // the age of each step shown (requestChip) goes on between the polls
@@ -2374,7 +2484,9 @@ function wire() {
   // the divider between a list and the detail panel (the pair moves between panes, see placeDetail)
   const hbar = $('split-detail');
   hbar.addEventListener('pointerdown', (ev) => {
-    const list = hbar.previousElementSibling, start = ev.clientY, height = list.getBoundingClientRect().height;
+    let list = hbar.previousElementSibling;   // the list shown before it (the comments or the items to decide)
+    while (list && list.hidden) list = list.previousElementSibling;
+    const start = ev.clientY, height = list.getBoundingClientRect().height;
     hbar.setPointerCapture(ev.pointerId);
     const move = (e) => { list.style.flex = `0 0 ${Math.max(80, height + e.clientY - start)}px`; };
     const up = () => { hbar.removeEventListener('pointermove', move); hbar.removeEventListener('pointerup', up); };
@@ -2434,6 +2546,7 @@ async function boot() {
   placeDetail();
   wire();
   // hitlBase(path): the selected hitl item's base revision when `path` is one of its places, else null
+  S.listFresh = true;   // the comments list rendered in the page: used as it is when its project is loaded (reloadComments)
   window.reviewDesk = { S, pdf, cm, layout, openFile, save, refreshPlanCheck, hitlBase: hitl.baseFor,          // for the browser tests and for debugging
                         timing: TIMING, get polls() { return polls; } };
   // diff gutter: changes against the hitl item's base or HEAD, in the editor and the PDF (diff.js)
