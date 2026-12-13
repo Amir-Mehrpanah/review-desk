@@ -19,12 +19,15 @@ its own data in `var/`.
 - LuaLaTeX, only for warm builds and the two fast compile levels.
 - The Claude Code CLI (`claude`), only for `@claude` requests.
 - Node 18+ and `playwright-core`, only for the browser tests.
-- The Claude skills in `skills/` (orchestrator, relay, academic-writing,
+- The Claude skills (orchestrator, relay, academic-writing,
   academic-critique, citation-grounding, rigorous-math), only for the writing
-  loop and citation grounding. `skills/sync.sh install` copies them into
-  `~/.claude/skills`; `skills/sync.sh` copies the installed ones back here.
-  The list is derived: orchestrator, relay, and every skill the desk's code or
-  the workflow engine names.
+  loop and citation grounding. They are part of plaude
+  (<https://github.com/Amir-Mehrpanah/plaude>), included here as the git
+  submodule `plaude/` (skills in `plaude/skills/`): clone with
+  `git clone --recurse-submodules`, or run `git submodule update --init` in a
+  clone. plaude's `install.sh` links each skill into `~/.claude/skills`, where
+  the desk's agents and `review-desk.json` look for them; it expects its
+  checkout at `~/.claude/tools` (or `$PLAUDE_TOOLS`).
 
 ## Quick start
 
@@ -159,8 +162,10 @@ on the service's `PATH` (`~/.local/bin` is added).
   resize each; the layout, page and open file survive a reload.
 - **Editor**: Ctrl+S saves into the working tree; Ctrl+F searches; Ctrl+/
   toggles a `%` comment and Alt+Up/Down move lines. A change
-  on disk (an agent, another editor) is merged into unsaved edits at once;
-  only edits on the same lines as the change are refused.
+  on disk (an agent, another editor) is merged into unsaved edits at once, by
+  paragraph: edits in different paragraphs always merge. A paragraph changed on
+  both sides keeps your text in the editor, unsaved and marked amber, and the
+  next Ctrl+S saves it over the disk's.
 - **Live reload**: files, plan files and grounding records changed on disk
   show within seconds.
 - **Items to decide** (`hitl`): each opens its lines and page; Approve and

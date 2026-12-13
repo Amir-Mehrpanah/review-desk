@@ -1,0 +1,3 @@
+[submodule "plaude"]
+	path = plaude
+	url = git@github.com:Amir-Mehrpanah/plaude.git
