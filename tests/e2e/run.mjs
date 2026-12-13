@@ -3679,7 +3679,7 @@ section('plansync', 'the plan sync icon beside the build info: turning while a s
   check('plan sync: the saved paragraph got its marker on disk', at > 0 && /^% plan: \S+$/.test(lines[at - 1]), JSON.stringify(lines.slice(Math.max(0, at - 2), at + 1)));
 });
 
-section('editor', 'editor search; logging in again after the session ended', async () => {
+section('editor', 'editor search; Ctrl+wheel text size; logging in again after the session ended', async () => {
   await login();
   await openFile(plan.hitlFile);
   // editor search: whitespace-run matching, Enter steps and keeps the box, the "k of n" count, Esc closes
@@ -3722,6 +3722,57 @@ section('editor', 'editor search; logging in again after the session ended', asy
     const closed = await find();
     check('editor search: Esc closes the box and clears the match marks', !closed.open && closed.marks === 0, JSON.stringify(closed));
     await page.evaluate((v) => window.reviewDesk.cm.setValue(v), before);
+  }
+
+  // -- Ctrl+wheel over the editor sets its text size, not the page zoom; marks stay on their text; kept across a reload --
+  {
+    const t = await addComment(plan.clickLine, 'Font size check.');
+    const sel = `.CodeMirror .rd-cmt[data-thread="${t.id}"]`;
+    await page.click('.CodeMirror-line >> nth=0', { position: { x: 2, y: 2 } });
+    await idle();
+    const look = () => page.evaluate((s) => {
+      const { cm } = window.reviewDesk, el = document.querySelector(s), line = document.querySelector('.CodeMirror-line');
+      const r = el && el.getBoundingClientRect(), text = el && document.createRange();
+      if (text) text.selectNodeContents(el);
+      const tr = text && text.getClientRects()[0];
+      // where CodeMirror computes the marked text is (its measured coordinates), and the line number beside it
+      const m = el && cm.getAllMarks().find((k) => k.className && k.className.includes('rd-cmt')), from = m && m.find().from;
+      const c = from && cm.charCoords(from, 'window');
+      // the element under the middle of the first marked character, where CodeMirror says it is
+      const hit = c && document.elementFromPoint(c.left + 2, (c.top + c.bottom) / 2);
+      const num = from && [...document.querySelectorAll('.CodeMirror-linenumber')].find((n) => n.textContent === String(from.line + 1));
+      const nr = num && num.getBoundingClientRect();
+      return { font: parseFloat(getComputedStyle(line).fontSize), dpr: window.devicePixelRatio, vv: window.visualViewport.scale,
+               mark: r && [r.left, r.top, r.height], text: tr && [tr.left, tr.top], cm: c && [c.left, c.top],
+               hit: !!hit && !!hit.closest(s),
+               num: nr && [nr.top, nr.height] };
+    }, sel);
+    const near = (a, b, tol = 1.5) => !!a && !!b && a.every((x, i) => Math.abs(x - b[i]) <= tol);
+    // the mark over its text, CodeMirror's measured place of the text on the mark, its line number level with that line
+    const aligned = (v) => !!v.mark && near(v.mark.slice(0, 2), v.text) && v.hit && !!v.cm && near([v.mark[0]], [v.cm[0]]) &&
+      !!v.num && near([v.num[0]], [v.cm[1]]);
+    const before = await look();
+    const box = await page.$eval('.CodeMirror-scroll', (el) => { const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+    await page.mouse.move(box.x, box.y);
+    await page.keyboard.down('Control');
+    await page.mouse.wheel(0, -100);
+    await page.mouse.wheel(0, -100);
+    await page.mouse.wheel(0, -100);
+    await page.keyboard.up('Control');
+    await idle();
+    const grown = await look();
+    check('Ctrl+wheel over the editor makes its text larger, the page zoom unchanged, the comment mark still over its text and line number',
+      grown.font > before.font && grown.dpr === before.dpr && grown.vv === before.vv && aligned(before) && aligned(grown) &&
+      grown.mark[2] > before.mark[2], JSON.stringify([before, grown]));
+    await page.reload();
+    await page.waitForSelector('.page[data-loaded]', { timeout: 60000 });
+    await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.hitlFile, { timeout: 10000 }).catch(() => {});
+    await page.waitForSelector(sel, { timeout: 10000 }).catch(() => {});
+    await idle();
+    const after = await look();
+    check('the editor\'s text size survives a reload (per viewer, localStorage), the comment mark still over its text',
+      after.font === grown.font && aligned(after), JSON.stringify(after));
+    await page.evaluate(() => { try { localStorage.removeItem('rd-editor-font'); } catch (e) { /* blocked */ } });
   }
 
   // the session ends (401): logging in again keeps the project and the unsaved edits

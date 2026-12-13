@@ -244,7 +244,8 @@ details.body summary { cursor: pointer; color: var(--muted); }
 
 /* editor */
 #editor { flex: 1; min-height: 0; position: relative; }
-#editor .CodeMirror { position: absolute; inset: 0; height: auto; font: 12.5px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+/* --rd-editor-font: the editor's text size, set by Ctrl+wheel over it (main.js EDITOR_FONT) */
+#editor .CodeMirror { position: absolute; inset: 0; height: auto; font: var(--rd-editor-font, 12.5px)/1.5 ui-monospace, Menlo, Consolas, monospace; }
 /* CodeMirror colours through the tokens above: the same as the vendored default in light mode */
 .CodeMirror { background: var(--cm-bg); color: var(--cm-text); }
 .CodeMirror-gutters { background-color: var(--cm-gutter-bg); border-right-color: var(--cm-gutter-line); }

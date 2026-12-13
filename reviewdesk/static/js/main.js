@@ -139,6 +139,7 @@ $('logout').addEventListener('click', async () => {
 });
 
 // ---- editor ----------------------------------------------------------------
+const EDITOR_FONT = { def: 12.5, min: 8, max: 32, step: 1 };   // px: the editor's text size under Ctrl+wheel
 const toggleLineComment = (ed) => ed.isReadOnly() ? CM.Pass : ed.toggleComment();
 function makeEditor() {
   cm = CM($('editor'), {
@@ -152,6 +153,24 @@ function makeEditor() {
       'Alt-Up': 'swapLineUp', 'Alt-Down': 'swapLineDown',
     },
   });
+  // Ctrl+wheel over the editor sets its text size (the CSS variable --rd-editor-font), not
+  // the page's zoom; kept per viewer in localStorage. cm.refresh() remeasures the lines, so
+  // marks, icons, gutters and popovers follow the new size.
+  const wrap = cm.getWrapperElement();
+  const setFont = (px) => { wrap.style.setProperty('--rd-editor-font', px + 'px'); cm.refresh(); };
+  let fontPx = EDITOR_FONT.def;
+  try { fontPx = Number(localStorage.getItem('rd-editor-font')) || EDITOR_FONT.def; } catch (e) { /* private mode */ }
+  fontPx = Math.min(EDITOR_FONT.max, Math.max(EDITOR_FONT.min, fontPx));
+  if (fontPx !== EDITOR_FONT.def) setFont(fontPx);
+  wrap.addEventListener('wheel', (ev) => {
+    if (!ev.ctrlKey && !ev.metaKey) return;
+    ev.preventDefault();
+    if (!ev.deltaY) return;
+    const next = Math.min(EDITOR_FONT.max, Math.max(EDITOR_FONT.min, fontPx + (ev.deltaY < 0 ? EDITOR_FONT.step : -EDITOR_FONT.step)));
+    if (next === fontPx) return;
+    fontPx = next; setFont(fontPx);
+    try { localStorage.setItem('rd-editor-font', String(fontPx)); } catch (e) { /* private mode */ }
+  }, { passive: false });
   cm.addKeyMap(findBar(cm));   // search box: Ctrl+F, Enter next, Shift+Enter previous, Esc closes
   cm.on('change', () => {
     const cur = S.current && S.docs.get(S.current);
