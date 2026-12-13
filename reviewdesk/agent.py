@@ -299,6 +299,9 @@ class Agent:
         # wait for the session's own background work (a workflow it started) instead of
         # ending the run before the answer is posted; the time limits still bound it
         env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] = "0"
+        # a desk session answers a request by editing files itself; a user hook that keeps
+        # an interactive main session from editing (orchestrator role) lets this one through
+        env["CLAUDE_ALLOW_DIRECT_EDITS"] = "1"
         messages = [e["message"] for e in asked]
         mine = set(messages)
         result, tasks, said_last = {}, {}, None

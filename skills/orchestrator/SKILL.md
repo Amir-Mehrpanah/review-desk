@@ -6,7 +6,7 @@ description: Procedure for an orchestrating agent that coordinates several role 
 # Orchestrator
 
 The generic procedure for running roles on a unit of work. A unit is whatever the calling skill works
-on; a role is any briefed agent. The orchestrator never writes the unit itself. It fixes each working
+on; a role is any briefed agent. The orchestrator never edits a file itself. It fixes each working
 agent's relay descriptor and gives the agent either the resolved rule text, pasted into the brief, or
 the exact resolve command with that descriptor to run itself; the agent never chooses a descriptor
 or opens a skill file. This file holds no rules; they are selected by `routing.json` and delivered by the

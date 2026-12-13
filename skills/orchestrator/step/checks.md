@@ -11,8 +11,8 @@ by eye, and the report waits for them.
 
 ## When a check fails
 
-- A change outside the scope: the orchestrator does not fix the text itself. It undoes the
-  out-of-scope part of the change and records it in the ledger as parked for the unit concerned.
+- A change outside the scope: the orchestrator edits nothing itself. An agent undoes the
+  out-of-scope part, and the orchestrator records it in the ledger as parked for the unit concerned.
 - A commit made during the run: stop, and tell the user what was committed; do not rewrite history.
 - A failed domain check: send it to the writer as a BLOCKING item, within the round cap.
 - A check that still fails at the cap is reported as failed, with its output, never hidden.

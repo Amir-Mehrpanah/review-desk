@@ -20,10 +20,10 @@
    Agents sharing any of these are dependent: fix the shared piece in each brief, or run them in order.
 10. A format or interface a running agent depends on is not changed until it finishes; a change
     afterwards is a new task for that agent.
-11. Mechanical edits (a rename, a config value, a decided one-line code fix, a commit, a restart) the
-    orchestrator does itself. It never edits prose: a change to a unit's text, a gate's or check's
-    finding included, goes to the unit's writer through the revise path. A fully specified task runs
-    on sonnet; design, diagnosis, critique and writing keep the session's model.
+11. The orchestrator only runs commands (commits, pushes, restarts, scripts, relay calls, reading).
+    Every file edit, mechanical ones included, goes to an agent; a fully specified edit runs on
+    sonnet, and a prose change goes to the unit's writer through the revise path. A PreToolUse hook
+    refuses the main session's edits. Design, diagnosis, critique and writing keep the session's model.
 12. Ask the user only when instructions conflict or are unclear; otherwise decide, deliver, and
     report the choice.
 13. Every agent has an id: its plan node's id with role and round (`<node-id> writer r2`), else a
