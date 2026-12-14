@@ -57,9 +57,12 @@ def map_range(start, end, ops):
 
     Edits before the range shift it; an insertion at its start goes before it, at its end
     after it; edits strictly inside change its extent; an op that replaces exactly
-    [start, end) maps the range onto the inserted text. An op that cuts across a boundary
-    removes the deleted part from the range and leaves its inserted text outside. A range
-    with no surviving text (all deleted, or only replaced by a larger edit) is "deleted"."""
+    [start, end) maps the range onto the inserted text. An op whose deleted span contains the
+    range maps it onto the op's whole inserted text. An op that cuts across one boundary keeps
+    the part of the range outside the op and extends the range on that side to cover the op's
+    inserted text (a cut at the start puts the start at the op's output start, a cut at the
+    end puts the end at the op's output end). "deleted" only when no text of the range
+    survives: all of it deleted by ops that insert nothing."""
     if not 0 <= start <= end:
         raise ValueError("bad range [{}, {})".format(start, end))
     check_ops(max([end] + [o[0] + o[1] for o in ops]), ops)
@@ -71,14 +74,14 @@ def map_range(start, end, ops):
             if stop <= start:
                 pass                             # wholly before the start
             elif offset < start:
-                new_start = stop + delta + change    # the start is cut: right after the op's output
+                new_start = offset + delta           # the start is cut: the op's output joins the range
             else:
                 new_start = start + delta
         if new_end is None:
             if stop <= end and (deleted > 0 or offset < end):
                 pass                             # wholly before the end (an insertion at it is after)
             elif offset < end < stop:
-                new_end = offset + delta         # the end is cut: right before the op's output
+                new_end = offset + delta + len(inserted)    # the end is cut: the op's output joins the range
             else:
                 new_end = end + delta
         if new_start is not None and new_end is not None:

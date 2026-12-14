@@ -47,11 +47,23 @@ class MapTest(unittest.TestCase):
     def test_deleted(self):
         self.assertEqual(journal.map_range(10, 15, [[10, 5, ""]]), D)
         self.assertEqual(journal.map_range(10, 15, [[8, 10, ""]]), D)
-        self.assertEqual(journal.map_range(10, 15, [[8, 10, "zzz"]]), D)
+        self.assertEqual(journal.map_range(10, 15, [[8, 10, ""]]), D)        # contained in a pure deletion
+        self.assertEqual(journal.map_range(10, 15, [[8, 4, ""], [12, 6, ""]]), D)
+
+    def test_inside_a_replaced_span_maps_onto_the_replacement(self):
+        self.assertEqual(journal.map_range(10, 15, [[8, 10, "zzz"]]), (8, 11))
+        self.assertEqual(journal.map_range(10, 15, [[10, 10, "zzz"]]), (10, 13))
+        text = "A. First paragraph. B."
+        s = text.index("paragraph")
+        ops = [[3, 16, "New sentence."]]
+        a, b = journal.map_range(s, s + 9, ops)
+        self.assertEqual(journal.apply_ops(text, ops)[a:b], "New sentence.")
 
     def test_straddle_keeps_surviving_text(self):
-        self.assertEqual(journal.map_range(10, 20, [[8, 4, "XY"]]), (10, 18))   # cut at the start: 10..12 gone
-        self.assertEqual(journal.map_range(10, 20, [[18, 4, "XY"]]), (10, 18))  # cut at the end
+        self.assertEqual(journal.map_range(10, 20, [[8, 4, "XY"]]), (8, 18))    # cut at the start: covers XY
+        self.assertEqual(journal.map_range(10, 20, [[18, 4, "XY"]]), (10, 20))  # cut at the end: covers XY
+        self.assertEqual(journal.map_range(10, 20, [[8, 4, ""]]), (8, 16))
+        self.assertEqual(journal.map_range(10, 20, [[18, 4, ""]]), (10, 18))
 
     def test_multiple_ops(self):
         ops = [[0, 0, "ab"], [5, 1, ""], [12, 0, "Q"], [30, 2, "z"]]
