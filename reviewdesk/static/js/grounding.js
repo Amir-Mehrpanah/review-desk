@@ -99,9 +99,9 @@ export class Grounding {
 
   // The records as the server has them now (it rereads cited_papers/grounding.json when
   // it changes); `stamp` changes with them, so the page's live poll reloads only then.
-  async load(project) {
+  async load(project, given) {
     const seq = this.seq = (this.seq || 0) + 1;
-    const data = await this.app.api(`/api/p/${project}/grounding`);
+    const data = await (given || this.app.api(`/api/p/${project}/grounding`));
     if (seq !== this.seq) return;           // a later load is on its way
     this.stamp = data && data.stamp;
     this.cites = (data && data.citations) || [];

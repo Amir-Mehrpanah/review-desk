@@ -63,6 +63,18 @@ async function api(path, body) {
   return data;
 }
 
+// The data the server embedded in the page (<script id="boot">: what the endpoints answer, server.py
+// boot_script): used once for the project the page opened with, so the start fetches none of it.
+let BOOT = null;
+try { BOOT = JSON.parse(document.getElementById('boot').textContent); } catch (e) { /* none: fetched */ }
+function embedded(project, key, path) {
+  if (BOOT && BOOT.project === project && BOOT[key] !== undefined) {
+    const data = BOOT[key]; delete BOOT[key];
+    return Promise.resolve(data);
+  }
+  return api(path);
+}
+
 // The message line. -> the message's number, for unsay
 function say(text, isError) {
   const el = $('message');
@@ -683,7 +695,7 @@ function refreshPlanCheck(list = true) {
   if (planCheckRun) return (planCheckAgain = planCheckAgain || planCheckRun.then(() => { planCheckAgain = null; return refreshPlanCheck(list); }));
   const project = S.project;
   // the check first, then the tree: the editor marks are in place once the tree shows a change
-  planCheckRun = api(`/api/p/${project}/plancheck`).then((check) => {
+  planCheckRun = embedded(project, 'plancheck', `/api/p/${project}/plancheck`).then((check) => {
     if (project !== S.project) return null;
     if (JSON.stringify(check) !== JSON.stringify(S.planCheck)) {
       S.planCheck = check;
@@ -1136,7 +1148,7 @@ function ago(iso) {
 // threads is shown by onThreads (desk:threads).
 async function refreshReview(force, comments = true, detail = true) {
   if (!S.project) return;
-  const [status] = await Promise.all([api(`/api/p/${S.project}/status`), comments ? reloadComments() : null, detail ? refreshDetail() : null]);
+  const [status] = await Promise.all([embedded(S.project, 'status', `/api/p/${S.project}/status`), comments ? reloadComments() : null, detail ? refreshDetail() : null]);
   S.repo = status.repo;
   const watched = B.watch;          // a build this page saw running reloads the page itself (buildDone)
   if (!B.reloading) showBuild(status.compile);
@@ -1178,13 +1190,13 @@ async function loadPdf(place) {
 // The bundle's manifest, plan, hitl and SyncTeX index.
 async function fetchBundle(id) {
   const [info, plan, hitl, sync, syncLines, labels] = await Promise.all([
-    api(`/api/p/${id}/manifest`), api(`/api/p/${id}/plan`), api(`/api/p/${id}/hitl`),
+    embedded(id, 'manifest', `/api/p/${id}/manifest`), embedded(id, 'plan', `/api/p/${id}/plan`), embedded(id, 'hitl', `/api/p/${id}/hitl`),
     api(`/api/p/${id}/synctex`), api(`/api/p/${id}/synctex/lines`),   // the server's forward lookups (sync.js)
-    api(`/api/p/${id}/labels`).catch(() => null)]);   // a server without labels: no label has a place
+    embedded(id, 'labels', `/api/p/${id}/labels`).catch(() => null)]);   // a server without labels: no label has a place
   S.manifest = info.manifest; S.repo = info.repo; S.plan = plan; S.hitl = hitl; S.sync = new SyncIndex(sync, syncLines);
   S.labels = new LabelIndex(labels);
   S.files = new Set(S.manifest.source.files.map((f) => f.path));
-  if (groundingMarks) groundingMarks.load(id).catch((e) => say(e.message, true));   // grounding
+  if (groundingMarks) groundingMarks.load(id, embedded(id, 'grounding', `/api/p/${id}/grounding`)).catch((e) => say(e.message, true));   // grounding
   refreshPlanCheck(false);          // plan markers (the plan tree: the page's own, or fetched again by reloadBundle)
   drawFiles();
   const src = S.manifest.source;
@@ -1560,7 +1572,7 @@ function markFile() {
 const modelName = (m) => (m ? m[0].toUpperCase() + m.slice(1) : 'Claude\'s default model');
 
 async function loadSettings(id) {
-  const out = await api(`/api/p/${id}/settings`);
+  const out = await embedded(id, 'settings', `/api/p/${id}/settings`);
   S.defaultModel = out.default_model; S.models = out.models;
   S.engine = out.engine; S.engines = out.engines || [];   // the project's LaTeX engine; null: no build
   drawSettings();

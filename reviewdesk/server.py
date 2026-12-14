@@ -556,11 +556,9 @@ class Handler(BaseHTTPRequestHandler):
             project, what, rest = parts[2], parts[3], parts[4:]
             directory, manifest = self.app.bundle(project)
             if get and what == "manifest" and not rest:
-                return self.send_json({"manifest": manifest, "repo": self.app.disk_status(project, manifest)})
+                return self.send_json(self.manifest_data(project, manifest))
             if get and what == "status" and not rest:
-                return self.send_json({"bundle": manifest["bundle_id"],
-                                       "repo": self.app.disk_status(project, manifest),
-                                       "compile": self.app.builds.status(project)})
+                return self.send_json(self.status_data(project, manifest))
             if what == "compile" and not rest:
                 if post:
                     body = self.read_json() or {}
@@ -570,8 +568,7 @@ class Handler(BaseHTTPRequestHandler):
                 if get:
                     return self.send_json(self.app.builds.status(project))
             if get and what == "grounding" and not rest:   # live grounding (App.grounding)
-                stamp, data = self.app.grounding(project, directory, manifest)
-                return self.send_json(dict(data, stamp=stamp))
+                return self.send_json(self.grounding_data(project, directory, manifest))
             if post and what == "grounding" and rest == ["redo"]:   # redo a grounding check
                 return self.redo_grounding(project, directory, manifest, user)
             if post and what == "grounding" and rest == ["unsaved"]:   # the editor's unsaved text: its icons
@@ -595,7 +592,7 @@ class Handler(BaseHTTPRequestHandler):
             if get and what == "labels" and not rest:   # the labels' exact places (bundle.label_marks_read); none in an older bundle
                 path = os.path.join(directory, "labels.json")
                 if not os.path.isfile(path):
-                    return self.send_json({"version": 1, "labels": []})
+                    return self.send_json(self.labels_data(directory))
                 return self.send_file(path, "application/json", {"Cache-Control": "no-cache"})
             if get and what == "plan" and not rest:   # the plan on disk now (App.plan)
                 return self.send_body(self.app.plan(project, directory, manifest), "application/json; charset=utf-8",
@@ -646,8 +643,7 @@ class Handler(BaseHTTPRequestHandler):
             if post and what == "status" and not rest:   # status edit
                 return self.set_status(project, user)
             if get and what == "plancheck" and not rest:   # plan markers: the paragraph changes on disk now
-                return self.send_json(self.plan_check_out(project, directory, manifest) or
-                                      self.plan_check(project, directory, manifest)["out"])
+                return self.send_json(self.plan_check_data(project, directory, manifest))
             if post and what == "plannode" and not rest:   # plan markers: Add node / Remove node
                 return self.plan_node(project, directory, manifest, user)
             if post and what == "pdfwords" and not rest:   # a PDF selection -> its source words
@@ -661,15 +657,54 @@ class Handler(BaseHTTPRequestHandler):
             if post and what == "goal" and len(rest) in (1, 2):   # the Goal tab of a plan node
                 return self.goal(project, directory, manifest, rest, user)
             if what == "settings" and not rest:   # default model: the reviewer's settings
-                st = self.app.store(project)
                 if post:
-                    st.set_default_model(user.name, (self.read_json() or {}).get("default_model"))
-                return self.send_json(dict({"default_model": st.default_model(user.name), "models": sorted(st.models)},
-                                           **self.engine_info(project)))
+                    self.app.store(project).set_default_model(user.name, (self.read_json() or {}).get("default_model"))
+                return self.send_json(self.settings_data(project, user))
             if post and what == "engine" and not rest:   # the project's LaTeX engine, for every viewer
                 self.app.builds.set_engine(project, str((self.read_json() or {}).get("engine") or ""))
                 return self.send_json(self.engine_info(project))
         raise HttpError(404 if get or post else 405, "not found")
+
+    # ---- the data of the endpoints the page's start needs, also embedded in the page (boot_script) ----
+    def manifest_data(self, project, manifest):
+        return {"manifest": manifest, "repo": self.app.disk_status(project, manifest)}
+
+    def status_data(self, project, manifest):
+        return {"bundle": manifest["bundle_id"], "repo": self.app.disk_status(project, manifest),
+                "compile": self.app.builds.status(project)}
+
+    def grounding_data(self, project, directory, manifest):
+        stamp, data = self.app.grounding(project, directory, manifest)
+        return dict(data, stamp=stamp)
+
+    def plan_check_data(self, project, directory, manifest):
+        return self.plan_check_out(project, directory, manifest) or self.plan_check(project, directory, manifest)["out"]
+
+    def settings_data(self, project, user):
+        st = self.app.store(project)
+        return dict({"default_model": st.default_model(user.name), "models": sorted(st.models)}, **self.engine_info(project))
+
+    @staticmethod
+    def labels_data(directory):
+        path = os.path.join(directory, "labels.json")
+        if not os.path.isfile(path):
+            return {"version": 1, "labels": []}
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def boot_script(self, project, directory, manifest, user):
+        """What the page's start would fetch (manifest, plan, hitl, labels, settings, plancheck, grounding,
+        status), as the endpoints answer it, in one <script type="application/json" id="boot">."""
+        with open(os.path.join(directory, "hitl.json"), encoding="utf-8") as handle:
+            hitl = json.load(handle)
+        boot = {"project": project, "manifest": self.manifest_data(project, manifest),
+                "plan": json.loads(self.app.plan(project, directory, manifest)), "hitl": hitl,
+                "labels": self.labels_data(directory), "settings": self.settings_data(project, user),
+                "plancheck": self.plan_check_data(project, directory, manifest),
+                "grounding": self.grounding_data(project, directory, manifest),
+                "status": self.status_data(project, manifest)}
+        text = json.dumps(boot, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+        return '<script type="application/json" id="boot">' + text + "</script>"
 
     def engine_info(self, project):
         """{"engine": the project's build engine, None without a build, "engines": the choices}"""
@@ -720,7 +755,7 @@ class Handler(BaseHTTPRequestHandler):
         pick = next((("plan" if k == "node" else "hitl", query[k][0]) for k in ("node", "item") if query.get(k)), None)
         fill = {"ui:comments": '<div id="comments-list" data-project=""></div>', "ui:detail": render.placeholder(),
                 "ui:plan": '<div id="plan-list" data-project=""></div>', "ui:hitl": '<div id="hitl-list" data-project=""></div>',
-                "ui:plansync": panes.plan_sync(None), "ui:count-plan": "", "ui:count-hitl": "", "ui:count-comments": ""}
+                "ui:plansync": panes.plan_sync(None), "ui:count-plan": "", "ui:count-hitl": "", "ui:count-comments": "", "ui:boot": ""}
         if user and project:
             directory, manifest = self.app.bundle(project)
             ctx = self.ui_ctx(project, directory, manifest, user, poll)
@@ -739,6 +774,10 @@ class Handler(BaseHTTPRequestHandler):
             fill["ui:count-plan"] = str(len(data.plan.get("nodes") or {}) or "")
             fill["ui:count-hitl"] = re.search(r'data-count="(\d*)"', fill["ui:hitl"]).group(1)
             fill["ui:plansync"] = panes.plan_sync(self.app.plan_sync_status(project), project)
+            try:
+                fill["ui:boot"] = self.boot_script(project, directory, manifest, user)
+            except (OSError, ValueError):
+                pass   # the page then fetches each, as a later project switch does
             if pick:
                 fill["ui:detail"] = self.ui_detail(data, ctx, pick)[0]
         with open(os.path.join(STATIC, "index.html"), encoding="utf-8") as handle:

@@ -14,6 +14,7 @@
 <!-- every htmx request (the panes, render.py and panes.py) sends the filters, "open only", "show settled", the selected
      thread or plan node or item, and the poll interval -->
 <body hx-include="#side-filter, #open-only, #show-settled, #filter, #sel-thread, #sel-pick, #desk-poll">
+<!--ui:boot-->
 <input type="hidden" id="sel-thread" name="sel" value="<!--ui:sel-->">
 <input type="hidden" id="sel-pick" name="pick" value="<!--ui:pick-->">
 <input type="hidden" id="desk-poll" name="poll" value="<!--ui:poll-->">
