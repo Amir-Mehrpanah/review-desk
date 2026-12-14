@@ -1906,6 +1906,14 @@ function wireComments() {
   // the plan changed here (desk-plan)
   const selected = (id) => { S.selected = id ? { kind: 'thread', id } : null; syncSelection(); updatePins(); keepPlace(); };
   document.addEventListener('desk-plan', (ev) => { onPlanChanged(ev.detail).catch((e) => say(e.message, true)); });
+  // a comments poll answered with only the changed rows (out of band): the list's own ETag and count move on
+  document.addEventListener('desk-comments-meta', (ev) => {
+    const cl = $('comments-list');
+    if (!cl) return;
+    cl.dataset.etag = ev.detail.etag;
+    cl.dataset.count = ev.detail.count;
+    refreshMarks().catch(() => {});
+  });
   document.addEventListener('desk-select', (ev) => selected(ev.detail.id));
   document.addEventListener('desk-draft', (ev) => { if (ev.detail.id) selected(ev.detail.id); });
   document.addEventListener('desk-reply-sent', (ev) => setReplyDraft(ev.detail.thread, ''));

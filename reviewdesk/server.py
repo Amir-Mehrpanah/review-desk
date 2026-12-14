@@ -97,6 +97,8 @@ class App:
         self.bib_cache = {}   # the current bundle's bib.json, by directory
         self.plan_lock = threading.Lock()   # the live plan (App.plan): per project, its key and JSON
         self.plan_cache = {}
+        self.comments_lock = threading.Lock()   # the comments polls: per ETag sent, the rows it showed (a diff answers the next poll)
+        self.comments_seen = {}
         self.plan_light_cache = {}
         self.sync_lock = threading.Lock()   # SyncTeX lookups: the last bundle's index and its gzipped lines
         self.sync_cache = None
@@ -1078,8 +1080,22 @@ class Handler(BaseHTTPRequestHandler):
             threads = self.comment_threads(project, directory, manifest, user)
             by_id = {t["id"]: t for t in threads}
             if rest == ["comments"]:
-                text, etag = render.comments_list(threads, ctx, q, open_only, sel)
-                return self.send_html(text, etag=etag)
+                key = (project, user, q, open_only, sel, ctx.poll)
+                seen = self.headers.get("If-None-Match", "").strip().strip('"')
+                with self.app.comments_lock:
+                    prev = self.app.comments_seen.get(seen)
+                prev = prev[1] if prev and prev[0] == key else None
+                text, etag, snap, meta = render.comments_poll(threads, ctx, q, open_only, sel, prev=prev)
+                with self.app.comments_lock:
+                    cache = self.app.comments_seen
+                    cache[etag.strip('"')] = (key, snap)
+                    while len(cache) > 32:
+                        cache.pop(next(iter(cache)))
+                if meta is None:
+                    return self.send_html(text, etag=etag)
+                # only the rows that changed: swapped out of band; the list's ETag and count by an event (main.js)
+                return self.send_html(text, etag=etag, extra={"HX-Reswap": "none", "HX-Trigger": json.dumps(
+                    {"desk-comments-meta": {"etag": etag.strip('"'), "count": str(meta["count"])}})})
             if len(rest) == 2 and rest[0] == "thread":
                 thread = by_id.get(rest[1])
                 return self.send_html(render.thread_detail(thread, ctx, thread and self.steps(project, thread)))

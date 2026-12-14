@@ -60,6 +60,27 @@ class ListTest(unittest.TestCase):
         self.assertNotEqual(render.comments_list([thread("c-1", "b")], ctx())[1], etag)
         self.assertNotEqual(render.comments_list(ts, ctx(), selected="c-1")[1], etag)
 
+    def test_a_poll_with_the_previous_snapshot_answers_only_the_changed_rows(self):
+        busy = {"state": "working", "time": "2026-12-01T10:00:00Z"}
+        ts = [thread("c-%d" % i, "text %d" % i, updated="2026-12-0%dT10:00:00Z" % i) for i in range(1, 6)]
+        ts[0] = dict(ts[0], request={"state": "queued", "time": "2026-12-01T10:00:00Z"})   # pending: the poll interval stays
+        full, _, snap, meta = render.comments_poll(ts, ctx())
+        self.assertIsNone(meta)
+        ts[2] = dict(ts[2], request=busy)
+        delta, etag, snap2, meta = render.comments_poll(ts, ctx(), prev=snap)
+        self.assertEqual(meta, {"count": 5})
+        self.assertEqual(delta.count("hx-swap-oob"), 1)
+        self.assertIn("outerHTML:#comments-list .thread-row[data-id='c-3']", delta)
+        self.assertLess(len(delta), len(full) / 3)
+        self.assertEqual(etag, render.comments_list(ts, ctx())[1])
+        added = ts + [thread("c-0", "oldest", updated="2026-11-01T10:00:00Z")]
+        delta, _, _, meta = render.comments_poll(added, ctx(), prev=snap2)
+        self.assertIn('beforeend:#comments-list', delta)
+        delta, _, _, meta = render.comments_poll(ts[:2], ctx(), prev=snap2)
+        self.assertEqual(delta.count('hx-swap-oob="delete:'), 3)
+        reordered = [dict(ts[0], updated="2026-12-09T10:00:00Z")] + ts[1:]
+        self.assertIsNone(render.comments_poll(reordered, ctx(), prev=snap2)[3])
+
     def test_the_list_polls_faster_while_a_request_is_pending(self):
         idle = render.comments_list([thread("c-1", "a")], ctx(poll=1000))[0]
         busy = render.comments_list([thread("c-1", "a", request={"state": "queued", "time": "2026-12-01T10:00:00Z"})],

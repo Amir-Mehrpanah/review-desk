@@ -245,11 +245,18 @@ def comment_row(t, ctx, selected):
 
 
 def comments_list(threads, ctx, q="", open_only=True, selected=None, oob=False):
+    """comments_poll without the snapshot. -> (html, etag)"""
+    return comments_poll(threads, ctx, q, open_only, selected, oob)[:2]
+
+
+def comments_poll(threads, ctx, q="", open_only=True, selected=None, oob=False, prev=None):
     """The comments list: the threads listed (open ones and one's drafts, or all), newest
     first, matching the filter `q`; each row opens its thread (main.js), Resolve or Reopen
     and Delete on the row. Polled by htmx (every poll ms while a request is queued or
     worked on, else every 5 polls) with its ETag; the marks and pins come from ui/marks.
-    -> (html, etag)"""
+    -> (html, etag, snapshot, delta count or None). With `prev`, the snapshot of the list the client shows (its
+    ETag's), a poll answers only the rows that changed, were added or removed, out of
+    band by row id (the 4th item then {count}), when the rows stay in order."""
     needle = (q or "").strip().lower()
 
     def matches(t):
@@ -260,14 +267,52 @@ def comments_list(threads, ctx, q="", open_only=True, selected=None, oob=False):
                   key=lambda t: t.get("updated") or t.get("created") or "", reverse=True)
     pending = any(t.get("request") for t in threads)
     every = ctx.poll if pending else 5 * ctx.poll
-    body = "".join(comment_row(t, ctx, selected) for t in rows) or '<p class="muted pad">{}</p>'.format(
+    html_rows = [(t["id"], comment_row(t, ctx, selected)) for t in rows]
+    body = "".join(h for _, h in html_rows) or '<p class="muted pad">{}</p>'.format(
         "No open comments." if open_only else "No comments yet.")
+    count = sum(1 for t in threads if t["status"] == "open") or ""
     text = '<div{}>{}</div>'.format(
-        attrs(id="comments-list", data_project=ctx.project, data_etag=ETAG_TOKEN, data_count=sum(1 for t in threads if t["status"] == "open") or "", hx_get=ctx.url("comments"),
+        attrs(id="comments-list", data_project=ctx.project, data_etag=ETAG_TOKEN, data_count=count, hx_get=ctx.url("comments"),
               hx_trigger="every {}ms, desk-refresh".format(every), hx_swap="outerHTML", data_poll="1"),
         body)
     text, etag = stamped(text)   # the same ETag in and out of band: the next poll after an action is a 304
-    return (text.replace("<div", '<div hx-swap-oob="true"', 1) if oob else text), etag
+    snap = {"rows": [(i, hashlib.sha1(h.encode("utf-8")).hexdigest()[:12]) for i, h in html_rows], "every": every,
+            "count": count, "html": dict(html_rows)}
+    if prev is not None:
+        delta = comments_delta(prev, snap)
+        if delta is not None:
+            return delta, etag, snap, {"count": count}
+    return (text.replace("<div", '<div hx-swap-oob="true"', 1) if oob else text), etag, snap, None
+
+
+def comments_delta(prev, snap):
+    """The out-of-band rows turning the list of snapshot `prev` into `snap`, or None when
+    the whole list is to be sent: the rows kept change order, one side is empty, or the
+    poll interval changed (the list's own attributes)."""
+    old, new = prev["rows"], snap["rows"]
+    if not old or not new or prev["every"] != snap["every"]:
+        return None
+    oldh, newids = dict(old), {i for i, _ in new}
+    kept_old = [i for i, _ in old if i in newids]
+    kept_new = [i for i, _ in new if i in oldh]
+    if kept_old != kept_new:
+        return None
+
+    def sel(i):
+        return "#comments-list .thread-row[data-id='{}']".format(esc(i))
+    out = []
+    for i, _ in old:
+        if i not in newids:
+            out.append('<div hx-swap-oob="delete:{}"></div>'.format(sel(i)))
+    for n, (i, h) in enumerate(new):
+        if i in oldh:
+            if oldh[i] != h:
+                out.append(snap["html"][i].replace("<div", '<div hx-swap-oob="outerHTML:{}"'.format(sel(i)), 1))
+            continue
+        after = next((j for j, _ in new[n + 1:] if j in oldh), None)
+        where = "beforebegin:" + sel(after) if after else "beforeend:#comments-list"
+        out.append(snap["html"][i].replace("<div", '<div hx-swap-oob="{}"'.format(where), 1))
+    return "".join(out)
 
 
 def stamped(text):
