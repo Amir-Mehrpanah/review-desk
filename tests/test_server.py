@@ -627,20 +627,22 @@ class LiveGroundingTest(helpers.ServerMixin, unittest.TestCase):
         self.assertEqual(data["citations"][0]["verdict"], "partial")
 
     def test_live_reports_each_source_file_as_it_is_on_disk(self):
-        """/live carries the working tree's blob id of every source file, the same id
+        """/live carries the working tree's blob id of each open file, the same id
         /file reports: the page refetches an open file an agent changed on disk."""
-        live0 = self.client.call("/api/p/demo/live")[1]
+        live0 = self.client.call("/api/p/demo/live?open=main.tex,sec/intro.tex")[1]
         opened = self.client.call("/api/p/demo/file?path=sec/intro.tex")[1]
         self.assertEqual(set(live0["files"]), {"main.tex", "sec/intro.tex"})
         self.assertEqual(live0["files"]["sec/intro.tex"], opened["sha"])
         with open(os.path.join(self.project["latex_root"], "sec", "intro.tex"), "a") as handle:
             handle.write("Written by an agent.\n")
-        live1 = self.client.call("/api/p/demo/live")[1]
+        live1 = self.client.call("/api/p/demo/live?open=main.tex,sec/intro.tex")[1]
         now = self.client.call("/api/p/demo/file?path=sec/intro.tex")[1]
         self.assertNotEqual(live1["files"]["sec/intro.tex"], opened["sha"])
         self.assertEqual(live1["files"]["sec/intro.tex"], now["sha"])
         self.assertTrue(now["text"].endswith("Written by an agent.\n"))
         self.assertEqual(live1["files"]["main.tex"], live0["files"]["main.tex"])
+        self.assertNotEqual(live1["files_digest"], live0["files_digest"])
+        self.assertEqual(self.client.call("/api/p/demo/live")[1]["files"], {})   # none open: no ids, only the digest
 
     def test_the_editor_place_is_in_the_file_on_disk(self):
         """The PDF's side is placed in the bundle's sources, the editor's in the file as it
@@ -654,7 +656,7 @@ class LiveGroundingTest(helpers.ServerMixin, unittest.TestCase):
         intro = os.path.join(self.project["latex_root"], "sec", "intro.tex")
         with open(intro, "w") as handle:
             handle.write(helpers.INTRO.replace("Second paragraph.", "Second paragraph~\\cite{k}."))
-        live = self.client.call("/api/p/demo/live")[1]
+        live = self.client.call("/api/p/demo/live?open=sec/intro.tex")[1]
         data = self.client.call("/api/p/demo/grounding")[1]
         self.assertNotEqual(live["grounding"], before["stamp"])
         self.assertEqual(data["stamp"], live["grounding"])

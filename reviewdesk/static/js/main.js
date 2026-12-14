@@ -1388,7 +1388,8 @@ function refreshPlanSync(st) {
 
 async function pollLive() {
   if (!S.project || !S.manifest || B.reloading) return;
-  const live = await api(`/api/p/${S.project}/live`);
+  const open = [...S.docs.keys()].map(encodeURIComponent).join(',');
+  const live = await api(`/api/p/${S.project}/live${open ? `?open=${open}` : ''}`);
   refreshPlanSync(live.plan_sync);
   // the desk was updated since this page loaded: its new code (icons, fixes) only comes with a page reload
   if (S.page === undefined) S.page = live.page;
@@ -1407,7 +1408,7 @@ async function pollLive() {
   S.planFiles = live.plan;
   // plan markers: a source file or a plan file changed on disk (open in the editor or not): check again (the
   // editor marks and the plan tree)
-  const planStamp = JSON.stringify([live.plan, live.files]);
+  const planStamp = JSON.stringify([live.plan, live.files_digest]);
   if (S.planStamp !== undefined && planStamp !== S.planStamp) {
     refreshPlanCheck();
     if (S.selected && S.selected.kind === 'plan') refreshDetail();   // its place

@@ -608,10 +608,14 @@ class Handler(BaseHTTPRequestHandler):
                 # files: each source file's blob id in the working tree now, so the editor
                 # shows a change made on disk (an agent, another editor) without a reload
                 files = {f["path"]: source.read(f["path"])[1] for f in manifest["source"]["files"]} if source else {}
+                # one digest of all ids (the plan-marks change test) and the ids of the files open in the editor (?open=a,b) only
+                digest = repo.blob_sha(json.dumps(files, sort_keys=True).encode())
+                opened = {p for p in (query.get("open") or [""])[0].split(",") if p}
+                files = {p: files[p] for p in opened if p in files}
                 return self.send_json({"bundle": manifest["bundle_id"],
                                        "grounding": self.app.grounding(project, directory, manifest)[0],
                                        "head": source.resolve("HEAD") if source else None,
-                                       "files": files, "plan": self.plan_stamp(project),   # plan: the plan files on disk
+                                       "files": files, "files_digest": digest, "plan": self.plan_stamp(project),   # plan: the plan files on disk
                                        "plan_sync": self.app.plan_sync_status(project),   # the plan sync icon
                                        "page": self.app.page_version})   # the page's code: changed after an update
             if get and what == "bib" and not rest:   # the build's bibliography (bib.py); {} for an older bundle
