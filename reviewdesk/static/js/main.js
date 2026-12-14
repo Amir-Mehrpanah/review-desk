@@ -695,7 +695,7 @@ async function inverse(where) {
 const STATUS_MARK = { done: '✓', live: '●', trial: '◐', stale: '✗', draft: '○', backlog: '◇', redo: '↻' };
 
 let loadingComments = false;
-let commentsSeen = null;   // the project whose comments list arrived once
+let commentsSeen = null, commentsTag = null;   // the project whose comments list arrived once, and its ETag then
 function openCount(list) { return list.filter((t) => t.status === 'open').length; }
 
 // The tabs, the lists shown, their counts (the server's lists carry theirs: data-count) and the selected rows.
@@ -1913,6 +1913,7 @@ function wireComments() {
     if (!cl) return;
     cl.dataset.etag = ev.detail.etag;
     cl.dataset.count = ev.detail.count;
+    commentsTag = ev.detail.etag;
     refreshMarks().catch(() => {});
   });
   document.addEventListener('desk-select', (ev) => selected(ev.detail.id));
@@ -1951,8 +1952,9 @@ function wireComments() {
     // a reply box shows its unsent text again (kept per thread across a reload: replyStore)
     for (const box of root.querySelectorAll('textarea[data-reply-for]')) if (!box.value) box.value = replyStore()[box.dataset.replyFor] || '';
     if (root.id === 'comments-list' && root.dataset.etag && root.dataset.project === S.project) {
-      if (commentsSeen !== S.project) commentsSeen = S.project;   // the first arrival of the list (the tab opened): nothing else changed
-      else refreshMarks().catch(() => {});
+      const same = commentsSeen === S.project && commentsTag === root.dataset.etag, first = commentsSeen !== S.project;
+      commentsSeen = S.project; commentsTag = root.dataset.etag;
+      if (!first && !same) refreshMarks().catch(() => {});   // (the first arrival, or the same rows again: nothing changed)
     }
   });
   // a confirmation: its question focused when it opens; Esc or Cancel closes it
