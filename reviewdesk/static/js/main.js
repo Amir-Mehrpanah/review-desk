@@ -693,6 +693,7 @@ async function inverse(where) {
 // and opens the status menu of a status icon.
 const STATUS_MARK = { done: '✓', live: '●', trial: '◐', stale: '✗', draft: '○', backlog: '◇', redo: '↻' };
 
+let loadingComments = false;
 function openCount(list) { return list.filter((t) => t.status === 'open').length; }
 
 // The tabs, the lists shown, their counts (the server's lists carry theirs: data-count) and the selected rows.
@@ -706,6 +707,11 @@ function drawList() {
   setHidden($('settled-wrap'), S.sideTab !== 'hitl');
   setHidden($('side-list'), S.sideTab !== 'hitl');
   setHidden($('comments-pane'), S.sideTab !== 'comments');
+  const cl = $('comments-list');
+  if (S.sideTab === 'comments' && cl && !cl.dataset.etag && !loadingComments) {   // the tab's list is fetched when first shown
+    loadingComments = true;
+    reloadLists(['comments-list']).catch(() => {}).finally(() => { loadingComments = false; });
+  }
   const count = (id) => { const el = $(id); return el && el.dataset.project === S.project ? el.dataset.count || '' : ''; };
   setText($('count-plan'), count('plan-list'));
   setText($('count-hitl'), count('hitl-list'));
@@ -1060,6 +1066,11 @@ function reloadLists(which = LISTS.map((l) => l[0])) {
   if (!S.project) return Promise.resolve();
   return Promise.all(LISTS.filter(([id]) => which.includes(id)).map(([id, path]) => {
     const el = $(id);
+    if (id === 'comments-list' && el && !el.dataset.etag) {   // not loaded: fetched when its tab shows (drawList)
+      if (S.sideTab !== 'comments') return null;
+      S.fresh.delete(id);
+      return htmx.ajax('GET', ui(path), { source: '#' + id, target: '#' + id, swap: 'outerHTML' });
+    }
     const fresh = S.fresh.delete(id);
     if (fresh && el && el.dataset.project === S.project) return null;
     return htmx.ajax('GET', ui(path), { source: '#' + id, target: '#' + id, swap: 'outerHTML' });
@@ -1069,12 +1080,18 @@ const reloadComments = () => reloadLists(['comments-list']);
 // the threads the comments list carries (#threads-json), when new: S.threads, and what shows them updated
 let threadsStamp = null;
 function readThreads() {
-  const el = document.getElementById('threads-json'), list = $('comments-list');
+  const list = $('comments-list');
+  // the slim copy the page carries while the list is not loaded; the list's own replaces it
+  const own = list && list.querySelector('#threads-json'), slim = document.querySelector('#comments-pane > #threads-json');
+  if (own && slim) slim.remove();
+  const el = own || slim;
   if (!el || !S.project || !list || list.dataset.project !== S.project || el.dataset.stamp === threadsStamp) return;
   const first = threadsStamp === null;   // the page's own list: the panes were rendered with these threads
   threadsStamp = el.dataset.stamp;
   const was = S.threads;
-  S.threads = JSON.parse(el.textContent);
+  const next = JSON.parse(el.textContent);
+  if (was && !first && JSON.stringify(next) === JSON.stringify(was)) return;   // the list loaded: the same threads
+  S.threads = next;
   document.dispatchEvent(new CustomEvent('desk:threads', { detail: { was, first } }));
 }
 // desk:threads: the marks, pins and counts; the plan tree and the items to decide (their comment
