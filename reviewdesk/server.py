@@ -726,7 +726,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- the data of the endpoints the page's start needs, also embedded in the page (boot_script) ----
     def manifest_data(self, project, manifest):
-        return {"manifest": manifest, "repo": self.app.disk_status(project, manifest)}
+        """The manifest the page reads: the source files as a list of paths (a file's sha and size come with GET file)."""
+        source = dict(manifest["source"], files=[f["path"] for f in manifest["source"]["files"]])
+        return {"manifest": dict(manifest, source=source), "repo": self.app.disk_status(project, manifest)}
 
     def status_data(self, project, manifest):
         return {"bundle": manifest["bundle_id"], "repo": self.app.disk_status(project, manifest),

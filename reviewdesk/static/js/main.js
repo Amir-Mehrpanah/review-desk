@@ -1271,7 +1271,7 @@ async function fetchBundle(id) {
   S.sync.loadNames();
   S.labels = new LabelIndex(null);
   loadLabels({ keys: planLabelKeys(plan).join(',') });   // the places of the plan nodes' labels only
-  S.files = new Set(S.manifest.source.files.map((f) => f.path));
+  S.files = new Set(S.manifest.source.files);
   if (groundingMarks) groundingMarks.load(id, embedded(id, 'grounding', `/api/p/${id}/grounding`)).catch((e) => say(e.message, true));   // grounding
   refreshPlanCheck(false);          // plan markers (the plan tree: the page's own, or fetched again by reloadBundle)
   drawFiles();
