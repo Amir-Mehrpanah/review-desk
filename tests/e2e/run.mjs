@@ -3348,6 +3348,52 @@ section('layout', 'pane toggles, the file explorer, close buttons, dividers, lay
   await shot('10-layout');
 });
 
+section('mergeexact', 'a save after a merge with a change on disk journals exact edits: no whole-file op, a comment stays on its line', async () => {
+  await login();
+  const file = plan.hitlFile, srcPath = path.join(args.source, args.prefix || '', file);
+  const original = fs.readFileSync(srcPath, 'utf8');
+  const base = original.replace(/\n*$/, '\n') + '\nMERGE PARAGRAPH A, edited only in the editor.\n\nMERGE PARAGRAPH B, edited only on disk.\n';
+  await page.evaluate(async (f) => { const { S, openFile } = window.reviewDesk; await openFile(f, {});
+    const e = S.docs.get(f); if (e && e.dirty) e.doc.setValue(e.saved); }, file);
+  fs.writeFileSync(srcPath, base);
+  await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, base, { timeout: 15000 });
+  const first = base.split('\n')[0];
+  await page.evaluate((n) => { const { cm } = window.reviewDesk; cm.focus();
+    cm.setSelection({ line: 0, ch: 0 }, { line: 0, ch: n }); }, first.length);
+  await page.waitForSelector('.sel-comment:not([hidden])', { timeout: 3000 });
+  await page.click('.sel-comment');
+  await composed();
+  await page.fill('#detail form.new-comment textarea', 'Merge check: keep this on the first line.');
+  await page.click('#detail form.composer button[type=submit]');
+  await page.waitForSelector('#detail .thread');
+  const listed = () => JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString())
+    .find((t) => t.messages[0].text.startsWith('Merge check'));
+  const made = listed();
+  // unsaved text in paragraph A, then paragraph B changed on disk through the journal
+  await page.evaluate(() => { const { cm } = window.reviewDesk; const l = cm.lineCount() - 4;
+    cm.replaceRange(' UNSAVED', { line: l, ch: cm.getLine(l).length }); });
+  const at = base.indexOf('edited only on disk');
+  execFileSync(cli, ['--config', args.config, '--data', args.data, 'edit', args.project, file, '--ops', JSON.stringify([[at, 'edited only on disk'.length, 'changed through the journal']])]);
+  const merged = await page.waitForFunction(() => { const v = window.reviewDesk.cm.getValue();
+    return /A, edited only in the editor\. UNSAVED/.test(v) && /changed through the journal/.test(v); }, null, { timeout: 15000 }).then(() => true, () => false);
+  await page.evaluate(() => { document.getElementById('message').textContent = ''; window.reviewDesk.cm.focus(); });
+  await page.keyboard.press('Control+s');
+  await page.waitForFunction(() => /Saved .* to the working tree/.test(document.getElementById('message').textContent), null, { timeout: 5000 }).catch(() => {});
+  const journal = fs.readFileSync(path.join(args.data, 'review', args.project, 'journal.jsonl'), 'utf8').split('\n').filter(Boolean)
+    .map((l) => JSON.parse(l)).filter((e) => e.file === file && e.by && e.by.kind !== 'session');
+  const last = journal[journal.length - 1];
+  const afterSave = fs.readFileSync(srcPath, 'utf8');
+  const whole = !last || (last.ops || []).some(([o, d]) => o === 0 && d >= base.length - 1 - 'changed through the journal'.length);
+  check('the save after a merge journals exact edits, none covering the whole file',
+    merged && !whole && /UNSAVED/.test(afterSave) && /changed through the journal/.test(afterSave), JSON.stringify({ merged, whole, ops: last && last.ops }));
+  const kept = listed();
+  check('the comment on the first line stays exactly on it',
+    !!made && kept.status === 'open' && kept.anchor.line === made.anchor.line && kept.anchor.quote === made.anchor.quote &&
+    kept.anchor.quote === first, JSON.stringify({ made: made && made.anchor, kept: kept && [kept.status, kept.anchor] }));
+  fs.writeFileSync(srcPath, original);
+  await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, original, { timeout: 15000 });
+});
+
 section('anchors', 'a comment through edits on disk; a comment on unsaved edits refused', async () => {
   await login();
   // -- a comment stays on its text through an edit on disk (the same words elsewhere never attract it) and goes when it is deleted --
