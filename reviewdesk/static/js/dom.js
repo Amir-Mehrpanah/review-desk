@@ -16,3 +16,8 @@ export function h(tag, attrs, ...children) {
   }
   return el;
 }
+
+// Writes that skip an unchanged value, so a repeated draw touches the DOM (and the screen reader) not at all.
+export function setText(el, text) { if (el.textContent !== text) el.textContent = text; }
+export function setHidden(el, hidden) { if (el.hidden !== hidden) el.hidden = hidden; }
+export function setAttr(el, name, value) { if (el.getAttribute(name) !== value) el.setAttribute(name, value); }

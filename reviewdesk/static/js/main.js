@@ -7,7 +7,7 @@ import { CiteHover } from './citehover.js';
 import { SyncIndex, LabelIndex } from './sync.js';
 import { PdfView } from './pdfview.js';
 import { Layout } from './layout.js';
-import { h } from './dom.js';
+import { h, setText, setHidden, setAttr } from './dom.js';
 import { hitlPane } from './hitlpane.js';
 import { DiffDesk } from './diff.js';         // diff gutter
 import { StatusMarks } from './statusmarks.js';   // status marks
@@ -626,16 +626,16 @@ function drawList() {
   for (const b of document.querySelectorAll('.tabs button[data-tab]')) {
     const on = b.dataset.tab === 'plan' || b.dataset.tab === S.sideTab;
     b.classList.toggle('active', on);
-    b.setAttribute('aria-selected', String(on));
+    setAttr(b, 'aria-selected', String(on));
   }
-  $('open-only-wrap').hidden = S.sideTab !== 'comments';
-  $('settled-wrap').hidden = S.sideTab !== 'hitl';
-  $('side-list').hidden = S.sideTab !== 'hitl';
-  $('comments-pane').hidden = S.sideTab !== 'comments';
+  setHidden($('open-only-wrap'), S.sideTab !== 'comments');
+  setHidden($('settled-wrap'), S.sideTab !== 'hitl');
+  setHidden($('side-list'), S.sideTab !== 'hitl');
+  setHidden($('comments-pane'), S.sideTab !== 'comments');
   const count = (id) => { const el = $(id); return el && el.dataset.project === S.project ? el.dataset.count || '' : ''; };
-  $('count-plan').textContent = count('plan-list');
-  $('count-hitl').textContent = count('hitl-list');
-  $('count-comments').textContent = openCount(S.threads) || '';
+  setText($('count-plan'), count('plan-list'));
+  setText($('count-hitl'), count('hitl-list'));
+  setText($('count-comments'), String(openCount(S.threads) || ''));
   markRows();
 }
 
@@ -1192,15 +1192,20 @@ async function fetchBundle(id) {
   // the build facts are in the settings panel (gear); the header keeps only the compile level
   const b = S.manifest.build;
   const level = b && b.level && b.level !== 'normal' ? b.level : null;   // compile level (bundle.LEVELS)
-  $('bundle-facts').replaceChildren(...[
+  const facts = [
     `PDF built ${when(S.manifest.created)}` +
       (src.commit ? ` from ${src.commit.slice(0, 8)}${src.dirty ? '+' : ''}` : ''),
     S.manifest.pdf.pages ? `${S.manifest.pdf.pages} pages` +
       (b ? `, compiled${b.engine ? ' with ' + (ENGINE_NAMES[b.engine] || b.engine) : ''} in ${b.seconds} s` : '') +
       (b && b.passes ? ` (${b.passes} LaTeX pass${b.passes > 1 ? 'es' : ''})` : '') : null,
     S.manifest.synctex.available ? null : 'No SyncTeX data: links use page numbers',
-    level ? `Compiled ${levelText(b)}; compile Full for the final PDF` : null].filter(Boolean).map((t) => h('span', { class: 'tip-line' }, t)));
-  $('bundle-info').textContent = level ? levelText(b, true) : '';
+    level ? `Compiled ${levelText(b)}; compile Full for the final PDF` : null].filter(Boolean);
+  const factsEl = $('bundle-facts'), key = JSON.stringify(facts);
+  if (factsEl.dataset.facts !== key) {
+    factsEl.dataset.facts = key;
+    factsEl.replaceChildren(...facts.map((t) => h('span', { class: 'tip-line' }, t)));
+  }
+  setText($('bundle-info'), level ? levelText(b, true) : '');
   document.title = `${S.manifest.title} · Review desk`;
 }
 
@@ -1358,33 +1363,33 @@ function insteadOf(b) { return LEVEL_NAMES[b.level] || 'edited part only'; }
 
 function drawBuild() {
   const info = B.info || {}, btn = $('compile'), st = $('build-status');
-  btn.hidden = !info.can_build;
+  setHidden(btn, !info.can_build);
   const run = runningBuild(), b = info.build;
-  $('compile-level-label').hidden = !info.can_build;
+  setHidden($('compile-level-label'), !info.can_build);
   if ($('compile-level').value !== compileLevel()) $('compile-level').value = compileLevel();
-  btn.textContent = run ? 'Compiling…' : 'Compile';
-  btn.setAttribute('aria-busy', run ? 'true' : 'false');
-  st.className = 'link small';
+  setText(btn, run ? 'Compiling…' : 'Compile');
+  setAttr(btn, 'aria-busy', run ? 'true' : 'false');
+  const cls = ['link', 'small'];
   let text = '';
   if (run && run.project !== S.project) {
     text = `Another build is running (${run.project}, started by ${run.user}, ${secondsSince(run)} s)`;
-    st.classList.add('running');
+    cls.push('running');
   } else if (run && run.full_build) {   // a part build that runs as a full one (the reason on hover)
     text = `Full compile instead · ${secondsSince(run)} s · started by ${run.user}`;
-    st.classList.add('running');
+    cls.push('running');
   } else if (run) {
     text = `Compiling${levelText(run) ? ' · ' + levelText(run) : ''} · ${secondsSince(run)} s · started by ${run.user}`;
-    st.classList.add('running');
+    cls.push('running');
   } else if (b && b.state === 'ok') {
     const n = (b.latex_errors || []).length;
     text = (b.full_build ? 'Compiled (full)' : `Compiled${levelText(b) ? ' · ' + levelText(b) : ''}`) +
       ` in ${b.seconds} s by ${b.user}` + (n ? ` · ${n} LaTeX error${n > 1 ? 's' : ''}` : '') +
       // the build with the desk's marks failed, so this PDF was built without them (bundle.run_build)
       (b.marks_dropped ? ` · built without marks: the build with marks failed (${b.marks_dropped})` : '');
-    if (n || b.marks_dropped) st.classList.add('failed');
+    if (n || b.marks_dropped) cls.push('failed');
   } else if (b && b.state === 'failed') {
     text = `Compile failed (started by ${b.user}) · show log`;
-    st.classList.add('failed');
+    cls.push('failed');
   } else if (b && b.state === 'interrupted') {
     text = 'Last build was interrupted';
   }
@@ -1394,17 +1399,24 @@ function drawBuild() {
   // a clean finished build: only an info icon, its text on hover (a click opens the log as before)
   const clean = !run && b && b.state === 'ok' && !(b.latex_errors || []).length && !b.marks_dropped;
   if (clean) {   // no text: the icon style of #stale, not a link; the hourglass beside it at the same height
-    st.className = 'status-icon info';
+    cls.splice(0, cls.length, 'status-icon', 'info');
     if (icon) icon.classList.add('status-icon');
   }
-  st.replaceChildren(...(icon ? [icon] : []), ...(clean ? [] : [text]));
-  if (clean) st.insertAdjacentHTML('beforeend', INFO);
-  st.setAttribute('aria-label', text);
   const partInstead = !full && (run ? run.project === S.project && run.part_build : b && b.state === 'ok' && b.part_build);
-  st.title = full ? `${clean ? text + '\n' : ''}Full compile instead of the ${insteadOf(run || b)}: ${full}. Click for the build log`
+  const title = full ? `${clean ? text + '\n' : ''}Full compile instead of the ${insteadOf(run || b)}: ${full}. Click for the build log`
     : partInstead ? `${clean ? text + '\n' : ''}Edited part only instead of the part alone: ${partInstead}. Click for the build log`
     : clean ? `${text}\nClick for the build log` : levelText(run || b || {}) ? `${text}\nShow the build log` : 'Show the build log';
-  st.hidden = !text;
+  // written only when something shown changed: the same build drawn again leaves the DOM alone
+  const key = JSON.stringify([cls, text, !!icon, clean, title, !text]);
+  if (st.dataset.key !== key) {
+    st.dataset.key = key;
+    st.className = cls.join(' ');
+    st.replaceChildren(...(icon ? [icon] : []), ...(clean ? [] : [text]));
+    if (clean) st.insertAdjacentHTML('beforeend', INFO);
+    st.setAttribute('aria-label', text);
+    st.title = title;
+    st.hidden = !text;
+  }
   if (!$('build-dialog').open) return;
   drawBuildDialog();
 }
