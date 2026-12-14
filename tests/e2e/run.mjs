@@ -1546,6 +1546,7 @@ section('grounding', 'citation grounding icons, popovers, live updates and reque
     const edMark = async (file) => {
       await page.evaluate((f) => window.reviewDesk.openFile(f), file);
       await page.waitForFunction((f) => window.reviewDesk.S.current === f, file);
+      await page.waitForFunction((f) => window.reviewDesk.grounding.gotFiles.has(f) && window.reviewDesk.cm.getAllMarks().some((m) => m.replacedWith && m.replacedWith.classList && m.replacedWith.classList.contains('gr-mark')), file);   // the file's marks come by ajax
       return page.evaluate(() => {
         const { cm } = window.reviewDesk;
         return cm.getAllMarks().filter((m) => m.type === 'bookmark' && m.replacedWith && m.replacedWith.classList.contains('gr-mark'))

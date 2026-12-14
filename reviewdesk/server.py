@@ -6,6 +6,7 @@ name, so it is reachable only from this machine or through an ssh tunnel.
 Every write is stamped with the user of the session cookie.
 """
 import gzip
+import hashlib
 import json
 import mimetypes
 import os
@@ -571,6 +572,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(self.app.builds.status(project))
             if get and what == "grounding" and not rest:   # live grounding (App.grounding)
                 return self.send_json(self.grounding_data(project, directory, manifest))
+            if get and what == "grounding" and rest == ["marks"]:   # the not-yet-grounded icons of a file / of pages
+                return self.grounding_marks(project, directory, manifest, query)
             if post and what == "grounding" and rest == ["redo"]:   # redo a grounding check
                 return self.redo_grounding(project, directory, manifest, user)
             if post and what == "grounding" and rest == ["unsaved"]:   # the editor's unsaved text: its icons
@@ -676,8 +679,42 @@ class Handler(BaseHTTPRequestHandler):
                 "compile": self.app.builds.status(project)}
 
     def grounding_data(self, project, directory, manifest):
+        """The records; the not-yet-grounded citations come per open file / visible page (grounding_marks)."""
         stamp, data = self.app.grounding(project, directory, manifest)
-        return dict(data, stamp=stamp)
+        return dict(data, stamp=stamp, unchecked={})
+
+    def grounding_marks(self, project, directory, manifest, query):
+        """The not-yet-grounded citations the overlay needs: ?file=<name> (the editor: the file on
+        disk) or ?pages=1,2 (the PDF: the bundle's text, with `at` limited to those pages).
+        {"stamp", "files": [{"file", "sha", "items": [{state, key, line, from, ch, ki (key index),
+        nth, at?, previous?}]}]}; ETag: the grounding stamp and the query."""
+        stamp, data = self.app.grounding(project, directory, manifest)
+        un = data.get("unchecked") or {}
+        file = (query.get("file") or [None])[0]
+        pages = None
+        if not file:
+            try:
+                pages = {int(n) for n in (query.get("pages") or [""])[0].split(",") if n}
+            except ValueError:
+                raise HttpError(400, "pages: a comma separated list of page numbers")
+        by = {}
+        for u in un.get("editor" if file else "pdf") or []:
+            if file and u["file"] != file:
+                continue
+            at = [a for a in u.get("at") or [] if a["page"] in pages] if pages is not None else None
+            if pages is not None and not at:
+                continue
+            item = {"state": u["state"], "key": u["key"], "line": u["line"], "from": u["from"], "ch": u["ch"],
+                    "ki": u["cite"]["key_index"], "nth": u["cite"]["nth"]}
+            if at is not None:
+                item["at"] = at
+            if u.get("previous"):
+                item["previous"] = u["previous"]
+            by.setdefault((u["file"], u["sha"]), []).append(item)
+        body = {"stamp": stamp, "files": [{"file": f, "sha": sha, "items": items} for (f, sha), items in sorted(by.items())]}
+        etag = '"gm-{}-{}"'.format(hashlib.sha1("{}|{}|{}".format(stamp, file, sorted(pages) if pages is not None else "").encode()).hexdigest()[:20], manifest["bundle_id"])
+        return self.send_body(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                              "application/json; charset=utf-8", 200, {"Cache-Control": "no-cache", "ETag": etag})
 
     def plan_check_data(self, project, directory, manifest):
         return self.plan_check_out(project, directory, manifest) or self.plan_check(project, directory, manifest)["out"]

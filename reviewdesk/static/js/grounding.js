@@ -71,7 +71,8 @@ export class Grounding {
     this.app = app;
     this.delay = app.delay || DELAY;
     this.cites = [];
-    this.unchecked = { pdf: [], editor: [] };
+    this.unchecked = { pdf: [], editor: [] };   // fetched per open file / rendered page (grounding/marks)
+    this.gotFiles = new Set(); this.gotPages = new Set(); this.asked = new Set();
     this.marks = new WeakMap(); // per CodeMirror doc, its icons: [{item, shows, bm (bookmark), cite, claims (text marks), ...}]
     this.watched = new WeakSet(); // the docs whose change event runs edited
     this.asks = new WeakMap();    // per doc: {timer, version (its edits so far), touched (the line handles edited)}
@@ -105,7 +106,7 @@ export class Grounding {
     if (seq !== this.seq) return;           // a later load is on its way
     this.stamp = data && data.stamp;
     this.cites = (data && data.citations) || [];
-    this.unchecked = { pdf: [], editor: [], ...((data && data.unchecked) || {}) };
+    this.gotFiles.clear(); this.gotPages.clear(); this.asked.clear();
     this.titles = (data && data.titles) || {};   // {key: title} of the .bib files (grounding.bib_titles)
     this.draw();
   }
@@ -116,6 +117,36 @@ export class Grounding {
     if (this.button) this.button.setAttribute('aria-pressed', String(this.on));
     this.hidePop();
     this.draw();
+  }
+
+  // The not-yet-grounded citations of the open file (what: file) or of rendered pages (what: pages),
+  // fetched once per stamp; items are rebuilt in the shape the drawing code reads.
+  async fetchMarks(kind, key) {
+    const got = kind === 'file' ? this.gotFiles : this.gotPages, id = kind + key;
+    if (got.has(key) || this.asked.has(id) || !this.stamp) return false;
+    this.asked.add(id);
+    const seq = this.seq;
+    let out = null;
+    try { out = await this.app.api(`/api/p/${this.app.S.project}/grounding/marks?${kind}=${encodeURIComponent(key)}`); } catch (e) { /* retried at the next draw */ }
+    this.asked.delete(id);
+    if (!out || seq !== this.seq) return false;
+    got.add(key);
+    // the fetched part replaces what was kept from the earlier stamp (nothing blinks meanwhile)
+    const n = Number(key), un = this.unchecked;
+    if (kind === 'file') un.editor = un.editor.filter((x) => x.file !== key);
+    else {
+      for (const x of un.pdf) x.at = x.at.filter((a) => a.page !== n);
+      un.pdf = un.pdf.filter((x) => x.at.length);
+    }
+    const list = kind === 'file' ? un.editor : un.pdf;
+    for (const f of out.files || []) for (const i of f.items) {
+      const ident = `${f.file}:${i.line}:${i.nth}:${i.key}`;
+      const old = kind === 'pages' && list.find((x) => x.ident === ident);
+      if (old) { old.at.push(...i.at.filter((a) => !old.at.some((b) => b.page === a.page && b.x === a.x && b.y === a.y))); continue; }
+      list.push({ state: i.state, key: i.key, file: f.file, line: i.line, from: i.from, ch: i.ch, sha: f.sha, ident,
+        cite: { nth: i.nth, key_index: i.ki }, ...(i.at ? { at: i.at } : {}), ...(i.previous ? { previous: i.previous } : {}) });
+    }
+    return true;
   }
 
   draw() { this.drawEditor(); this.drawPdf(); }
@@ -317,6 +348,7 @@ export class Grounding {
     const doc = cm.getDoc();
     const entry = S.current && S.docs.get(S.current);
     const shown = this.on && !!entry && entry.doc === doc;
+    if (shown && !entry.dirty) this.fetchMarks('file', S.current).then((got) => { if (got) this.drawEditor(); });
     const placed = shown && !entry.dirty && this.placedFor(S.current, entry.sha);
     if (shown && !placed && this.marks.has(doc)) return;
     cm.operation(() => {
@@ -373,6 +405,7 @@ export class Grounding {
 
   // whether every editor place of `file` the server sent is for blob `sha` (none: trivially)
   placedFor(file, sha) {
+    if (!this.gotFiles.has(file)) return false;   // its not-checked icons are on their way (fetchMarks)
     for (const c of this.cites) if (c.file === file && c.editor && c.editor.sha !== sha) return false;
     for (const u of this.unchecked.editor || []) if (u.file === file && u.sha !== sha) return false;
     return true;
@@ -481,6 +514,9 @@ export class Grounding {
     if (!pageEl) return;
     const seq = (this.pageSeq.get(n) || 0) + 1;
     this.pageSeq.set(n, seq);
+    if (this.on && !this.gotPages.has(String(n)) && pageEl.querySelector('canvas, .textLayer')) {
+      this.fetchMarks('pages', String(n)).then((got) => { if (got) this.drawPage(n); });
+    }
     const onPage = [];
     if (this.on) for (const [c, at] of this.pdfItems()) if (at.page === n) onPage.push([c, at]);
     const view = onPage.length ? await this.viewOf(n) : null;

@@ -697,12 +697,15 @@ class LiveGroundingTest(helpers.ServerMixin, unittest.TestCase):
         with open(intro, "w") as handle:
             handle.write(text)
         data = self.client.call("/api/p/demo/grounding")[1]
-        self.assertEqual(data["unchecked"]["pdf"], [])   # the bundle's text has no \cite
-        ed = data["unchecked"]["editor"]
-        self.assertEqual([(i["key"], i["state"], i["line"], i["cite"]["nth"]) for i in ed],
+        self.assertEqual(data["unchecked"], {})   # the page carries none: they come per file / page
+        self.assertEqual(self.client.call("/api/p/demo/grounding/marks?pages=1,2")[1]["files"], [])   # the bundle's text has no \cite
+        marks = self.client.call("/api/p/demo/grounding/marks?file=sec/intro.tex")[1]["files"]
+        self.assertEqual(len(marks), 1)
+        ed = marks[0]["items"]
+        self.assertEqual([(i["key"], i["state"], i["line"], i["nth"]) for i in ed],
                          [("zz", "unchecked", 5, 0), ("todo-x", "placeholder", 5, 1), ("k", "unchecked", 5, 1)])
         zz = ed[0]
-        body = {"file": zz["file"], "line": zz["line"], "nth": zz["cite"]["nth"], "key": "zz", "sha": zz["sha"]}
+        body = {"file": marks[0]["file"], "line": zz["line"], "nth": zz["nth"], "key": "zz", "sha": marks[0]["sha"]}
         status, out, _ = self.client.call("/api/p/demo/grounding/redo", body)
         self.assertEqual((status, out["created"]), (200, True), out)
         t = out["thread"]
@@ -717,8 +720,8 @@ class LiveGroundingTest(helpers.ServerMixin, unittest.TestCase):
         self.assertEqual((again["created"], again["thread"]["id"], len(st.queue())), (False, t["id"], 1))
         # the placeholder: suggestions first, on the whole \citep
         ph = ed[1]
-        status, out, _ = self.client.call("/api/p/demo/grounding/redo", {"file": ph["file"], "line": 5, "nth": 1,
-                                                                          "key": "todo-x", "sha": ph["sha"]})
+        status, out, _ = self.client.call("/api/p/demo/grounding/redo", {"file": marks[0]["file"], "line": 5, "nth": 1,
+                                                                          "key": "todo-x", "sha": marks[0]["sha"]})
         self.assertEqual((status, out["thread"]["anchor"]["quote"]), (200, "\\citep[p.~2]{todo-x,k}"))
         self.assertTrue(out["thread"]["messages"][0]["text"].startswith("Suggest citations for this sentence"))
         self.assertEqual(len(st.queue()), 2)
