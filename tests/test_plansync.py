@@ -80,6 +80,19 @@ class PlanSyncTest(unittest.TestCase):
         self.assertEqual(got["changes"], self.sync()["changes"])   # the same list, then made
         self.assertEqual(len(got["changes"]), 4, got)   # c-s1, c-p3, c-p2 moved, c-s1 rolled up to trial
 
+    def test_edit_text_states_the_marker_edits_exactly(self):
+        text = "a\r\nb\nc\nd"
+        ops = [("insert", 2, "x-p1"), ("delete", 3, "c-p1"), ("delete", 4, "d-p1"), ("insert", 1, "y-p1")]
+        new, steps = plansync.edit_text(text, ops)
+        self.assertEqual(new, "% plan: y-p1\r\na\r\n% plan: x-p1\nb")
+        self.assertEqual(steps, [[0, 0, "% plan: y-p1\r\n"], [3, 0, "% plan: x-p1\n"], [4, 2, ""], [6, 2, ""]])
+        out = text
+        for start, length, repl in reversed(steps):
+            out = out[:start] + repl + out[start + length:]
+        self.assertEqual(out, new)
+        self.assertEqual([s[2] for s in steps if s[1] == 0], ["% plan: y-p1\r\n", "% plan: x-p1\n"])
+        self.assertEqual(plansync.edit_text("only", [("delete", 1, "i")]), ("", [[0, 4, ""]]))
+
     def test_the_sync_write_is_journaled_with_exact_ops(self):
         from reviewdesk import anchor, journal
         before = self.read("ch.tex")

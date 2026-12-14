@@ -36,7 +36,6 @@ on -- a dry run lists those changes as the tree would be after the sync. The las
 lock (.commit.lock, server.App.lock), so it never runs beside a desk save, a
 commit or another sync.
 """
-import difflib
 import fnmatch
 import importlib.util
 import os
@@ -456,30 +455,28 @@ def _write(path, text):
         raise
 
 
-def edit_steps(text, ops):
-    """The exact edit operations (journal.py) that turn `text` into edit_text(text, ops)."""
-    new = edit_text(text, ops)
-    old_lines, new_lines = text.splitlines(True), new.splitlines(True)
-    starts = [0]
-    for line in old_lines:
-        starts.append(starts[-1] + len(line))
-    steps = []
-    for tag, a, b, c, d in difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes():
-        if tag != "equal":
-            steps.append([starts[a], starts[b] - starts[a], "".join(new_lines[c:d])])
-    return steps
-
-
 def edit_text(text, ops):
-    """The text with the marker inserts and deletes of `ops` made (line numbers of `text`)."""
+    """-> (the text with the marker inserts and deletes of `ops` made, the steps [start, length, new text]
+    of those edits, in order, as offsets into `text`). Each step is stated where its edit is made."""
     lines = text.split("\n")
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line) + 1)
+    steps = []
     for kind, line, node_id in sorted(ops, key=lambda op: op[1], reverse=True):
         if kind == "insert":
             end = "\r" if lines[line - 1].endswith("\r") else ""
-            lines.insert(line - 1, "% plan: " + node_id + end)
+            marker = "% plan: " + node_id + end
+            lines.insert(line - 1, marker)
+            steps.append([starts[line - 1], 0, marker + "\n"])
         else:
-            del lines[line - 1]
-    return "\n".join(lines)
+            gone = lines.pop(line - 1)
+            if line - 1 == len(lines) and line > 1:   # the last line: the newline before it goes
+                steps.append([starts[line - 1] - 1, len(gone) + 1, ""])
+            else:
+                steps.append([starts[line - 1], len(gone) + (1 if line - 1 < len(lines) else 0), ""])
+    steps.reverse()
+    return "\n".join(lines), steps
 
 
 def _move(plan_dir, archive_dir, name, into_archive):
@@ -511,7 +508,8 @@ def apply(plan_dir, plan, read_raw, save, opts):
         try:
             if text is None:
                 raise repo.Conflict("{} is gone".format(name))
-            save(name, edit_text(text, ops), sha, text, [edit_steps(text, ops)])
+            new_text, steps = edit_text(text, ops)
+            save(name, new_text, sha, text, [steps])
         except repo.Conflict as error:
             errors.append("{}: {}".format(name, error))
             for node_id in [i for i, f in plan.files_of.items() if f == name and i in made]:
