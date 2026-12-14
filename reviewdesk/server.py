@@ -33,6 +33,7 @@ from . import synctex as synctex_mod   # the SyncTeX lookups the page asks for
 from . import agent as agent_mod   # the Goal tab's requests name the desk's command
 from . import render, assets as assets_mod   # the comments pane rendered here (htmx); the page's bundled assets
 from . import panes   # the plan tree, plan node detail, items to decide and plan sync icon rendered here (htmx)
+from . import viewstate   # the viewer's layout and place, kept per user
 
 # The Goal tab's requests to Claude (a Claude chat on the plan node, store.ask_loop): fixed texts
 ANGLES_REQUEST = """Propose angles for plan node {node}; do not write the paragraph, and change no source file. Its goal \
@@ -773,6 +774,16 @@ class Handler(BaseHTTPRequestHandler):
                 key = (query.get("key") or [""])[0]
                 return self.send_html(panes.bib_card(key, self.app.bib_entries(directory).get(key)),
                                       etag='"bc-{}-{}"'.format(manifest["bundle_id"], hashlib.sha1(key.encode()).hexdigest()[:16]))
+            if what == "ui" and rest == ["state"] and (get or post):   # the viewer's layout and place, kept per user (viewstate.py)
+                if get:
+                    return self.send_json(viewstate.read(self.app.data_dir, project, user.name))
+                if int(self.headers.get("Content-Length") or 0) > viewstate.MAX_BYTES:
+                    raise HttpError(413, "the state is larger than 64 KB")
+                try:
+                    viewstate.update(self.app.data_dir, project, user.name, self.read_json())
+                except viewstate.ViewError as error:
+                    raise HttpError(400, str(error))
+                return self.send_html("", status=204)
             if what == "ui" and rest:   # the comments pane as HTML (render.py), for htmx
                 return self.ui(project, directory, manifest, rest, query, user)
             if what == "angles":
