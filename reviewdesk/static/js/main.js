@@ -1141,7 +1141,7 @@ function wantPinPages(n) {
   }, 60);
 }
 // the comments list was swapped with other rows: the marks fetched so far are fetched again
-async function refreshMarks() {
+async function refreshMarks(onlyIfChanged) {
   markGen++;
   markAsked.clear();
   const files = [...markSrc.file.keys()], pages = [...markSrc.page.keys()].map(Number).sort((a, b) => a - b), ids = new Set(markSrc.id.keys());
@@ -1150,6 +1150,7 @@ async function refreshMarks() {
   await Promise.all([...files.map((f) => fetchMarks('file', f)), pages.length ? fetchMarks('pages', pages.join(',')) : null,
     ...[...ids].map((i) => fetchMarks('id', i))]);
   S.threads = unionMarks();
+  if (onlyIfChanged && JSON.stringify(was) === JSON.stringify(S.threads)) return;
   marksChanged(was, false);   // (a plan node's or an item's comments are no marks: their lists and detail follow the list too)
 }
 // desk:threads: the marks, pins and counts; the plan tree and the items to decide (their comment
@@ -2150,6 +2151,7 @@ function wire() {
     if (document.hidden || !S.project || !S.user) return;
     const live = pollLive().catch(() => {});
     const pending = (S.threads || []).some((t) => t.request);
+    if (pending) refreshMarks(true).catch(() => {});   // (a request's state moves: the comments list may be on another tab, not polling)
     if (!pending && Date.now() - lastRefresh < 5 * TIMING.poll) { live.then(() => { polls++; }); return; }
     lastRefresh = Date.now();
     Promise.all([live, refreshReview(false, false, true, false).catch(() => {})]).then(() => { polls++; });
@@ -2258,7 +2260,7 @@ async function boot() {
   groundingMarks = new Grounding({ cm, pdf, S, api, curLineOf, openThread, delay: TIMING.hover,
     redo: async (body, what) => {
       const out = await act('grounding/redo', body);
-      if (out) { openThread(out.thread.id); say(out.created ? `Asked Claude: ${what}` : `Already asked Claude: ${what}`); }
+      if (out) { await loadThreadMark(out.thread.id); openThread(out.thread.id); say(out.created ? `Asked Claude: ${what}` : `Already asked Claude: ${what}`); }
       return out;
     } });
   citeHover = new CiteHover({ pdf, S, api, delay: TIMING.hover });   // the citation hover card
