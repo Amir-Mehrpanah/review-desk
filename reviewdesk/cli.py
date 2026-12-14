@@ -23,6 +23,8 @@
     review-desk plan status PROJECT ID STATUS
                                          a plan node's status (the plans tool, as the page's
                                          status menu); the plan is reread
+    review-desk edit PROJECT FILE --ops JSON [--base BLOB] [--thread ID]
+                                         apply exact edit operations to a source file, recorded in the journal
     review-desk plan sync PROJECT [--dry-run] [--background]
                                          bring the plan tree in line with the LaTeX (plansync.py):
                                          nodes for new headings and paragraphs, moved and removed ones
@@ -35,6 +37,7 @@ import os
 import subprocess
 import sys
 
+from . import journal as journal_mod
 from . import agent, auth, bundle, config, diff, goaldata, planmarks, plansync, plantree, repo, server, source, statusedit, store, util
 from . import anchor as anchor_mod
 
@@ -537,6 +540,38 @@ def _plan_sync(cfg, project, args):
 
 
 # ---- parser ------------------------------------------------------------------
+def cmd_edit(args):
+    """edit: exact operations on one source file, recorded in the journal (kind session)."""
+    cfg = _config(args)
+    try:
+        ops = json.loads(args.ops)
+    except ValueError as error:
+        raise store.StoreError("edit: --ops is not JSON ({})".format(error))
+    src = source.Source.at(cfg.project(args.project)["latex_root"])
+    if src is None:
+        raise store.StoreError("edit: the project's source repository is not found")
+    src.journal = journal_mod.Journal(cfg.data_dir, util.safe_name(args.project))
+    st = store.Store(cfg.data_dir, args.project)
+    with st.commit_lock():
+        data, sha = src.read(args.file)
+        if data is None:
+            raise store.StoreError("edit: no file {}".format(args.file))
+        if args.base and args.base != sha:
+            raise store.StoreError("edit: {} is blob {}, not {}; nothing was written".format(args.file, sha, args.base))
+        text = data.decode("utf-8")
+        try:
+            after = journal_mod.apply_ops(text, ops)
+        except ValueError as error:
+            raise store.StoreError("edit: {}; nothing was written".format(error))
+        changed = after != text
+        if changed:
+            src._write(src.path_of(args.file), after.encode("utf-8"))
+            src.journal.append({"file": args.file, "before": anchor_mod.text_id(text),
+                                "after": anchor_mod.text_id(after), "ops": ops, "text": text,
+                                "by": {"kind": "session", "thread": args.thread or ""}})
+    _print_json({"ok": True, "changed": changed, "sha": anchor_mod.text_id(after)})
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="review-desk", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -637,6 +672,15 @@ def build_parser():
     p.add_argument("--quiet", action="store_true", help="sync: print nothing")
     p.add_argument("--json", action="store_true", help="sync: the result as JSON")
     p.set_defaults(func=cmd_plan)
+
+    p = sub.add_parser("edit", help="apply exact edit operations to a source file and record them in the journal")
+    p.add_argument("project")
+    p.add_argument("file", help="the .tex file, relative to the LaTeX root")
+    p.add_argument("--ops", required=True, help="JSON: [[offset, deleted_length, inserted_text], ...], ascending, "
+                                                "offsets in characters of the file as it is now")
+    p.add_argument("--base", help="refuse unless the file's blob id is this one")
+    p.add_argument("--thread", help="the comment thread the edit serves")
+    p.set_defaults(func=cmd_edit)
 
     return parser
 

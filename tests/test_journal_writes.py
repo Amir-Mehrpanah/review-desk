@@ -142,5 +142,37 @@ class SourceDirectTest(unittest.TestCase):
             self.assertEqual(src.journal.entries("sec/intro.tex")[0]["by"], {"kind": "desk"})
 
 
+class EditCommandTest(unittest.TestCase):
+    def test_edit_applies_exact_ops_and_journals_them(self):
+        import contextlib
+        import io
+        import json
+        from reviewdesk import cli
+        with tempfile.TemporaryDirectory() as tmp:
+            project, data, top = helpers.make_project(tmp)
+            cfg = helpers.make_config(tmp, {"demo": {k: v for k, v in project.items() if k != "id"}}, data)
+            file = "sec/intro.tex"
+            full = project["latex_root"] + "/" + file
+            before = open(full, encoding="utf-8").read()
+
+            def run(ops, *extra):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                    code = cli.main(["--config", cfg.path, "edit", "demo", file, "--ops", json.dumps(ops)] + list(extra))
+                return code, buf.getvalue()
+
+            code, out = run([[0, 0, "X"]], "--thread", "t1")
+            self.assertEqual(code, 0)
+            self.assertEqual(open(full, encoding="utf-8").read(), "X" + before)
+            entry = journal.Journal(data, "demo").entries(file)[-1]
+            self.assertEqual((entry["before"], entry["after"], entry["ops"]), (blob(before), blob("X" + before), [[0, 0, "X"]]))
+            self.assertEqual(entry["by"], {"kind": "session", "thread": "t1"})
+            self.assertEqual(json.loads(out)["sha"], blob("X" + before))
+            self.assertEqual(run([[0, 0, "Y"]], "--base", blob(before))[0], 1)       # not the blob now
+            self.assertEqual(run([[10 ** 6, 0, "Y"]])[0], 1)                         # out of range
+            self.assertEqual(open(full, encoding="utf-8").read(), "X" + before)
+            self.assertEqual(len(journal.Journal(data, "demo").entries(file)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
