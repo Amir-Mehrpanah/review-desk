@@ -130,7 +130,7 @@ $('login-form').addEventListener('submit', async (ev) => {
     S.user = data.user;
     $('login').hidden = true;
     // logged in again after the session ended: keep the open project and its unsaved edits
-    if (S.project) { $('user-name').textContent = S.user.name; await refreshReview(true); } else await start();
+    if (S.project) { setText($('user-name'), S.user.name); await refreshReview(true); } else await start();
   } catch (e) {
     $('login-error').textContent = e.message;
   }
@@ -1200,7 +1200,7 @@ async function fetchBundle(id) {
   refreshPlanCheck(false);          // plan markers (the plan tree: the page's own, or fetched again by reloadBundle)
   drawFiles();
   const src = S.manifest.source;
-  $('bundle-info').classList.remove('warn-text');
+  if ($('bundle-info').classList.contains('warn-text')) $('bundle-info').classList.remove('warn-text');
   // the build facts are in the settings panel (gear); the header keeps only the compile level
   const b = S.manifest.build;
   const level = b && b.level && b.level !== 'normal' ? b.level : null;   // compile level (bundle.LEVELS)
@@ -1422,12 +1422,15 @@ function drawBuild() {
   const key = JSON.stringify([cls, text, !!icon, clean, title, !text]);
   if (st.dataset.key !== key) {
     st.dataset.key = key;
-    st.className = cls.join(' ');
-    st.replaceChildren(...(icon ? [icon] : []), ...(clean ? [] : [text]));
-    if (clean) st.insertAdjacentHTML('beforeend', INFO);
-    st.setAttribute('aria-label', text);
-    st.title = title;
-    st.hidden = !text;
+    setAttr(st, 'class', cls.join(' '));
+    const same = !icon && !clean && st.childNodes.length === (text ? 1 : 0) && st.textContent === text;   // the text already shown
+    if (!same) {
+      st.replaceChildren(...(icon ? [icon] : []), ...(clean ? [] : [text]));
+      if (clean) st.insertAdjacentHTML('beforeend', INFO);
+    }
+    setAttr(st, 'aria-label', text);
+    setAttr(st, 'title', title);
+    setHidden(st, !text);
   }
   if (!$('build-dialog').open) return;
   drawBuildDialog();
@@ -1593,7 +1596,7 @@ function drawSettings() {
   $('engine').value = S.engine || '';
   for (const o of $('compile-level').options) o.hidden = o.value !== 'normal' && S.engine !== 'lualatex';
   $('compile-level').value = compileLevel();
-  $('user-name').textContent = S.user ? S.user.name : '';
+  setText($('user-name'), S.user ? S.user.name : '');
 }
 
 // a popover dialog: opens under the gear, focus moves in; Esc or a click outside closes it
@@ -1919,7 +1922,7 @@ function wire() {
 }
 
 async function start() {
-  $('user-name').textContent = S.user.name;
+  setText($('user-name'), S.user.name);
   const projects = await api('/api/projects');
   $('project').replaceChildren(...projects.map((p) => h('option', { value: p.id }, p.title)));
   if (!projects.length) { say('No project is published yet. Run: review-desk publish PROJECT', true); return; }
