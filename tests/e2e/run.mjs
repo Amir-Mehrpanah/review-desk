@@ -28,6 +28,18 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const cli = path.resolve(here, '..', '..', 'review-desk');
 // a change to a source file through the desk's journal: exact ops [offset, deleted_len, inserted], ascending, in the file as it is
 const deskEdit = (file, ops) => execFileSync(cli, ['--config', args.config, '--data', args.data, 'edit', args.project, file, '--ops', JSON.stringify(ops)]);
+// the viewer's state on the server (GET ui/state), read from the page; `set` posts a change first. Polled from Node:
+// waitForFunction does not await an async predicate
+const uiState = (pg, set) => pg.evaluate(async ([proj, body]) => {
+  const url = `/api/p/${encodeURIComponent(proj)}/ui/state`;
+  if (body) await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  return (await fetch(url, { credentials: 'same-origin' })).json();
+}, [args.project, set || null]);
+const uiStateUntil = async (pg, key, want) => {
+  let st = {};
+  for (let i = 0; i < 50; i++) { st = await uiState(pg); if (want(st[key])) break; await pg.waitForTimeout(100); }
+  return st[key];
+};
 const plan = JSON.parse(args.plan || '{}');   // per-project expectations, see run.sh
 // the page's timings in the browser tests (ms; main.js TIMING): the live poll, the build poll, the hover delay
 const TIMING = 'poll=300&buildPoll=300&hover=300';
@@ -2880,7 +2892,7 @@ section('compile', 'Compile and the compile levels, the LaTeX engine', async () 
     const normal = await page.evaluate(() => ({ bundle: window.reviewDesk.S.manifest.bundle_id, pages: window.reviewDesk.S.manifest.pdf.pages }));
     const compileAt = async (level) => {
       await inSettings(() => page.selectOption('#compile-level', level));
-      const stored = await page.evaluate(() => localStorage.getItem('rd-compile-level'));
+      const stored = await uiStateUntil(page, 'compileLevel', (v) => v === level);
       const was = await page.evaluate(() => window.reviewDesk.S.manifest.bundle_id);
       await page.click('#compile');
       await page.waitForFunction(() => /Compiling|Full compile/.test(document.getElementById('build-status').getAttribute('aria-label') || ''), null, { timeout: 10000 }).catch(() => {});
@@ -3368,6 +3380,7 @@ section('layout', 'pane toggles, the file explorer, close buttons, dividers, lay
 
   // memory
   const saved = await lay();
+  await uiStateUntil(page, 'layout', (v) => v && v.weights && Math.abs(v.weights.editor / (v.weights.editor + v.weights.pdf) - saved.w.editor / (saved.w.editor + saved.w.pdf)) < 0.01);   // posted
   await page.reload();
   await page.waitForSelector('.plan-row');
   await page.waitForSelector('.page[data-loaded]', { timeout: 60000 });
@@ -3427,6 +3440,7 @@ section('layout', 'pane toggles, the file explorer, close buttons, dividers, lay
   await page.setViewportSize({ width: 1680, height: 1000 });
 
   // without localStorage (blocked site data): default layout, everything still works
+  await uiState(page, { layout: null, place: null, sideTab: null, toggles: null });   // a viewer with nothing saved on the server
   const ctx2 = await browser.newContext({ viewport: { width: 1400, height: 900 } });
   await ctx2.addCookies(await context.cookies());
   await ctx2.addInitScript(() => {
@@ -4014,7 +4028,7 @@ section('editor', 'editor search; Ctrl+wheel text size; layout changes keep the 
     await page.waitForSelector(sel, { timeout: 10000 }).catch(() => {});
     await idle();
     const after = await look();
-    check('the editor\'s text size survives a reload (per viewer, localStorage), the comment mark still over its text',
+    check('the editor\'s text size survives a reload (per viewer, kept by the server), the comment mark still over its text',
       after.font === grown.font && aligned(after), JSON.stringify(after));
     // scrolled down: Ctrl+wheel does not scroll the text; the line at the top of the view stays there
     const topLine = () => page.evaluate(() => { const { cm } = window.reviewDesk; return cm.lineAtHeight(cm.getScrollInfo().top, 'local'); });
@@ -4042,7 +4056,7 @@ section('editor', 'editor search; Ctrl+wheel text size; layout changes keep the 
       cm.replaceRange('', { line: end - 1, ch: cm.getLine(end - 1).length }, { line: cm.lineCount() });
       cm.setOption('readOnly', wasRO);
     }, pad);
-    await page.evaluate(() => { try { localStorage.removeItem('rd-editor-font'); } catch (e) { /* blocked */ } });
+    await uiState(page, { editorFont: null });
   }
 
   // -- a layout change (PDF off and on, a window resize) keeps the line at the top of the editor's view --
