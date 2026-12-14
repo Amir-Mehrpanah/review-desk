@@ -62,7 +62,7 @@ class Instrument(unittest.TestCase):
         thread = {"id": "c-0", "status": "open", "anchor": {"type": "source", "file": "main.tex", "line": 6,
                                                            "base": base, "start": start, "end": start + 10}}
         names = ["chap.tex", "main.tex"]
-        pins = commentmarks.instrument(copy, disk, "main.tex", [thread], {base: self.TEXT}.get, files=names, cache=cache)
+        pins = commentmarks.instrument(copy, disk, "main.tex", [thread], helpers.locate, files=names, cache=cache)
         lines = linemarks.instrument(copy, disk, "main.tex", names, pins, cache=cache)
         cache.save()
         marked = {}

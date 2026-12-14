@@ -40,7 +40,7 @@ class MarkNumbers(unittest.TestCase):
         start = B.index("comment")
         thread = {"id": "c-0", "status": "open", "anchor": {
             "type": "source", "file": "b.tex", "line": 2, "base": anchor.text_id(B), "start": start, "end": start + 7}}
-        return root, ([thread], {anchor.text_id(B): B}.get)
+        return root, ([thread], helpers.locate)
 
     def test_an_inserted_word_leaves_the_other_files_marked_copies_byte_identical(self):
         with tempfile.TemporaryDirectory() as tmp:
