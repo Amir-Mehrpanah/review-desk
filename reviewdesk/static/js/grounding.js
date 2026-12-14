@@ -163,7 +163,6 @@ export class Grounding {
     if (tag === 'button') el.type = 'button';
     el.innerHTML = svg(v.icon);
     el.addEventListener('mouseenter', () => {
-      this.app.bib();
       clearTimeout(this.hideTimer);
       if (this.popFor === el && !this.pop.hidden) return;
       clearTimeout(this.showTimer);
@@ -186,8 +185,6 @@ export class Grounding {
   showPop(c, el) {
     clearTimeout(this.hideTimer);
     clearTimeout(this.showTimer);
-    // {key: entry} of this bundle: the head shows the paper's title; drawn again when it arrives
-    this.app.bib().then((b) => { if (b !== this.bib) { this.bib = b; this.refreshPop(); } });
     this.pop.replaceChildren(...this.popBody(c));
     this.popItem = c;
     this.popFor = el;
@@ -199,11 +196,9 @@ export class Grounding {
     this.pop.style.top = (r.bottom + ht + 6 < window.innerHeight ? r.bottom + 4 : Math.max(4, r.top - ht - 4)) + 'px';
   }
 
-  // the cited paper's title as the build's bibliography has it, else the key; for a key the build did
-  // not cite (a part left out, a key added since) the card's fragment brings the .bib title (fillTitle)
+  // the key at once; the card's fragment brings the paper's title (build's bibliography, else .bib; fillTitle)
   paper(c) {
-    const e = this.bib && this.bib[c.key];
-    return e && e.title ? h('span', { class: 'gr-title' }, e.title) : h('code', { 'data-key': c.key }, c.key);
+    return h('code', { 'data-key': c.key }, c.key);
   }
 
   // the .bib title the fragment carries replaces the key in the card's head
@@ -247,7 +242,7 @@ export class Grounding {
         this.askButton(c)];
     }
     const pv = p && (VERDICT[p.verdict] || VERDICT.unavailable);
-    if (!(this.bib && this.bib[c.key] && this.bib[c.key].title)) this.fetchTitle(c);
+    this.fetchTitle(c);
     return [head,
       p ? h('p', { class: 'gr-stale-note' }, 'Not checked since the text changed') : h('p', {}, 'This citation has not been grounded yet.'),
       p ? h('p', { class: 'gr-earlier' }, h('b', {}, 'Earlier: '), h('span', { class: `gr-badge gr-${p.verdict}` }, pv.label),

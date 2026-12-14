@@ -669,6 +669,29 @@ def bib_title(title):
     return '<span hidden data-bib-title>{}</span>'.format(esc(title)) if title else ""
 
 
+def bib_card(key, e, shown_authors=4):
+    """The citation hover card's body for one bibliography entry (bib.py): title, authors, venue and year,
+    DOI; `e` None: the key not in the build's bibliography."""
+    k = '<code>{}</code>'.format(esc(key))
+    if not e:
+        return '<p>{}</p><p class="muted">Not in the bibliography of this build.</p>'.format(k)
+    if e.get("text"):
+        return '<p>{}</p><p class="muted small">{}</p>'.format(esc(e["text"]), k)
+    authors = e.get("authors") or []
+    names = ", ".join(authors[:shown_authors - 1]) + ", et al." if len(authors) > shown_authors else ", ".join(authors)
+    where = ", ".join(str(x) for x in (e.get("venue"), e.get("year")) if x)
+    link = ""
+    if e.get("doi"):
+        link = ' · <a href="https://doi.org/{0}" target="_blank" rel="noopener">doi:{0}</a>'.format(esc(e["doi"]))
+    elif e.get("url"):
+        link = ' · <a href="{}" target="_blank" rel="noopener">link</a>'.format(esc(e["url"]))
+    return "".join([
+        '<p class="cite-title">{}</p>'.format(esc(e.get("title") or key)),
+        "<p>{}</p>".format(esc(names)) if names else "",
+        '<p class="muted">{}</p>'.format(esc(where)) if where else "",
+        '<p class="muted small">{}{}</p>'.format(k, link)])
+
+
 def grounding_card(c):
     """The body of a grounding record's popover (the head and the Redo button are the page's):
     the stale note, claim, quote with its page, acceptance, explanation and date."""

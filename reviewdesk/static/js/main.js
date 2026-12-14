@@ -2104,7 +2104,7 @@ async function boot() {
   // redo: a Claude chat on exactly one \cite (a record's, or an unchecked one's: ground it, or
   // for a placeholder suggest citations), or the pending one, opened in the comments pane
   const openThread = (id) => { ensureDetail(); select({ kind: 'thread', id }, { stay: true }); };
-  groundingMarks = new Grounding({ cm, pdf, S, api, curLineOf, openThread, bib: () => citeHover.entries(), delay: TIMING.hover,
+  groundingMarks = new Grounding({ cm, pdf, S, api, curLineOf, openThread, delay: TIMING.hover,
     redo: async (body, what) => {
       const out = await act('grounding/redo', body);
       if (out) { openThread(out.thread.id); say(out.created ? `Asked Claude: ${what}` : `Already asked Claude: ${what}`); }

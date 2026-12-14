@@ -94,6 +94,7 @@ class App:
         self.grounding_live = {}   # per project: the records with their editor places in the files on disk
         self.words_lock = threading.Lock()   # a bundle's word marks (commentmarks.Words), by bundle directory
         self.words_cache = {}
+        self.bib_cache = {}   # the current bundle's bib.json, by directory
         self.plan_lock = threading.Lock()   # the live plan (App.plan): per project, its key and JSON
         self.plan_cache = {}
         self.plan_light_cache = {}
@@ -255,6 +256,19 @@ class App:
                 words = commentmarks.Words(commentmarks.load_words(os.path.join(directory, "wordmarks.json.gz")))
                 self.words_cache = {directory: words}   # only the current bundle's
             return words
+
+    def bib_entries(self, directory):
+        """The bundle's bib.json ({key: entry}; {} for an older bundle), read once per bundle."""
+        with self.words_lock:
+            cached = self.bib_cache.get(directory)
+            if cached is None:
+                try:
+                    with open(os.path.join(directory, "bib.json"), encoding="utf-8") as handle:
+                        cached = json.load(handle)
+                except (OSError, ValueError):
+                    cached = {}
+                self.bib_cache = {directory: cached}
+            return cached
 
     def sync_index(self, directory):
         """The bundle's SyncTeX index (synctex.Index) and its forward map as gzipped
@@ -620,11 +634,6 @@ class Handler(BaseHTTPRequestHandler):
                                        "files": files, "files_digest": digest, "plan": self.plan_stamp(project),   # plan: the plan files on disk
                                        "plan_sync": self.app.plan_sync_status(project),   # the plan sync icon
                                        "page": self.app.page_version})   # the page's code: changed after an update
-            if get and what == "bib" and not rest:   # the build's bibliography (bib.py); {} for an older bundle
-                path = os.path.join(directory, "bib.json")
-                if not os.path.isfile(path):
-                    return self.send_json({})
-                return self.send_file(path, "application/json", {"Cache-Control": "no-cache"})
             if get and what == "labels" and not rest:   # the labels' exact places (bundle.label_marks_read); none in an older bundle
                 keys = {k for k in (query.get("keys") or [""])[0].split(",") if k}
                 files = set(query.get("file") or [])
@@ -715,6 +724,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.comments(project, directory, manifest, rest, user)
             if get and what == "ui" and rest == ["grounding"]:   # a citation's card (panes.grounding_card)
                 return self.grounding_card(project, directory, manifest, query)
+            if get and what == "ui" and rest == ["bib"]:   # one bibliography entry's hover card (panes.bib_card)
+                key = (query.get("key") or [""])[0]
+                return self.send_html(panes.bib_card(key, self.app.bib_entries(directory).get(key)),
+                                      etag='"bc-{}-{}"'.format(manifest["bundle_id"], hashlib.sha1(key.encode()).hexdigest()[:16]))
             if what == "ui" and rest:   # the comments pane as HTML (render.py), for htmx
                 return self.ui(project, directory, manifest, rest, query, user)
             if what == "angles":
@@ -763,8 +776,9 @@ class Handler(BaseHTTPRequestHandler):
         if record is None and not (key and not record_id):
             raise HttpError(404, "no grounding record " + record_id)
         key = record["key"] if record else key
-        title = (data.get("titles") or {}).get(key)
-        etag = '"gc-{}"'.format(hashlib.sha1("{}|{}|{}".format(stamp, record_id, key).encode()).hexdigest()[:20])
+        entry = self.app.bib_entries(directory).get(key) or {}
+        title = entry.get("title") or (data.get("titles") or {}).get(key)
+        etag = '"gc-{}"'.format(hashlib.sha1("{}|{}|{}|{}".format(stamp, record_id, key, manifest["bundle_id"]).encode()).hexdigest()[:20])
         head = panes.bib_title(title)
         return self.send_html(head + (panes.grounding_card(record) if record else ""), etag=etag)
 
