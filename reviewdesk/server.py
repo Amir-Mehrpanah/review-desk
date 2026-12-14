@@ -359,13 +359,14 @@ class App:
         if not source:
             return stamp, data
         names = sorted({c["file"] for c in data["citations"]} & set(files) | {f for f in files if f.endswith(".tex")})
-        disk = {name: source.read(name) for name in names}
+        shas = {name: source.sha(name) for name in names}   # by stat: no file is read while none changed
         stamp = "{}:{}".format(stamp, repo.blob_sha("\n".join(
-            "{} {}".format(name, disk[name][1]) for name in names).encode()))
+            "{} {}".format(name, shas[name]) for name in names).encode()))
         with self.grounding_lock:
             cached = self.grounding_live.get(project)
         if cached and cached[0] == stamp:
             return cached
+        disk = {name: source.read(name) for name in names}
         texts = {name: data_sha[0].decode("utf-8", errors="replace") for name, data_sha in disk.items()
                  if data_sha[0] is not None}
         cites = []
@@ -387,7 +388,7 @@ class App:
         source = self.source(project)
         changed, shas = [], []
         for entry in manifest["source"]["files"]:
-            sha = source.read(entry["path"])[1] if source else None
+            sha = source.sha(entry["path"]) if source else None
             if sha and sha != entry.get("sha"):
                 changed.append(entry["path"])
             shas.append(sha or entry.get("sha") or "")
@@ -665,7 +666,7 @@ class Handler(BaseHTTPRequestHandler):
                 source = self.app.source(project)   # head: a commit outside the desk moves the diff base
                 # files: each source file's blob id in the working tree now, so the editor
                 # shows a change made on disk (an agent, another editor) without a reload
-                files = {f["path"]: source.read(f["path"])[1] for f in manifest["source"]["files"]} if source else {}
+                files = {f["path"]: source.sha(f["path"]) for f in manifest["source"]["files"]} if source else {}
                 # one digest of all ids (the plan-marks change test) and the ids of the files open in the editor (?open=a,b) only
                 digest = repo.blob_sha(json.dumps(files, sort_keys=True).encode())
                 opened = {p for p in (query.get("open") or [""])[0].split(",") if p}

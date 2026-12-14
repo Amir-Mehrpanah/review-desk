@@ -42,6 +42,7 @@ class Source:
     def __init__(self, top, prefix):
         self.top = top
         self.prefix = prefix
+        self.ids = {}             # full path -> ((mtime_ns, size), blob sha): sha() reads a file only when its stat changed
         self.journal = None       # journal.Journal: when set, every write here records its exact edit operations
 
     @classmethod
@@ -102,6 +103,24 @@ class Source:
         with open(full, "rb") as handle:
             data = handle.read()
         return data, repo.blob_sha(data)
+
+    def sha(self, path):
+        """-> the blob sha of the working-tree file (None when absent), read again only when its mtime or size changed."""
+        full = self.path_of(path)
+        try:
+            st = os.stat(full)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        key = (st.st_mtime_ns, st.st_size)
+        hit = self.ids.get(full)
+        if hit and hit[0] == key:
+            return hit[1]
+        data, sha = self.read(path)
+        if sha is not None:
+            self.ids[full] = (key, sha)
+        return sha
 
     def merge(self, path, base, text, steps=None, utf16=False):
         """The edits that turned `base` into `text` (the editor's), merged by paragraph

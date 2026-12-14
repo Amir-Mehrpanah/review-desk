@@ -56,6 +56,32 @@ class ServerTest(unittest.TestCase):
         self.assertGreaterEqual(int(re.search(r"(\d+) bytes", line[0]).group(1)), len(body))   # headers included
         self.assertNotIn("secret=1", line[0])
 
+    def test_a_second_live_with_no_file_change_reads_no_file_contents(self):
+        from unittest import mock
+        from reviewdesk import source as source_mod
+        client = self.ann()
+        first = client.call("/api/p/demo/live")[1]
+        reads = []
+        real = source_mod.Source.read
+        def counting(src, path):
+            reads.append(path)
+            return real(src, path)
+        with mock.patch.object(source_mod.Source, "read", counting):
+            second = client.call("/api/p/demo/live")[1]
+            self.assertEqual(reads, [])
+            intro = os.path.join(self.project["latex_root"], "sec", "intro.tex")
+            before = open(intro, "rb").read()
+            try:
+                with open(intro, "ab") as handle:
+                    handle.write(b"% live\n")
+                third = client.call("/api/p/demo/live")[1]
+            finally:
+                with open(intro, "wb") as handle:
+                    handle.write(before)
+        self.assertEqual(second["files_digest"], first["files_digest"])
+        self.assertNotEqual(third["files_digest"], first["files_digest"])
+        self.assertTrue(reads)   # a changed file is read again
+
     def test_verdict_needs_a_published_hitl_item_and_takes_the_session_author(self):
         client = self.ann()
         status, body, _ = client.call("/api/p/demo/verdict", {"item": "no-such-item", "verdict": "approve"})
