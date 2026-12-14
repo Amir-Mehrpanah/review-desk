@@ -94,12 +94,19 @@ export async function checkDiffUnderline({ page, context, args, plan, check, set
   check('Show: "Diff bars" off hides the change bars in the gutter and the PDF; the underline stays (the toggles are independent)',
     await pressed(page) === 'false,true' && noBars.bars === 0 && !noBars.gutter && noBars.pdfUline > 0 && noBars.strike === 'whole', JSON.stringify(noBars));
   // remembered: a second page of this browser (same viewer) starts with them
+  await page.waitForFunction(async (proj) => {   // the page posts a change after a short quiet: wait until the server has it
+    const t = ((await (await fetch(`/api/p/${encodeURIComponent(proj)}/ui/state`, { credentials: 'same-origin' })).json()).toggles) || {};
+    return t.diffBars === false;
+  }, args.project, { timeout: 5000 });
   const q = await context.newPage();
   q.on('pageerror', (e) => errors.push(String(e)));
   await q.goto(page.url());
   await q.waitForSelector('.plan-row', { timeout: 30000 }).catch(() => {});
   const again = await pressed(q).catch((e) => String(e));
-  const stored = await q.evaluate(() => [localStorage.getItem('rd-diff-bars'), localStorage.getItem('rd-diff-underline')].join());
+  const stored = await q.evaluate(async (proj) => {   // what the server keeps for this viewer
+    const t = ((await (await fetch(`/api/p/${encodeURIComponent(proj)}/ui/state`, { credentials: 'same-origin' })).json()).toggles) || {};
+    return [t.diffBars === false ? 'off' : 'on', t.diffUnderline === false ? 'off' : 'on'].join();
+  }, args.project);
   await q.close();
   check('Show: the diff toggles are remembered per viewer across a reload', again === 'false,true' && stored === 'off,on', `${again} ${stored}`);
   // underline off too: nothing of either; then the bars back

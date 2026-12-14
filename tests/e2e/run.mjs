@@ -1646,7 +1646,11 @@ section('grounding', 'citation grounding icons, popovers, live updates and reque
     check('grounding: the editor icon\'s popover head shows the paper\'s title', edHead && edHead.title === 'Literate Programming' && !edHead.code, JSON.stringify(edHead));
     await settingClick('#grounding-toggle');
     const off = await page.evaluate(() => ({ n: document.querySelectorAll('.gr-pdf, .CodeMirror .gr-mark').length,
-      pressed: document.getElementById('grounding-toggle').getAttribute('aria-pressed'), kept: localStorage.getItem('rd-grounding') }));
+      pressed: document.getElementById('grounding-toggle').getAttribute('aria-pressed'), kept: null }));
+    // remembered: the server holds the toggle (posted after a short quiet)
+    off.kept = await page.evaluate(async (proj) => { for (let i = 0; i < 20; i++) {
+      const t = ((await (await fetch(`/api/p/${encodeURIComponent(proj)}/ui/state`, { credentials: 'same-origin' })).json()).toggles) || {};
+      if (t.grounding === false) return 'off'; await new Promise((r) => setTimeout(r, 100)); } return null; }, args.project);
     await settingClick('#grounding-toggle');
     const on = await page.evaluate(() => document.querySelectorAll('.gr-pdf, .CodeMirror .gr-mark').length);
     check('grounding: the settings toggle hides and shows the icons and is remembered', off.n === 0 && off.pressed === 'false' &&
@@ -2420,7 +2424,9 @@ section('status', 'status marks, exact label places, the status menu', async () 
     await settingClick('#status-marks');
     gm = await gutterMarks();
     const off = { pressed: await page.getAttribute('#status-marks', 'aria-pressed'), pdf: await page.locator('.status-mark').count(), gutter: gm.length,
-                  stored: await page.evaluate(() => localStorage.getItem('rd-status-marks')) };
+                  stored: await page.evaluate(async (proj) => { for (let i = 0; i < 20; i++) {
+                    const t = ((await (await fetch(`/api/p/${encodeURIComponent(proj)}/ui/state`, { credentials: 'same-origin' })).json()).toggles) || {};
+                    if (t.statusMarks === false) return 'off'; await new Promise((r) => setTimeout(r, 100)); } return null; }, args.project) };
     await settingClick('#status-marks');
     await page.waitForSelector(`.status-mark[data-kind="plan"][data-id="${plan.node}"]`);
     const on = { pressed: await page.getAttribute('#status-marks', 'aria-pressed'), gutter: (await gutterMarks()).length };
