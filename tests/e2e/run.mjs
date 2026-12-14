@@ -426,15 +426,15 @@ section('redraws', 'one paint per pane after a reload: the editor, the PDF and t
         seen.set(k, (seen.get(k) || 0) + 1); }
       for (const [k, n] of seen) { const [pane, id] = k.split('|'); R.batches.push({ pane, id, n, t: Math.round(performance.now() - R.t0) }); }
     }).observe(document, { subtree: true, childList: true, characterData: true, attributes: true, attributeOldValue: true, characterDataOldValue: true });
-    new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecentInput) R.shift += e.value; }).observe({ type: 'layout-shift', buffered: true });
+    new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecentInput) { R.shift += e.value; (R.shifts = R.shifts || []).push(e.sources.map((x) => (x.node && (x.node.id || x.node.className || x.node.nodeName)) + ' ' + JSON.stringify(x.previousRect) + '>' + JSON.stringify(x.currentRect))); } }).observe({ type: 'layout-shift', buffered: true });
     let cmLib;   // CodeMirror, as the vendor script sets it: count each document swap
     Object.defineProperty(window, 'CodeMirror', { configurable: true, get: () => cmLib, set: (v) => {
-      cmLib = v; const swap = v.prototype.swapDoc; v.prototype.swapDoc = function (d) { R.swaps++; return swap.call(this, d); };
+      cmLib = v; const swap = v.prototype.swapDoc; v.prototype.swapDoc = function (d) { R.swaps++; (R.swapped = R.swapped || []).push(d.getValue().length); return swap.call(this, d); };
     } });
     let rd;   // the page's test handle, once it is set: hook the editor and the PDF
     Object.defineProperty(window, 'reviewDesk', { configurable: true, get: () => rd, set: (v) => {
       rd = v;
-      v.pdf.bus.on('pagerendered', (e) => { R.renders[e.pageNumber] = (R.renders[e.pageNumber] || 0) + 1; });
+      v.pdf.bus.on('pagerendered', (e) => { R.renders[e.pageNumber] = (R.renders[e.pageNumber] || 0) + 1; (R.order = R.order || []).push(e.pageNumber); });
     } });
   });
   await page.reload();
@@ -459,6 +459,80 @@ section('redraws', 'one paint per pane after a reload: the editor, the PDF and t
   check('redraws: no header, tab count, status bar or build status text or attribute is rewritten with what it already had', same.length === 0,
         JSON.stringify(same));
   check('redraws: no layout shift after a reload', R.shift === 0, `shift ${R.shift}`);
+
+  // ---- a reload with a saved state that is not the default ----
+  const api = (method, body) => page.evaluate(async ([m, b, proj]) => {
+    const r = await fetch(`/api/p/${encodeURIComponent(proj)}/ui/state`, { method: m, credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' }, body: b ? JSON.stringify(b) : undefined });
+    return m === 'GET' ? r.json() : null;
+  }, [method, body, args.project]);
+  const want = await page.evaluate(() => {
+    const { pdf } = window.reviewDesk;
+    return { last: pdf.viewer.pagesCount };
+  });
+  // a short window, so that the open file scrolls
+  const size0 = page.viewportSize();
+  await page.setViewportSize({ width: size0.width, height: 300 });
+  // panes resized, then the plan pane hidden
+  await page.focus('.vsplit');
+  for (let i = 0; i < 3; i++) await page.keyboard.press('Shift+ArrowRight');
+  await page.click('.pane-toggle[data-pane="plan"]');
+  // the file scrolled to its middle with the cursor there
+  const mid = await page.evaluate(() => {
+    const { cm } = window.reviewDesk; cm.focus();
+    const line = Math.floor(cm.lineCount() / 2);
+    cm.setCursor({ line, ch: 0 });
+    const sc = cm.getScrollInfo(); cm.scrollTo(null, Math.min(cm.heightAtLine(line, 'local'), sc.height - sc.clientHeight) / 1);
+    return { line, top: Math.round(cm.getScrollInfo().top) };
+  });
+  await page.evaluate((n) => window.reviewDesk.pdf.scrollTo(n), want.last);
+  await page.click('.tabs button[data-tab=comments]');
+  await page.evaluate(() => { for (const id of ['grounding-toggle', 'diff-bars']) document.getElementById(id).click();
+    const t = document.getElementById('theme'); t.value = 'dark'; t.dispatchEvent(new Event('change', { bubbles: true }));
+    const ed = window.reviewDesk.cm.getScrollerElement();
+    for (let i = 0; i < 3; i++) ed.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: -100, bubbles: true, cancelable: true })); });
+  await idle();
+  // the server holds all of it
+  let saved = {};
+  for (let i = 0; i < 100; i++) {
+    saved = await api('GET');
+    const pl = saved.place || {};
+    if (saved.theme === 'dark' && saved.editorFont > 0 && saved.sideTab === 'comments' && saved.toggles && saved.toggles.grounding === false &&
+        saved.toggles.diffBars === false && saved.layout && !saved.layout.visible.includes('plan') && pl.file && pl.scroll && pl.pdf && pl.pdf.page === want.last) break;
+    await page.waitForTimeout(100);
+  }
+  console.error('saved state: ' + JSON.stringify(saved));
+  await page.reload();
+  await page.waitForSelector('.plan-row', { state: 'attached' });
+  await page.waitForSelector('.page[data-loaded]', { timeout: 60000 });
+  await page.waitForTimeout(10000);
+  const R2 = await page.evaluate(() => window.__redraws);
+  const after = await page.evaluate(() => { const { cm, S, layout } = window.reviewDesk;
+    return { file: S.current, line: cm.getCursor('from').line, top: Math.round(cm.getScrollInfo().top), weights: layout.weights,
+      plan: layout.isShown('plan'), tab: document.querySelector('.tabs button[data-tab=comments]').getAttribute('aria-selected') === 'true' && document.querySelector('.tabs button[data-tab=hitl]').getAttribute('aria-selected') === 'false' ? 'comments' : 'other', len: cm.getValue().length,
+      theme: document.documentElement.dataset.theme || document.documentElement.className, ground: document.getElementById('grounding-toggle').getAttribute('aria-pressed'),
+      bars: document.getElementById('diff-bars').getAttribute('aria-pressed') }; });
+  const cnt = (pane) => R2.batches.filter((b) => b.pane === pane).length;
+  const rend2 = Object.values(R2.renders);
+  console.error('redraws after reload with saved state: ' + JSON.stringify({ planList: cnt('plan list'), commentsList: cnt('comments list'), detail: cnt('detail'),
+    editorSwaps: R2.swaps, editorBatches: cnt('editor'), pdfOrder: R2.order, pdfRenders: R2.renders, identicalHeaderWrites: R2.same || [], layoutShift: R2.shift, headerBatches: R2.batches.filter((b) => b.pane === 'header'), shifts: R2.shifts, mid, after, sample: R2.sample }));
+  check('redraws (saved state): the plan list, comments list and detail are not redrawn', cnt('plan list') === 0 && cnt('comments list') === 0 && cnt('detail') === 0,
+        `${cnt('plan list')} ${cnt('comments list')} ${cnt('detail')}`);
+  check('redraws (saved state): the editor swaps once, to the text of the saved file (no second swap), and shows the file at the saved scroll and cursor',
+    R2.swaps === 1 && R2.swapped[0] === after.len && after.file === saved.place.file && after.line === mid.line && Math.abs(after.top - saved.place.scroll.top) <= 1, `${R2.swaps} swaps ${JSON.stringify(after)} saved ${JSON.stringify(mid)}`);
+  check('redraws (saved state): the first PDF page rendered is the saved page and each page is rendered once',
+    R2.order && R2.order[0] === want.last && rend2.length > 0 && Math.max(...rend2) === 1, `order ${JSON.stringify(R2.order)} saved page ${want.last}`);
+  check('redraws (saved state): no header text or attribute is rewritten with what it already had', (R2.same || []).length === 0, JSON.stringify(R2.same));
+  check('redraws (saved state): no layout shift', R2.shift === 0, `shift ${R2.shift}`);
+  check('redraws (saved state): the page shows the saved layout, side tab, toggles and theme',
+    !after.plan && after.tab === 'comments' && after.ground === 'false' && after.bars === 'false' && /dark/.test(after.theme) &&
+    JSON.stringify(after.weights) === JSON.stringify(saved.layout.weights), JSON.stringify(after));
+  // the later sections start from the default state
+  await api('POST', { layout: null, place: null, sideTab: null, toggles: null, theme: null, editorFont: null });
+  await page.evaluate(() => sessionStorage.removeItem('rd-view-pending'));
+  await page.setViewportSize(size0);
+  await page.reload();
+  await page.waitForSelector('.plan-row');
 });
 
 section('defaults', 'the page without the test timings: its real live poll and hover delays', async () => {

@@ -115,7 +115,7 @@ const S = {
   labels: new LabelIndex(null),     // the \label commands' exact places (sync.js)
   threads: [], angles: {},
   planCheck: null,                   // plan markers: the paragraph changes on disk now (refreshPlanCheck)
-  sideTab: 'hitl',                   // the tab of the side panel
+  sideTab: viewGet('sideTab') === 'comments' ? 'comments' : 'hitl',   // the tab of the side panel (the page already shows the saved one)
   selected: null,                    // {kind: plan|hitl|thread|source|pdf, ...}
   collapsed: new Set(), docs: new Map(), current: null, files: new Set(),
   defaultModel: null, models: [],    // settings: the reviewer's default model (server-side) and the project's model names

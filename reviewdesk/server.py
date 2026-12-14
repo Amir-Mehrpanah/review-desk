@@ -1003,9 +1003,11 @@ class Handler(BaseHTTPRequestHandler):
             directory, manifest = self.app.bundle(project)
             ctx = self.ui_ctx(project, directory, manifest, user, poll)
             threads = self.comment_threads(project, directory, manifest, user)
-            # the comments tab is hidden: its list comes by ajax when the tab is clicked; the marks
+            # the comments tab, when hidden: its list comes by ajax when the tab is clicked; the marks
             # and pins come by ajax (ui/marks) for the open file and the rendered pages
             fill["ui:comments"] = '<div id="comments-list" data-project="{}"></div>'.format(render.esc(project))
+            if viewstate.read(self.app.data_dir, project, user.name).get("sideTab") == "comments":
+                fill["ui:comments"] = render.comments_list(threads, ctx, "", True, sel or None)[0]   # the tab the viewer left open: its list is in the page
             fill["ui:count-comments"] = str(sum(1 for t in threads if t["status"] == "open") or "")
             data = PaneData(self, project, directory, manifest, user)
             thread = next((t for t in threads if t["id"] == sel), None)
