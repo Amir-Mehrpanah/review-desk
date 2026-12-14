@@ -695,6 +695,7 @@ async function inverse(where) {
 const STATUS_MARK = { done: '✓', live: '●', trial: '◐', stale: '✗', draft: '○', backlog: '◇', redo: '↻' };
 
 let loadingComments = false;
+let commentsSeen = null;   // the project whose comments list arrived once
 function openCount(list) { return list.filter((t) => t.status === 'open').length; }
 
 // The tabs, the lists shown, their counts (the server's lists carry theirs: data-count) and the selected rows.
@@ -1949,7 +1950,10 @@ function wireComments() {
     if (!root.querySelectorAll) return;
     // a reply box shows its unsent text again (kept per thread across a reload: replyStore)
     for (const box of root.querySelectorAll('textarea[data-reply-for]')) if (!box.value) box.value = replyStore()[box.dataset.replyFor] || '';
-    if (root.id === 'comments-list' && root.dataset.etag && root.dataset.project === S.project) refreshMarks().catch(() => {});
+    if (root.id === 'comments-list' && root.dataset.etag && root.dataset.project === S.project) {
+      if (commentsSeen !== S.project) commentsSeen = S.project;   // the first arrival of the list (the tab opened): nothing else changed
+      else refreshMarks().catch(() => {});
+    }
   });
   // a confirmation: its question focused when it opens; Esc or Cancel closes it
   document.addEventListener('toggle', (ev) => {

@@ -1836,7 +1836,16 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
   await page.fill('#detail form.composer.node-comment textarea', 'A comment on the plan node.');
   await page.click('#detail form.composer.node-comment button[type=submit]');
   await page.waitForSelector('#detail .thread');
+  await page.waitForTimeout(2500);   // (the poll after the node comment settled)
+  const tabReqs = [];
+  const onTabReq = (r) => { if (/\/(api|ui)\//.test(r.url()) && !/\/live$/.test(r.url())) tabReqs.push(new URL(r.url()).pathname); };
+  page.on('request', onTabReq);
   await page.click('.tabs button[data-tab=comments]');
+  await page.waitForSelector('#comments-list .thread-row');
+  await page.waitForTimeout(150);   // (the marks and lists fetches a swap used to trigger followed at once)
+  page.off('request', onTabReq);
+  check('the Comments tab click makes exactly one request (the comments list), no plan, hitl, marks or node fetch',
+    tabReqs.length === 1 && /comments/.test(tabReqs[0]), tabReqs.join(' '));
   await page.click(`.thread-row[data-id="${mine.id}"]`);
   await page.waitForFunction((f) => window.reviewDesk.S.current === f, plan.hitlFile);
   await page.waitForFunction((p) => window.reviewDesk.pdf.currentPage() === p, plan.clickPage);
