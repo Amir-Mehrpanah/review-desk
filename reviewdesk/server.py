@@ -1106,7 +1106,9 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("merge"):   # the editor's unsaved edits onto the file on disk now; nothing written
                 if base is None:
                     raise HttpError(400, "base is required to merge")
-                return self.send_json(source.merge(path, base, text))
+                steps = body.get("steps")
+                return self.send_json(source.merge(path, base, text, steps=steps if isinstance(steps, list) else None,
+                                                   utf16=True))
             with self.app.lock(project):
                 steps = body.get("steps")
                 saved = source.save(path, text, str(body.get("base_sha", "")), base,
