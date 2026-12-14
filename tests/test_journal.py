@@ -130,3 +130,82 @@ class JournalTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TransformTest(unittest.TestCase):
+    A = "0123456789"
+
+    def merged(self, client, disk):
+        b = self.A
+        for ops in disk:
+            b = journal.apply_ops(b, ops)
+        steps, conflicts = journal.transform(self.A, client, disk)
+        out = b
+        for ops in steps:
+            out = journal.apply_ops(out, ops)
+        return out, steps, conflicts
+
+    def test_disjoint_before_and_after(self):
+        out, steps, conflicts = self.merged([[[1, 1, "XX"]]], [[[6, 2, ""]]])
+        self.assertEqual(out, "0XX234589")
+        self.assertEqual(steps, [[[1, 1, "XX"]]])
+        out, steps, conflicts = self.merged([[[8, 1, "Z"]]], [[[2, 0, "abc"]]])
+        self.assertEqual(out, "01abc234567Z9")
+        self.assertEqual(steps, [[[11, 1, "Z"]]])
+        self.assertEqual(conflicts, [])
+
+    def test_adjacent_is_not_a_conflict(self):
+        out, steps, conflicts = self.merged([[[2, 2, "XY"]]], [[[4, 2, "ab"]]])
+        self.assertEqual(out, "01XYab6789")
+        self.assertEqual(conflicts, [])
+        out, _, conflicts = self.merged([[[4, 0, "X"]]], [[[0, 4, ""]]])
+        self.assertEqual(out, "X456789")
+        self.assertEqual(conflicts, [])
+
+    def test_overlap_keeps_the_clients_text_over_the_union(self):
+        out, steps, conflicts = self.merged([[[2, 4, "XX"]]], [[[4, 4, "yyyy"]]])
+        self.assertEqual(out, "01XX6789")
+        self.assertEqual(steps, [[[2, 6, "XX67"]]])
+        self.assertEqual(conflicts, [(2, 6)])
+
+    def test_insertion_inside_a_deleted_span(self):
+        out, _, conflicts = self.merged([[[5, 0, "X"]]], [[[3, 4, ""]]])
+        self.assertEqual(out, "01234X56789")   # the editor keeps its text over the span
+        self.assertEqual(conflicts, [(3, 8)])
+
+    def test_same_offset_insertions_keep_both_disk_first(self):
+        out, steps, conflicts = self.merged([[[3, 0, "C"]]], [[[3, 0, "D"]]])
+        self.assertEqual(out, "012DC3456789")
+        self.assertEqual(steps, [[[4, 0, "C"]]])
+        self.assertEqual(conflicts, [])
+
+    def test_identical_change_is_not_repeated(self):
+        out, steps, conflicts = self.merged([[[2, 2, "X"]]], [[[2, 2, "X"]]])
+        self.assertEqual(out, "01X456789")
+        self.assertEqual(steps, [[]])
+        self.assertEqual(conflicts, [])
+
+    def test_several_ops_each_side(self):
+        client = [[[0, 1, "a"], [4, 2, "bb"], [9, 1, "c"]]]
+        disk = [[[2, 1, "DD"], [5, 3, ""]]]
+        out, steps, conflicts = self.merged(client, disk)
+        self.assertEqual(out, "a1DD3bb678c")
+        self.assertEqual(conflicts, [(5, 9)])
+
+    def test_several_steps_each_side(self):
+        client = [[[0, 0, "<"]], [[11, 0, ">"]]]          # the second on the text the first made
+        disk = [[[5, 1, "five"]], [[0, 2, ""]]]
+        out, steps, conflicts = self.merged(client, disk)
+        self.assertEqual(out, "<234" + "five" + "6789>")
+        self.assertEqual(conflicts, [])
+
+    def test_a_later_step_inside_an_earlier_conflict(self):
+        client = [[[2, 4, "XXXX"]], [[3, 1, "-"]]]
+        disk = [[[4, 4, "yy"]]]
+        out, steps, conflicts = self.merged(client, disk)
+        self.assertEqual(out, "01X-XX6789")
+        self.assertEqual(conflicts, [(2, 8)])
+
+    def test_out_of_range(self):
+        with self.assertRaises(ValueError):
+            journal.transform(self.A, [[[11, 0, "x"]]], [])

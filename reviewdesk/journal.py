@@ -96,6 +96,86 @@ def map_range(start, end, ops):
     return new_start, max(new_start, new_end)
 
 
+def _pair(text, client, disk):
+    """(client', disk', conflicts): the op lists `client` and `disk`, both on `text`, each rebased
+    over the other (client' applies to text+disk, disk' to text+client; both give the same merged
+    text). `conflicts`: (start, end) of each client replacement in the merged text where the two
+    overlapped and differed. Ops that do not overlap shift; an insertion at the same offset on both
+    sides puts the disk's first. Ops that overlap (an insertion strictly inside a span counts) form
+    a group: the group's span of `text` becomes the client's text for it in client' (the merged text
+    has it), and disk' leaves it alone."""
+    items = sorted([(o[0], o[1] > 0, 1, i, o) for i, o in enumerate(client)] +
+                   [(o[0], o[1] > 0, 0, i, o) for i, o in enumerate(disk)], key=lambda t: t[:4])
+    groups = []
+    for item in items:
+        if groups and item[0] < groups[-1]["hi"]:
+            groups[-1]["items"].append(item)
+            groups[-1]["hi"] = max(groups[-1]["hi"], item[0] + item[4][1])
+        else:
+            groups.append({"items": [item], "hi": item[0] + item[4][1]})
+    c_out, d_out, flagged = [], [], []
+    cdelta = ddelta = 0                      # length change of the client / disk ops of earlier groups
+    for group in groups:
+        mine = [t[4] for t in group["items"] if t[2] == 1]
+        theirs = [t[4] for t in group["items"] if t[2] == 0]
+        lo = group["items"][0][0]
+        hi = group["hi"]
+        if not mine or not theirs:
+            for o in mine:
+                c_out.append([o[0] + ddelta, o[1], o[2]])
+                cdelta += len(o[2]) - o[1]
+            for o in theirs:
+                d_out.append([o[0] + cdelta, o[1], o[2]])
+                ddelta += len(o[2]) - o[1]
+            continue
+
+        def made(ops):
+            return apply_ops(text[lo:hi], [[o[0] - lo, o[1], o[2]] for o in ops])
+        ours, other = made(mine), made(theirs)
+        c_len = sum(len(o[2]) - o[1] for o in mine)
+        d_len = sum(len(o[2]) - o[1] for o in theirs)
+        if ours != other:
+            c_out.append([lo + ddelta, len(other), ours])
+            flagged.append(len(c_out) - 1)
+        cdelta += c_len
+        ddelta += d_len
+    conflicts, shift = [], 0                 # shift: length change of client' ops before the one looked at
+    for i, (offset, deleted, inserted) in enumerate(c_out):
+        if i in flagged:
+            conflicts.append((offset + shift, offset + shift + len(inserted)))
+        shift += len(inserted) - deleted
+    return c_out, d_out, conflicts
+
+
+def transform(text, client_steps, disk_steps):
+    """Rebase the client's edits over the disk's: operational transform of exact ops.
+
+    `text` is A. `client_steps`: lists of ops (journal.py), each on the text the one before made,
+    the first on A. `disk_steps`: the same for the changes that turned A into B (journal entries'
+    ops in order). -> (steps, conflicts): `steps` are lists of ops, each on the text the one before
+    made, the first on B, which give the merged text; `conflicts` are (start, end) character
+    ranges of the merged text where a client op and a disk op overlapped (the merged text has the
+    client's text there). A client op away from every disk op only shifts; none is diffed or
+    guessed. ValueError when an op is out of range."""
+    disk = [list(map(list, ops)) for ops in disk_steps]
+    out, conflicts, now = [], [], text
+    for ops in client_steps:
+        ops = [list(o) for o in check_ops(len(now), ops)]
+        original = ops
+        x, row, moved = now, [], []
+        for step in disk:
+            ops, back, found = _pair(x, ops, step)
+            x = apply_ops(x, step)
+            moved = [m for m in (map_range(a, b, back) for a, b in moved) if m != DELETED]
+            moved += found
+            row.append(back)
+        conflicts = [m for m in (map_range(a, b, ops) for a, b in conflicts) if m != DELETED] + moved
+        out.append(ops)
+        disk = row
+        now = apply_ops(now, original)
+    return out, sorted(conflicts)
+
+
 class Journal:
     """The journal of one project: `append(entry)` and `chain(file, a, b)`."""
 

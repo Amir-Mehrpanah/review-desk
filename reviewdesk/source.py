@@ -103,14 +103,20 @@ class Source:
             data = handle.read()
         return data, repo.blob_sha(data)
 
-    def merge(self, path, base, text):
+    def merge(self, path, base, text, steps=None, utf16=False):
         """The edits that turned `base` into `text` (the editor's), merged by paragraph
         with the changes made on disk since (merge.py): edits in different paragraphs
         always merge; only a paragraph both changed differently is a conflict.
         -> {"text": the merged text, the editor's own in a conflicting paragraph,
             "written": the same with the disk's text there (what a save writes),
             "conflicts": [{"start", "end"}: lines of those paragraphs in "text"],
-            "disk": the file's text now, "sha": its blob id}; Conflict when it is gone."""
+            "disk": the file's text now, "sha": its blob id,
+            "steps" (only with `steps`, the editor's exact edits of `base`, and a journal chain
+            from `base` to the disk's text): journal.transform of them over the disk's changes,
+            lists of operations on the disk text (UTF-16 offsets when `utf16`) that give the
+            editor's text merged with the disk's; "step_conflicts": [[start, end]] of the
+            ranges of that text where an edit and a disk change overlapped};
+            Conflict when it is gone."""
         current, current_sha = self.read(path)
         if current is None:
             raise repo.Conflict("{} is not in the working tree any more; nothing was written".format(path))
@@ -119,7 +125,37 @@ class Source:
             merged = {"text": text, "written": text, "conflicts": []}
         else:
             merged = merge_mod.merge(base, text, disk)
-        return dict(merged, disk=disk, sha=current_sha)
+        out = dict(merged, disk=disk, sha=current_sha)
+        if steps is not None and base != disk:
+            out.update(self.transformed(path, base, disk, steps, utf16))
+        return out
+
+    def transformed(self, path, base, disk, steps, utf16):
+        """{"steps", "step_conflicts"} (see merge) or {} when there is no journal chain from `base`
+        to `disk` or the steps do not apply to `base`."""
+        if not self.journal:
+            return {}
+        chain = self.journal.chain(path, anchor.text_id(base), anchor.text_id(disk))
+        if not chain:
+            return {}
+        try:
+            _, mine = self.run_steps(base, steps, utf16)
+            moved, conflicts = journal_mod.transform(base, mine, [e["ops"] for e in chain])
+        except (ValueError, TypeError):
+            return {}
+        text = disk
+        for ops in moved:
+            text = journal_mod.apply_ops(text, ops)
+        if not utf16:
+            return {"steps": moved, "step_conflicts": [list(c) for c in conflicts]}
+
+        def units(s, i):
+            return i + sum(1 for c in s[:i] if ord(c) > 0xFFFF)
+        out, text = [], disk
+        for ops in moved:
+            out.append([[units(text, o), units(text, o + d) - units(text, o), t] for o, d, t in ops])
+            text = journal_mod.apply_ops(text, ops)
+        return {"steps": out, "step_conflicts": [[units(text, a), units(text, b)] for a, b in conflicts]}
 
     @staticmethod
     def run_steps(before, steps, utf16=False):
@@ -152,7 +188,7 @@ class Source:
                     self.journal.append({"file": path, "before": a, "after": b, "ops": ops,
                                          "by": {"kind": kind}, "text": texts[i]})
 
-    def save(self, path, text, base_sha, base=None, partial=True, steps=None, kind="desk", utf16=False):
+    def save(self, path, text, base_sha, base=None, partial=True, steps=None, kind="desk", utf16=False, brk=False):
         """Write `text` into the working-tree file; nothing is committed or staged.
 
         `base_sha` is the blob id the editor loaded and `base` its text: if the file
@@ -166,6 +202,9 @@ class Source:
         the text the one before made. They must produce `text` (else Conflict, nothing written);
         they are recorded as they are, by `kind`, when the file on disk is that text, else the
         operations the merge applied to the disk's text are.
+        `brk`: a journal break, for an editor whose edits of the disk's text are unknown: the text is
+        written as it is (the file on disk must still be `base_sha`, else Conflict) and NO operation is
+        recorded, so no chain leads to it and comments on older text are unplaced.
         -> {"sha", "changed", "text": the text written, "conflicts": [{"start", "end"}],
             "editor": the merged text with the editor's own paragraphs where they conflict}"""
         full = self.path_of(path)
@@ -173,8 +212,11 @@ class Source:
         if current is None:
             raise repo.Conflict("{} is not in the working tree any more; nothing was written".format(path))
         merged = {"written": text, "text": text, "conflicts": []}
-        texts = None
-        if self.journal:
+        texts, orig_steps = None, steps
+        if brk:
+            if base_sha != current_sha:
+                raise repo.Conflict("{} changed on disk since you opened it; nothing was written".format(path))
+        elif self.journal:
             start = base if base_sha != current_sha else current.decode("utf-8")
             try:
                 if steps is None or start is None:
@@ -185,15 +227,17 @@ class Source:
             except ValueError as error:
                 raise repo.Conflict("the edit operations of {} do not match the text sent ({}); nothing "
                                     "was written".format(path, error))
-        if base_sha != current_sha:
+        if base_sha != current_sha and not brk:
             if base is None or repo.blob_sha(base.encode("utf-8")) != base_sha:
                 raise repo.Conflict("{} changed on disk since you opened it; nothing was written".format(path))
-            merged = self.merge(path, base, text)
+            merged = self.merge(path, base, text, steps=orig_steps, utf16=utf16)
             if merged["conflicts"] and not partial:
                 raise repo.Conflict("{} changed on disk in the same paragraph ({}); nothing was written".format(
                     path, conflict_lines(merged["conflicts"])))
         text = merged["written"]
         out = {"text": text, "conflicts": merged["conflicts"], "editor": merged["text"]}
+        if "steps" in merged:
+            out["steps"], out["step_conflicts"] = merged["steps"], merged["step_conflicts"]
         data = text.encode("utf-8")
         if data == current:
             return dict(out, sha=current_sha, changed=False)
