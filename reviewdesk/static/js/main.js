@@ -750,7 +750,7 @@ function refreshPlan() {
   refreshPane('plan-list');
   if (S.selected && S.selected.kind === 'plan') refreshDetail();
   return api(`/api/p/${project}/plan`).then((plan) => {
-    if (project !== S.project || JSON.stringify(plan) === JSON.stringify(S.plan)) return;
+    if (project !== S.project) return;   // called only when the live plan stamp changed
     S.plan = plan;
     loadLabels({ keys: planLabelKeys(plan).join(',') });
     if (statusMarks) statusMarks.update();

@@ -513,15 +513,25 @@ export class Grounding {
   drawPdf() {
     for (const old of this.app.pdf.el.querySelectorAll('.gr-pdf')) old.remove();
     if (!this.on) return;
-    for (let n = 1; n <= this.app.pdf.count; n++) this.drawPage(n);
+    for (let n = 1; n <= this.app.pdf.count; n++) {
+      const el = this.app.pdf.pageEl(n);
+      if (el && el.querySelector('canvas, .textLayer')) this.drawPage(n);   // the others draw when rendered
+    }
   }
 
   // What the PDF shows: [item, at] for every typeset position of a record that grounds its
   // text as the build read it (rule a, not stale) and of every unchecked item of the bundle.
-  pdfItems() {
-    const out = [];
-    for (const c of this.cites) if (c.rule === 'a' && !c.stale) for (const at of c.at || []) out.push([c, at]);
-    for (const u of this.unchecked.pdf || []) for (const at of u.at || []) out.push([u, at]);
+  pdfItems(n) {
+    if (!this.pageIndex || this.pageIndex.cites !== this.cites) {
+      const map = new Map();
+      for (const c of this.cites) if (c.rule === 'a' && !c.stale) for (const at of c.at || []) {
+        if (!map.has(at.page)) map.set(at.page, []);
+        map.get(at.page).push([c, at]);
+      }
+      this.pageIndex = { cites: this.cites, map };
+    }
+    const out = n === undefined ? [...this.pageIndex.map.values()].flat() : (this.pageIndex.map.get(n) || []).slice();   // (no n: every page, for tests)
+    for (const u of this.unchecked.pdf || []) for (const at of u.at || []) if (n === undefined || at.page === n) out.push([u, at]);
     return out;
   }
 
@@ -543,8 +553,7 @@ export class Grounding {
     if (this.on && !this.gotPages.has(String(n)) && pageEl.querySelector('canvas, .textLayer')) {
       this.fetchMarks('pages', String(n)).then((got) => { if (got) this.drawPage(n); });
     }
-    const onPage = [];
-    if (this.on) for (const [c, at] of this.pdfItems()) if (at.page === n) onPage.push([c, at]);
+    const onPage = this.on ? this.pdfItems(n) : [];
     const view = onPage.length ? await this.viewOf(n) : null;
     if (this.pageSeq.get(n) !== seq) return;      // a later draw of this page
     for (const old of pageEl.querySelectorAll('.gr-pdf')) old.remove();
