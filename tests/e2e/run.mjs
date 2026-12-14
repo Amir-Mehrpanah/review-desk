@@ -26,6 +26,8 @@ for (let i = 2; i < process.argv.length; i++) {
 }
 const here = path.dirname(fileURLToPath(import.meta.url));
 const cli = path.resolve(here, '..', '..', 'review-desk');
+// a change to a source file through the desk's journal: exact ops [offset, deleted_len, inserted], ascending, in the file as it is
+const deskEdit = (file, ops) => execFileSync(cli, ['--config', args.config, '--data', args.data, 'edit', args.project, file, '--ops', JSON.stringify(ops)]);
 const plan = JSON.parse(args.plan || '{}');   // per-project expectations, see run.sh
 // the page's timings in the browser tests (ms; main.js TIMING): the live poll, the build poll, the hover delay
 const TIMING = 'poll=300&buildPoll=300&hover=300';
@@ -2491,7 +2493,7 @@ section('edit', 'edit and save, changes on disk, 409 refusals; the top bar and s
   // the edits kept unsaved; a save writes both
   const line0 = onDisk.split('\n')[0];
   await page.evaluate(() => { const { cm } = window.reviewDesk; cm.replaceRange(' x', { line: 0, ch: cm.getLine(0).length }); });
-  fs.writeFileSync(srcFile, onDisk + '% appended on disk by an agent\n');
+  deskEdit(plan.hitlFile, [[onDisk.length, 0, '% appended on disk by an agent\n']]);
   const merged = await page.waitForFunction(() => { const v = window.reviewDesk.cm.getValue();
     return / x$/.test(v.split('\n')[0]) && /% appended on disk by an agent\n?$/.test(v); }, null, { timeout: 15000 }).then(() => true, () => false);
   const mergedState = await page.textContent('#file-state');
@@ -2506,7 +2508,9 @@ section('edit', 'edit and save, changes on disk, 409 refusals; the top bar and s
   await page.evaluate(() => { const { cm } = window.reviewDesk; cm.replaceRange(' y', { line: 0, ch: cm.getLine(0).length }); });
   const theirs = both.replace(line0 + ' x', '% line one changed by another editor')
     .replace('% appended on disk by an agent', '% appended, then changed on disk');
-  fs.writeFileSync(srcFile, theirs);
+  const posX = both.indexOf(line0 + ' x'), posAgent = both.indexOf('% appended on disk by an agent');
+  deskEdit(plan.hitlFile, [[posX, (line0 + ' x').length, '% line one changed by another editor'],
+    [posAgent, '% appended on disk by an agent'.length, '% appended, then changed on disk']]);
   const notice = await page.waitForFunction(() => /lines? 1(-\d+)? also changed on disk/.test(document.getElementById('message').textContent),
     null, { timeout: 15000 }).then(() => true, () => false);
   const kept = await page.evaluate(() => { const { cm } = window.reviewDesk, v = cm.getValue();
@@ -3421,7 +3425,7 @@ section('anchors', 'a comment through edits on disk; a comment on unsaved edits 
     // an edit on disk inside the commented words: the comment stays on them, never on the same words on the next line
     const reworded = `twin words, edited, for the anchor check`;
     const edited = withTwins.replace(`% first ${twin}`, `% first ${reworded}`);
-    fs.writeFileSync(srcPath, edited);
+    deskEdit(file, [[withTwins.indexOf(`% first ${twin}`) + 8, twin.length, reworded]]);
     await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, edited, { timeout: 15000 });
     const id = made && made.id;
     const marksOf = (i) => page.evaluate((i) => {
@@ -3438,7 +3442,7 @@ section('anchors', 'a comment through edits on disk; a comment on unsaved edits 
       JSON.stringify({ made: made && made.anchor.line, kept, stored: keptStored && [keptStored.status, keptStored.anchor.quote] }));
     // all of its text deleted: the comment goes with it
     const deleted = edited.replace(`% first ${reworded}`, '% first');
-    fs.writeFileSync(srcPath, deleted);
+    deskEdit(file, [[edited.indexOf(`% first ${reworded}`) + 7, reworded.length + 1, '']]);
     await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, deleted, { timeout: 15000 });
     await page.waitForFunction((i) => !window.reviewDesk.S.threads.some((t) => t.id === i), id, { timeout: 15000 }).catch(() => {});
     const got = await page.evaluate((i) => ({ listed: window.reviewDesk.S.threads.some((t) => t.id === i),
