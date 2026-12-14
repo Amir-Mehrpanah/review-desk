@@ -1112,7 +1112,8 @@ class Handler(BaseHTTPRequestHandler):
             with self.app.lock(project):
                 steps = body.get("steps")
                 saved = source.save(path, text, str(body.get("base_sha", "")), base,
-                                    steps=steps if isinstance(steps, list) else None, kind="editor", utf16=True)
+                                    steps=steps if isinstance(steps, list) else None, kind="editor", utf16=True,
+                                    brk=body.get("break") is True)
             if saved.get("changed"):
                 self.app.plan_sync_soon(project)
             saved["repo"] = self.app.disk_status(project, manifest)

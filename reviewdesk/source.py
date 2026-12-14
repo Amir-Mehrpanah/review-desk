@@ -188,7 +188,7 @@ class Source:
                     self.journal.append({"file": path, "before": a, "after": b, "ops": ops,
                                          "by": {"kind": kind}, "text": texts[i]})
 
-    def save(self, path, text, base_sha, base=None, partial=True, steps=None, kind="desk", utf16=False):
+    def save(self, path, text, base_sha, base=None, partial=True, steps=None, kind="desk", utf16=False, brk=False):
         """Write `text` into the working-tree file; nothing is committed or staged.
 
         `base_sha` is the blob id the editor loaded and `base` its text: if the file
@@ -202,6 +202,9 @@ class Source:
         the text the one before made. They must produce `text` (else Conflict, nothing written);
         they are recorded as they are, by `kind`, when the file on disk is that text, else the
         operations the merge applied to the disk's text are.
+        `brk`: a journal break, for an editor whose edits of the disk's text are unknown: the text is
+        written as it is (the file on disk must still be `base_sha`, else Conflict) and NO operation is
+        recorded, so no chain leads to it and comments on older text are unplaced.
         -> {"sha", "changed", "text": the text written, "conflicts": [{"start", "end"}],
             "editor": the merged text with the editor's own paragraphs where they conflict}"""
         full = self.path_of(path)
@@ -210,7 +213,10 @@ class Source:
             raise repo.Conflict("{} is not in the working tree any more; nothing was written".format(path))
         merged = {"written": text, "text": text, "conflicts": []}
         texts, orig_steps = None, steps
-        if self.journal:
+        if brk:
+            if base_sha != current_sha:
+                raise repo.Conflict("{} changed on disk since you opened it; nothing was written".format(path))
+        elif self.journal:
             start = base if base_sha != current_sha else current.decode("utf-8")
             try:
                 if steps is None or start is None:
@@ -221,7 +227,7 @@ class Source:
             except ValueError as error:
                 raise repo.Conflict("the edit operations of {} do not match the text sent ({}); nothing "
                                     "was written".format(path, error))
-        if base_sha != current_sha:
+        if base_sha != current_sha and not brk:
             if base is None or repo.blob_sha(base.encode("utf-8")) != base_sha:
                 raise repo.Conflict("{} changed on disk since you opened it; nothing was written".format(path))
             merged = self.merge(path, base, text, steps=orig_steps, utf16=utf16)

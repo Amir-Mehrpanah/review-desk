@@ -317,7 +317,7 @@ function rebase(entry) {
 }
 // The editor shows `out.text` of a merge (the server's, `out.disk` the file's text now): its base is
 // the disk's text and its edits the server's exact steps, checked here to make the editor's text from
-// the disk's. Without them (no journal chain) the edits are unknown: entry.noChain, no save.
+// the disk's. Without them (no journal chain) the edits are unknown: entry.noChain, the save is a journal break.
 function adoptMerge(entry, out) {
   const mine = entry.steps;
   entry.sha = out.sha; entry.saved = out.disk;
@@ -540,12 +540,11 @@ function updateStale() {
 async function save() {
   const path = S.current, entry = path && S.docs.get(path);
   if (!entry || !entry.dirty) { if (entry) say('No unsaved changes'); return; }
-  if (entry.noChain) { say('Reload the file to save: its history on disk is unknown', true); return; }
   const text = entry.doc.getValue();
   entry.saving = true;
   try {
     const sent = entry.steps.length;
-    const out = await api(`/api/p/${S.project}/file`, { path, text, base_sha: entry.sha, base: entry.saved, steps: entry.steps });
+    const out = await api(`/api/p/${S.project}/file`, { path, text, base_sha: entry.sha, base: entry.saved, steps: entry.steps, ...(entry.noChain ? { break: true } : {}) });
     const conflicts = out.conflicts || [], editor = conflicts.length ? out.editor : out.text;
     // based: the editor's text is now an edit of the text written. Else it still is an edit of
     // the old base, which is kept, and the next /live poll merges it onto the disk (syncFromDisk)
@@ -559,7 +558,7 @@ async function save() {
       else based = false;
     }
     if (based) {
-      entry.sha = out.sha; entry.saved = out.text;
+      entry.sha = out.sha; entry.saved = out.text; entry.noChain = false;
       if (out.text === text) entry.steps = entry.steps.slice(sent);   // typed since: still exact edits of the text saved
       else { entry.shadow = entry.doc.getValue(); entry.steps = []; }   // the editor shows the text written
     }
