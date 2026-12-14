@@ -26,13 +26,13 @@ def threads_json(html):
 
 
 class ListTest(unittest.TestCase):
-    def test_rows_are_the_listed_threads_newest_first_and_carry_all_threads_as_json(self):
+    def test_rows_are_the_listed_threads_newest_first_and_carry_no_json(self):
         ts = [thread("c-1", "first", updated="2026-12-01T10:00:00Z"),
               thread("c-2", "second", updated="2026-12-02T10:00:00Z"),
               thread("c-3", "closed", status="resolved")]
         html, etag = render.comments_list(ts, ctx())
         self.assertEqual(re.findall(r'data-id="(c-\d)"', html), ["c-2", "c-1"])   # open only, newest first
-        self.assertEqual([t["id"] for t in threads_json(html)], ["c-1", "c-2", "c-3"])   # all, for the marks and pins
+        self.assertNotIn("threads-json", html)   # the marks and pins come from ui/marks
         html_all = render.comments_list(ts, ctx(), open_only=False)[0]
         self.assertEqual(re.findall(r'data-id="(c-\d)"', html_all), ["c-2", "c-1", "c-3"])
         self.assertIn('class="chip ok">resolved', html_all)
@@ -44,9 +44,9 @@ class ListTest(unittest.TestCase):
         evil = '</script><script>alert(1)</script> & "quotes"'
         html = render.comments_list([thread("c-1", evil, author='<b>x</b>')], ctx(user="<b>x</b>"))[0]
         self.assertNotIn("<script>alert", html)
-        self.assertEqual(html.count("</script>"), 1)
+        self.assertNotIn("</script>", html)
         self.assertIn("&lt;/script&gt;&lt;script&gt;alert(1)", html)
-        self.assertEqual(threads_json(html)[0]["brief"], evil)   # (the marks' data: no messages, a brief of the first)
+        self.assertEqual(render.mark_data(thread("c-1", evil, author="<b>x</b>"))["brief"], evil)   # (no messages, a brief of the first)
 
     def test_the_etag_follows_the_content_and_is_the_same_out_of_band(self):
         ts = [thread("c-1", "a")]

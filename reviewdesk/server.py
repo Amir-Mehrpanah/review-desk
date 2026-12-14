@@ -724,6 +724,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.comments(project, directory, manifest, rest, user)
             if get and what == "ui" and rest == ["grounding"]:   # a citation's card (panes.grounding_card)
                 return self.grounding_card(project, directory, manifest, query)
+            if get and what == "ui" and rest == ["marks"]:   # the marks of a file / the pins of pages / one thread
+                return self.ui_marks(project, directory, manifest, user, query)
             if get and what == "ui" and rest == ["bib"]:   # one bibliography entry's hover card (panes.bib_card)
                 key = (query.get("key") or [""])[0]
                 return self.send_html(panes.bib_card(key, self.app.bib_entries(directory).get(key)),
@@ -781,6 +783,41 @@ class Handler(BaseHTTPRequestHandler):
         etag = '"gc-{}"'.format(hashlib.sha1("{}|{}|{}|{}".format(stamp, record_id, key, manifest["bundle_id"]).encode()).hexdigest()[:20])
         head = panes.bib_title(title)
         return self.send_html(head + (panes.grounding_card(record) if record else ""), etag=etag)
+
+    def ui_marks(self, project, directory, manifest, user, query):
+        """The marks data (render.mark_data) of threads, as the editor marks and PDF pins need
+        it: ?file=F (anchored in F), ?pages=a,b (pins on those PDF pages: a PDF anchor, the build's
+        mark, or the first typeset line of the comment's text), ?id=ID (one thread). Resolved
+        ones only with resolved=1. {"threads": [...]}; ETag + gzip (send_body)."""
+        threads = self.comment_threads(project, directory, manifest, user)
+        if (query.get("resolved") or [""])[0] != "1":
+            threads = [t for t in threads if t["status"] != "resolved"]
+        file, ident = (query.get("file") or [None])[0], (query.get("id") or [None])[0]
+        if ident:
+            threads = [t for t in threads if t["id"] == ident]
+        elif file:
+            threads = [t for t in threads if t["anchor"].get("type") == "source" and t["anchor"].get("file") == file]
+        else:
+            try:
+                pages = {int(n) for n in (query.get("pages") or [""])[0].split(",") if n}
+            except ValueError:
+                raise HttpError(400, "pages are numbers")
+            lines = self.app.sync_index(directory)[0].subset(pages=sorted(pages))["lines"] if pages else {}
+
+            def on_pages(t):
+                a = t["anchor"]
+                if a.get("type") == "pdf":
+                    return a.get("page") in pages
+                if a.get("type") != "source":
+                    return False
+                if t.get("mark"):
+                    return t["mark"].get("page") in pages
+                rects = lines.get(a.get("file"), {}).get((t.get("at") or {}).get("line"))
+                return bool(rects)
+            threads = [t for t in threads if on_pages(t)]
+        out = json.dumps({"threads": [render.mark_data(t) for t in threads]}, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        return self.send_body(out, "application/json; charset=utf-8", headers={
+            "Cache-Control": "private, no-cache", "ETag": '"marks-{:x}"'.format(zlib.crc32(out))})
 
     def grounding_marks(self, project, directory, manifest, query):
         """The not-yet-grounded citations the overlay needs: ?file=<name> (the editor: the file on
@@ -905,10 +942,9 @@ class Handler(BaseHTTPRequestHandler):
             directory, manifest = self.app.bundle(project)
             ctx = self.ui_ctx(project, directory, manifest, user, poll)
             threads = self.comment_threads(project, directory, manifest, user)
-            # the comments tab is hidden: its list comes by ajax when the tab is clicked; the page
-            # keeps only the threads' marks data (a slim #threads-json, until the marks move out)
-            fill["ui:comments"] = '<div id="comments-list" data-project="{}"></div>{}'.format(
-                render.esc(project), render.json_script("threads-json", [render.mark_data(t) for t in threads], "page"))
+            # the comments tab is hidden: its list comes by ajax when the tab is clicked; the marks
+            # and pins come by ajax (ui/marks) for the open file and the rendered pages
+            fill["ui:comments"] = '<div id="comments-list" data-project="{}"></div>'.format(render.esc(project))
             fill["ui:count-comments"] = str(sum(1 for t in threads if t["status"] == "open") or "")
             data = PaneData(self, project, directory, manifest, user)
             thread = next((t for t in threads if t["id"] == sel), None)

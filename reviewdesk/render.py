@@ -248,8 +248,7 @@ def comments_list(threads, ctx, q="", open_only=True, selected=None, oob=False):
     """The comments list: the threads listed (open ones and one's drafts, or all), newest
     first, matching the filter `q`; each row opens its thread (main.js), Resolve or Reopen
     and Delete on the row. Polled by htmx (every poll ms while a request is queued or
-    worked on, else every 5 polls) with its ETag; the threads, all of them, as JSON
-    (#threads-json) for the marks and pins, without their messages (mark_data).
+    worked on, else every 5 polls) with its ETag; the marks and pins come from ui/marks.
     -> (html, etag)"""
     needle = (q or "").strip().lower()
 
@@ -263,10 +262,10 @@ def comments_list(threads, ctx, q="", open_only=True, selected=None, oob=False):
     every = ctx.poll if pending else 5 * ctx.poll
     body = "".join(comment_row(t, ctx, selected) for t in rows) or '<p class="muted pad">{}</p>'.format(
         "No open comments." if open_only else "No comments yet.")
-    text = '<div{}>{}{}</div>'.format(
-        attrs(id="comments-list", data_project=ctx.project, data_etag=ETAG_TOKEN, hx_get=ctx.url("comments"),
+    text = '<div{}>{}</div>'.format(
+        attrs(id="comments-list", data_project=ctx.project, data_etag=ETAG_TOKEN, data_count=sum(1 for t in threads if t["status"] == "open") or "", hx_get=ctx.url("comments"),
               hx_trigger="every {}ms, desk-refresh".format(every), hx_swap="outerHTML", data_poll="1"),
-        body, json_script("threads-json", [mark_data(t) for t in threads], ETAG_TOKEN))
+        body)
     text, etag = stamped(text)   # the same ETag in and out of band: the next poll after an action is a 304
     return (text.replace("<div", '<div hx-swap-oob="true"', 1) if oob else text), etag
 

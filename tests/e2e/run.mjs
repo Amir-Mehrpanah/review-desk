@@ -810,6 +810,7 @@ section('requests', 'a source comment with @claude: its request chip queued, cla
   await page.fill('#detail form.new-comment textarea', 'Is this sentence needed here? @claude what does the plan say?');
   await page.click('#detail form.composer button[type=submit]');
   await page.waitForSelector('#detail .thread');
+  await page.waitForSelector('.CodeMirror .rd-cmt', { timeout: 5000 }).catch(() => {});   // (its mark comes by ajax)
   check('source comment shows as a thread with the session author',
     (await page.textContent('#detail .thread .msg-head b')) === args.user && (await page.locator('.CodeMirror .rd-cmt').count()) >= 1);
   const threads = JSON.parse(execFileSync(cli, ['--data', args.data, 'comments', 'list', args.project, '--json']).toString());
@@ -1942,6 +1943,8 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
     await page.keyboard.type(', now finished.');
     await page.click('#detail form.composer button[type=submit]');
     await page.waitForSelector(`#detail .thread[data-thread="${made && made.id}"]`, { timeout: 5000 }).catch(() => {});
+    await page.waitForFunction((id) => (window.reviewDesk.S.threads.find((x) => x.id === id) || {}).status === 'open', made && made.id, { timeout: 5000 }).catch(() => {});   // (the marks come by ajax)
+    await idle();
     const posted = await page.evaluate((id) => { const { S } = window.reviewDesk, t = S.threads.find((x) => x.id === id);
       return { status: t && t.status, text: t && t.brief, drafts: S.threads.filter((x) => x.status === 'draft').length,
         rows: document.querySelectorAll('.thread-row.draft').length, icons: document.querySelectorAll('.CodeMirror .rd-cmt-icon.draft').length,
@@ -1989,10 +1992,12 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
     const notOpened = () => page.evaluate(() => window.reviewDesk.S.selected === null);
     await page.click(`${rowSel} .row-resolve`);
     await page.waitForSelector(`${rowSel} .row-reopen`, { timeout: 5000 }).catch(() => {});
+    await page.waitForFunction(([id, w]) => (window.reviewDesk.S.threads.find((x) => x.id === id) || {}).status === w, [id, 'resolved'], { timeout: 5000 }).catch(() => {});   // (the marks come by ajax after the list)
     const resolved = [await page.evaluate((id) => window.reviewDesk.S.threads.find((x) => x.id === id).status, id), await notOpened()];
     await page.focus(`${rowSel} .row-reopen`);
     await page.keyboard.press('Enter');
     await page.waitForSelector(`${rowSel} .row-resolve`, { timeout: 5000 }).catch(() => {});
+    await page.waitForFunction(([id, w]) => (window.reviewDesk.S.threads.find((x) => x.id === id) || {}).status === w, [id, 'open'], { timeout: 5000 }).catch(() => {});   // (the marks come by ajax after the list)
     const reopened = [await page.evaluate((id) => window.reviewDesk.S.threads.find((x) => x.id === id).status, id), await notOpened()];
     check('comments list: Resolve and Reopen on a row (mouse and keyboard) change the thread\'s status without opening it',
       resolved[0] === 'resolved' && resolved[1] && reopened[0] === 'open' && reopened[1], JSON.stringify([resolved, reopened]));
@@ -2059,7 +2064,10 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
     const showOnly = async (want) => { await page.evaluate((w) => window.reviewDesk.layout.set(w), want); await steady(); };
     const layout0 = await page.evaluate(() => [...window.reviewDesk.layout.visible]);
     const openOnly0 = await page.isChecked('#open-only');
-    const ids = await page.evaluate(() => { const T = window.reviewDesk.S.threads, f = (k) => (T.find((t) => t.anchor.type === k) || {}).id;
+    // (the page holds marks of source and PDF comments only: a plan node's or an item's thread is found by its row's anchor)
+    const ids = await page.evaluate(async () => { const { S } = window.reviewDesk;
+      const all = await (await fetch(`/api/p/${S.project}/comments`)).json();
+      const T = Array.isArray(all) ? all : all.threads || [], f = (k) => (T.find((t) => t.anchor.type === k) || {}).id;
       return { plan: f('plan'), hitl: f('hitl') }; });
     const want = await page.evaluate((id) => { const { S } = window.reviewDesk, t = S.threads.find((x) => x.id === id);
       return S.sync.forward(t.anchor.file, t.at.line)[0].page; }, mine.id);

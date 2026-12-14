@@ -76,7 +76,7 @@ class PanesTest(unittest.TestCase):
         status, body, headers = self.post(ann, "comments", anchor=json.dumps({"type": "plan", "node": "01-intro"}), text=long)
         tid = json.loads(headers["HX-Trigger"])["desk-select"]["id"]
         html = ann.html("/api/p/demo/ui/comments")[1]
-        data = next(t for t in threads_json(html) if t["id"] == tid)
+        data = ann.call("/api/p/demo/ui/marks?id=" + tid)[1]["threads"][0]
         self.assertNotIn("messages", data)
         self.assertEqual((data["n"], data["author"], len(data["brief"])), (1, "Ann Lee", render.BRIEF + 1))
         self.assertNotIn(long.strip(), html)   # the row: its brief only

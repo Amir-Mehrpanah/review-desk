@@ -422,6 +422,7 @@ async function openFile(path, at = {}) {
     cm.setOption('readOnly', false);
     $('file').textContent = path;
     drawCommentMarks();
+    loadFileMarks(path);
     markFile();
     loadLabels({ file: path });   // that file's label places (for a line that holds only labels)
   }
@@ -715,7 +716,8 @@ function drawList() {
   const count = (id) => { const el = $(id); return el && el.dataset.project === S.project ? el.dataset.count || '' : ''; };
   setText($('count-plan'), count('plan-list'));
   setText($('count-hitl'), count('hitl-list'));
-  setText($('count-comments'), String(openCount(S.threads) || ''));
+  const cl2 = $('comments-list');   // (the page's own count stays until the list is loaded)
+  if (cl2 && cl2.dataset.etag && cl2.dataset.project === S.project) setText($('count-comments'), cl2.dataset.count || '');
   markRows();
 }
 
@@ -869,6 +871,7 @@ async function select(sel, opts = {}) {
   // selected from the source or the PDF: its row in the lists is scrolled into view
   for (const row of document.querySelectorAll('#list .row.selected, #side-list .row.selected, #comments-list .row.selected')) row.scrollIntoView({ block: 'nearest' });
   if (opts.stay) return;
+  if (sel.kind === 'thread') await loadThreadMark(sel.id);
   const t = sel.kind === 'thread' ? S.threads.find((x) => x.id === sel.id)
     : { anchor: { plan: { type: 'plan', node: sel.id }, hitl: { type: 'hitl', item: sel.id } }[sel.kind] };
   try {
@@ -986,7 +989,7 @@ function compose(sel) {
 // plan node with its Goal tab and angles, an item with its verdicts) are the server's HTML:
 // each action is a form or button posted by htmx, whose answer puts what it changed in place.
 // The page's code only shows or hides them, tells the server what is selected (#sel-thread,
-// #sel-pick), reads the threads the comments list carries (#threads-json, without their
+// #sel-pick), fetches the threads' marks data (ui/marks, without their
 // messages) for the marks and pins, and keeps what htmx does not: Ctrl+Enter, the
 // confirmations' Esc and Cancel, a chip's Details, the text typed in the detail panel's
 // boxes across a swap, the reply boxes' unsent text across threads.
@@ -1074,25 +1077,79 @@ function reloadLists(which = LISTS.map((l) => l[0])) {
     const fresh = S.fresh.delete(id);
     if (fresh && el && el.dataset.project === S.project) return null;
     return htmx.ajax('GET', ui(path), { source: '#' + id, target: '#' + id, swap: 'outerHTML' });
-  })).then(() => { readThreads(); drawList(); });
+  })).then(() => drawList());
 }
 const reloadComments = () => reloadLists(['comments-list']);
-// the threads the comments list carries (#threads-json), when new: S.threads, and what shows them updated
-let threadsStamp = null;
-function readThreads() {
-  const list = $('comments-list');
-  // the slim copy the page carries while the list is not loaded; the list's own replaces it
-  const own = list && list.querySelector('#threads-json'), slim = document.querySelector('#comments-pane > #threads-json');
-  if (own && slim) slim.remove();
-  const el = own || slim;
-  if (!el || !S.project || !list || list.dataset.project !== S.project || el.dataset.stamp === threadsStamp) return;
-  const first = threadsStamp === null;   // the page's own list: the panes were rendered with these threads
-  threadsStamp = el.dataset.stamp;
+// The threads' marks data (ui/marks: no messages) come by ajax: the open file's for the editor
+// marks, the rendered pages' for the PDF pins, one thread's when it is opened from a row;
+// S.threads is the union of what was fetched. The comments list swapped with new rows
+// (its ETag changed): the fetched parts are asked again, and desk:threads says so.
+const markSrc = { file: new Map(), page: new Map(), id: new Map() };
+const markAsked = new Set();
+let markPages = new Set(), markTimer = 0, markGen = 0;
+const markQuery = (kind, key) => `marks?${kind}=${encodeURIComponent(key)}&resolved=1`;
+function unionMarks() {
+  const all = new Map();
+  for (const src of Object.values(markSrc)) for (const list of src.values()) for (const t of list) all.set(t.id, t);
+  return [...all.values()];
+}
+// fetch the marks of kind 'file' (key: the path), 'pages' (key: "1,2") or 'id'; true when they changed S.threads
+async function fetchMarks(kind, key) {
+  const id = kind + key, gen = markGen;
+  if (markAsked.has(id) || !S.project) return false;
+  markAsked.add(id);
+  let out = null;
+  try { out = await api(ui(markQuery(kind, key))); } catch (e) { /* asked again at the next draw */ }
+  markAsked.delete(id);
+  if (!out || gen !== markGen) return false;
+  if (kind === 'pages') {
+    const pages = key.split(',');
+    for (const n of pages) markSrc.page.set(n, []);
+    for (const t of out.threads) for (const n of pages) {
+      const a = t.anchor.type === 'pdf' ? t.anchor.page : t.mark ? t.mark.page : null;
+      markSrc.page.get(a != null ? String(a) : pages[0]).push(t);   // (a line-placed one: kept with the batch's first page)
+    }
+  } else markSrc[kind].set(key, out.threads);
   const was = S.threads;
-  const next = JSON.parse(el.textContent);
-  if (was && !first && JSON.stringify(next) === JSON.stringify(was)) return;   // the list loaded: the same threads
-  S.threads = next;
-  document.dispatchEvent(new CustomEvent('desk:threads', { detail: { was, first } }));
+  S.threads = unionMarks();
+  return JSON.stringify(was) !== JSON.stringify(S.threads);
+}
+const marksChanged = (was, first) => document.dispatchEvent(new CustomEvent('desk:threads', { detail: { was, first } }));
+// the open file's marks (editor) and the thread `id`'s when selected from a row
+async function loadFileMarks(path) {
+  if (!path || markSrc.file.has(path)) return;
+  const was = S.threads;
+  if (await fetchMarks('file', path)) marksChanged(was, true);
+}
+async function loadThreadMark(id) {
+  if (!id || S.threads.some((t) => t.id === id)) return;
+  const was = S.threads;
+  if (await fetchMarks('id', id)) marksChanged(was, true);
+}
+// a page rendered: its pins, batched with the pages rendered in the next 60 ms
+function wantPinPages(n) {
+  if (markSrc.page.has(String(n)) || markAsked.has('pages' + n)) return;
+  markPages.add(n);
+  clearTimeout(markTimer);
+  markTimer = setTimeout(async () => {
+    const pages = [...markPages].sort((a, b) => a - b).filter((x) => !markSrc.page.has(String(x)));
+    markPages = new Set();
+    if (!pages.length) return;
+    const was = S.threads;
+    if (await fetchMarks('pages', pages.join(','))) marksChanged(was, true);
+  }, 60);
+}
+// the comments list was swapped with other rows: the marks fetched so far are fetched again
+async function refreshMarks() {
+  markGen++;
+  markAsked.clear();
+  const files = [...markSrc.file.keys()], pages = [...markSrc.page.keys()].map(Number).sort((a, b) => a - b), ids = new Set(markSrc.id.keys());
+  if (S.selected && S.selected.kind === 'thread') ids.add(S.selected.id);   // (its status decides what its detail shows)
+  const was = S.threads;
+  await Promise.all([...files.map((f) => fetchMarks('file', f)), pages.length ? fetchMarks('pages', pages.join(',')) : null,
+    ...[...ids].map((i) => fetchMarks('id', i))]);
+  S.threads = unionMarks();
+  marksChanged(was, false);   // (a plan node's or an item's comments are no marks: their lists and detail follow the list too)
 }
 // desk:threads: the marks, pins and counts; the plan tree and the items to decide (their comment
 // chips and verdicts) and the detail panel fetched again when what it shows may have changed
@@ -1372,6 +1429,7 @@ async function putPlace(p) {
     }
     const sel = p.sel;
     if (sel && sel.kind === 'hitl') await hitl.load(sel.id);   // (its places, for the diff base)
+    if (sel && sel.kind === 'thread') await loadThreadMark(sel.id);
     const ok = sel && { plan: () => !!S.plan.nodes[sel.id], hitl: () => S.hitl.items.some((i) => i.id === sel.id),
       thread: () => S.threads.some((t) => t.id === sel.id), source: () => true, pdf: () => true }[sel.kind];
     S.selected = ok && ok() ? sel : null;
@@ -1883,7 +1941,7 @@ function wireComments() {
     if (!root.querySelectorAll) return;
     // a reply box shows its unsent text again (kept per thread across a reload: replyStore)
     for (const box of root.querySelectorAll('textarea[data-reply-for]')) if (!box.value) box.value = replyStore()[box.dataset.replyFor] || '';
-    if (root.id === 'comments-list' || root.querySelector('#threads-json')) readThreads();
+    if (root.id === 'comments-list' && root.dataset.etag && root.dataset.project === S.project) refreshMarks().catch(() => {});
   });
   // a confirmation: its question focused when it opens; Esc or Cancel closes it
   document.addEventListener('toggle', (ev) => {
@@ -1911,8 +1969,10 @@ function wireComments() {
     const go = t.closest('#detail a.go-anchor');
     if (go) {
       ev.preventDefault();
-      const thread = S.threads.find((x) => x.id === go.dataset.go);
-      if (thread) goAnchor(thread).catch((e) => say(e.message, true));
+      loadThreadMark(go.dataset.go).then(() => {
+        const thread = S.threads.find((x) => x.id === go.dataset.go);
+        if (thread) return goAnchor(thread);
+      }).catch((e) => say(e.message, true));
       return;
     }
     const row = t.closest('#comments-list .thread-row');
@@ -2138,7 +2198,7 @@ async function boot() {
                             } });
   window.reviewDesk.diff = diffDesk;
   // status marks: the plan pane's status icons beside the text, in the editor gutter and the PDF margin
-  pdf.bus.on("pagerendered", (e) => { if (S.sync) S.sync.want(e.pageNumber); });
+  pdf.bus.on("pagerendered", (e) => { wantPinPages(e.pageNumber); if (S.sync) S.sync.want(e.pageNumber); });
   statusMarks = new StatusMarks({ cm, pdf, S, curLineOf, placeOf, select: (sel) => select(sel),
     planMark: (n) => [STATUS_MARK[n.status] || '?', 'st-' + (n.status || 'none')],
     livePlace: planPlace, strayMarkers, createNode,   // plan markers: editor places on disk now; Create node
