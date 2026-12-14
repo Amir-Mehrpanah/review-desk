@@ -63,7 +63,7 @@ class ServerTest(unittest.TestCase):
         boot = json.loads(got.group(1))
         self.assertNotIn("labels", boot)   # the label places come per plan node key and open file (labels?keys=&file=)
         for key, path in (("manifest", "manifest"), ("plan", "plan"), ("hitl", "hitl"),
-                          ("settings", "settings"), ("plancheck", "plancheck"), ("grounding", "grounding"),
+                          ("settings", "settings"), ("plancheck", "plancheck?file="), ("grounding", "grounding"),
                           ("status", "status")):
             self.assertEqual(boot[key], client.call("/api/p/demo/" + path)[1], key)
         self.assertNotIn('id="boot"', Client(self.base).call("/")[1].decode())

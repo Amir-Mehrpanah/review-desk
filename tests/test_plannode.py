@@ -43,6 +43,13 @@ class PlanNodeTest(helpers.ServerMixin, unittest.TestCase):
         self.assertEqual(status, 200, body)
         return body
 
+    def test_the_page_check_is_per_file(self):
+        status, out, _ = self.client.call("/api/p/demo/plancheck?file=sec/intro.tex")
+        self.assertEqual(status, 200)
+        self.assertNotIn("shas", out); self.assertNotIn("order", out)
+        self.assertIn("01-intro-p1", out["nodes"])
+        self.assertEqual(self.client.call("/api/p/demo/plancheck?file=")[1]["nodes"], {})
+
     def served_plan(self):
         directory, _ = bundle.current_bundle(self.data, "demo")
         return util.read_json(os.path.join(directory, "plan.json"))["nodes"]

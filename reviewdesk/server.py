@@ -676,7 +676,12 @@ class Handler(BaseHTTPRequestHandler):
             if post and what == "status" and not rest:   # status edit
                 return self.set_status(project, user)
             if get and what == "plancheck" and not rest:   # plan markers: the paragraph changes on disk now
-                return self.send_json(self.plan_check_data(project, directory, manifest))
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+                if "file" not in query:   # the whole check (tests, tools)
+                    return self.send_json(self.plan_check_data(project, directory, manifest))
+                data = self.plan_check_data(project, directory, manifest, [f for f in query["file"] if f])   # the page: the open files' places
+                etag = '"plancheck-{:x}"'.format(zlib.crc32(json.dumps(data, sort_keys=True).encode()))
+                return self.send_json(data, extra={"ETag": etag, "Cache-Control": "private, no-cache"})
             if post and what == "plannode" and not rest:   # plan markers: Add node / Remove node
                 return self.plan_node(project, directory, manifest, user)
             if post and what == "pdfwords" and not rest:   # a PDF selection -> its source words
@@ -770,8 +775,16 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_body(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
                               "application/json; charset=utf-8", 200, {"Cache-Control": "no-cache", "ETag": etag})
 
-    def plan_check_data(self, project, directory, manifest):
-        return self.plan_check_out(project, directory, manifest) or self.plan_check(project, directory, manifest)["out"]
+    def plan_check_data(self, project, directory, manifest, files=None):
+        """The check; with `files` (a list, maybe empty) only what the page needs: the paragraph changes
+        and the places (nodes) lying in those files, no shas and no order."""
+        out = self.plan_check_out(project, directory, manifest) or self.plan_check(project, directory, manifest)["out"]
+        if files is None:
+            return out
+        keep = set(files)
+        slim = {k: v for k, v in out.items() if k not in ("nodes", "shas", "order")}
+        slim["nodes"] = {i: n for i, n in out.get("nodes", {}).items() if n.get("file") in keep}
+        return slim
 
     def settings_data(self, project, user):
         st = self.app.store(project)
@@ -793,7 +806,7 @@ class Handler(BaseHTTPRequestHandler):
         boot = {"project": project, "manifest": self.manifest_data(project, manifest),
                 "plan": json.loads(self.app.plan_light(project, directory, manifest)), "hitl": hitl,
                 "settings": self.settings_data(project, user),
-                "plancheck": self.plan_check_data(project, directory, manifest),
+                "plancheck": self.plan_check_data(project, directory, manifest, []),
                 "grounding": self.grounding_data(project, directory, manifest),
                 "status": self.status_data(project, manifest)}
         text = json.dumps(boot, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")

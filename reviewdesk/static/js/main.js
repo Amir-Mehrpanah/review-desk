@@ -727,8 +727,12 @@ function refreshPlanCheck(list = true) {
   if (planCheckRun) return (planCheckAgain = planCheckAgain || planCheckRun.then(() => { planCheckAgain = null; return refreshPlanCheck(list); }));
   const project = S.project;
   // the check first, then the tree: the editor marks are in place once the tree shows a change
-  planCheckRun = embedded(project, 'plancheck', `/api/p/${project}/plancheck`).then((check) => {
+  // the places come per open file (the page's boot has the paragraph changes only)
+  const files = [...new Set([...(S.current ? [S.current] : []), ...S.docs.keys(), ...(S.planExtra || [])])];
+  const path = `/api/p/${project}/plancheck?` + (files.length ? files.map((f) => `file=${encodeURIComponent(f)}`).join('&') : 'file=');
+  planCheckRun = (files.length ? api(path) : embedded(project, 'plancheck', path)).then((check) => {
     if (project !== S.project) return null;
+    check.loaded = files;
     if (JSON.stringify(check) !== JSON.stringify(S.planCheck)) {
       S.planCheck = check;
       if (statusMarks) statusMarks.update();   // the editor's plan marks: the places on disk now
@@ -755,7 +759,11 @@ function refreshPlan() {
 // once the check is in, else the bundle's
 function planPlace(n) {
   if (!n) return n;
-  if (S.planCheck) { const live = S.planCheck.nodes[n.id]; return live ? { ...live, live: true } : null; }
+  if (S.planCheck) {
+    const live = S.planCheck.nodes[n.id];
+    if (live) return { ...live, live: true };
+    if (!n.source || (S.planCheck.loaded || []).includes(n.source.file)) return null;   // gone from a file checked
+  }
   return n.source;
 }
 // a marker naming no plan node: "Create node <id>" (the check's parent; none: why not)
@@ -855,6 +863,11 @@ async function goAnchor(t, go = {}) {   // go.stay (selecting an item): a hidden
   } else if (a.type === 'pdf') {   // an older comment on a PDF spot: its spot, no source place
     showPage(a.page, a.y, go);
   } else if (a.type === 'plan') {
+    const at0 = S.plan.nodes[a.node], file0 = at0 && at0.source && at0.source.file;
+    if (S.planCheck && file0 && !(S.planCheck.loaded || []).includes(file0)) {   // its file's places on disk now, once
+      (S.planExtra = S.planExtra || new Set()).add(file0);
+      await refreshPlanCheck(false);
+    }
     const src = planPlace(S.plan.nodes[a.node] || { id: a.node });
     if (src && !src.missing && S.files.has(src.file) && src.live && src.how === 'marker') {
       await goLines(src.file, src.line, src.end_line || src.line, go);
@@ -1195,7 +1208,7 @@ async function loadProject(id) {
   S.project = id; placed = false;
   // the server renders this project's comments in the page next time (server.py index)
   document.cookie = `rd_project=${encodeURIComponent(id)}; path=/; max-age=31536000; SameSite=Strict`;
-  S.docs.clear(); S.selected = null; S.planCheck = null; S.planStamp = undefined; S.planFiles = undefined; S.planSync = undefined;
+  S.docs.clear(); S.selected = null; S.planCheck = null; S.planExtra = null; S.planStamp = undefined; S.planFiles = undefined; S.planSync = undefined;
   clearEditor();
   const loading = say('Loading…');   // cleared at the end unless the reviewer was told something meanwhile (a save)
   await Promise.all([fetchBundle(id), loadSettings(id), reloadLists(['plan-list', 'hitl-list'])]);
