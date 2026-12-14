@@ -1145,7 +1145,7 @@ class Handler(BaseHTTPRequestHandler):
                 if thread is None and params.get("ident"):   # one under a plan node or an item: gone from it
                     return self.send_html("")
                 if thread is None:
-                    return self.send_html(render.thread_detail(None, ctx), extra={"HX-Retarget": "#detail", "HX-Reswap": "innerHTML"})
+                    return self.send_html(render.detail_oob(render.thread_detail(None, ctx)), extra={"HX-Reswap": "none"})   # (out of band: a retarget fails when the polling view is already gone)
                 text, etag = render.thread_view(thread, ctx, self.steps(project, thread), ident=params.get("ident") or "thread-view")
                 return self.send_html(text, etag=etag)
             raise HttpError(404, "not found")
