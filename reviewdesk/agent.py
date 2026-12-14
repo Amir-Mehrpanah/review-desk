@@ -96,6 +96,7 @@ session that cannot start gets an answer that says why, so no request stays
 """
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -312,6 +313,9 @@ class Agent:
         # the hooks (hooks.py) deny writes outside Edit and journal each Edit
         env.update(REVIEW_DESK_DATA=self.cfg.data_dir, REVIEW_DESK_PROJECT=self.project,
                    REVIEW_DESK_ROOT=self.root, REVIEW_DESK_THREAD=thread)
+        # the writing-loop engine's wfstore.py insert hands its exact ops to this command (journaled)
+        env["WFSTORE_EDIT_CMD"] = " ".join(shlex.quote(a) for a in [
+            sys.executable, DESK, "--config", self.cfg.path, "edit", self.project, "--ops", "-", "--thread", thread])
         messages = [e["message"] for e in asked]
         mine = set(messages)
         result, tasks, said_last = {}, {}, None

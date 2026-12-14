@@ -1,4 +1,8 @@
 """Every write the desk makes to a source file records its exact edit operations (journal.py)."""
+import os
+import shlex
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -187,3 +191,43 @@ class EditCommandTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+WFSTORE = os.path.expanduser("~/.claude/skills/orchestrator/workflows/wfstore.py")
+
+
+@unittest.skipUnless(os.path.isfile(WFSTORE), "the writing-loop engine is not installed")
+class WfstoreInsertTest(SourceCase):
+    """wfstore.py insert hands its exact ops to WFSTORE_EDIT_CMD (the desk's edit command), which journals them."""
+
+    def insert(self, env=None):
+        full = dict(os.environ, **(env or {}))
+        full.pop("WFSTORE_EDIT_CMD", None) if env is None else None
+        return subprocess.run([sys.executable, WFSTORE, "insert", self.file, "--line", "Inserted line."],
+                              env=full, capture_output=True, text=True)
+
+    def test_edit_command_journals_the_insert(self):
+        before = open(self.file, encoding="utf-8").read()
+        cmd = " ".join(shlex.quote(a) for a in [sys.executable, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "review-desk"),
+                                                "--config", self.cfg.path, "edit", "demo", "--ops", "-", "--thread", "t1"])
+        done = self.insert({"WFSTORE_EDIT_CMD": cmd})
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        after = open(self.file, encoding="utf-8").read()
+        self.assertIn("Inserted line.", after)
+        got = journal.Journal(self.data, "demo").entries(PATH)
+        self.assertEqual(len(got), 1)
+        self.assertEqual((got[0]["before"], got[0]["after"], got[0]["by"]), (blob(before), blob(after), {"kind": "session", "thread": "t1"}))
+        self.assertEqual(journal.apply_ops(before, got[0]["ops"]), after)
+
+    def test_failing_command_fails_the_insert(self):
+        before = open(self.file, encoding="utf-8").read()
+        done = self.insert({"WFSTORE_EDIT_CMD": "false"})
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("WFSTORE_EDIT_CMD failed", done.stdout)
+        self.assertEqual(open(self.file, encoding="utf-8").read(), before)
+
+    def test_without_the_variable_it_writes_directly(self):
+        done = self.insert()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Inserted line.", open(self.file, encoding="utf-8").read())
+        self.assertEqual(journal.Journal(self.data, "demo").entries(PATH), [])

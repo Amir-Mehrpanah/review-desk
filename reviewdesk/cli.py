@@ -553,11 +553,21 @@ def _plan_sync(cfg, project, args):
 def cmd_edit(args):
     """edit: exact operations on one source file, recorded in the journal (kind session)."""
     cfg = _config(args)
+    raw, base = args.ops, args.base
+    if raw == "-":      # stdin: the ops array, or {"ops": [...], "base": blob} (wfstore.py's WFSTORE_EDIT_CMD)
+        raw = sys.stdin.read()
     try:
-        ops = json.loads(args.ops)
+        ops = json.loads(raw)
     except ValueError as error:
         raise store.StoreError("edit: --ops is not JSON ({})".format(error))
-    src = source.Source.for_project(cfg.project(args.project)["latex_root"], cfg.data_dir, args.project)
+    if isinstance(ops, dict):
+        ops, base = ops.get("ops"), base or ops.get("base")
+    args.base = base
+    root = cfg.project(args.project)["latex_root"]
+    if os.path.isabs(args.file):
+        args.file = os.path.relpath(args.file, root)
+    args.thread = args.thread or os.environ.get("REVIEW_DESK_THREAD")
+    src = source.Source.for_project(root, cfg.data_dir, args.project)
     if src is None:
         raise store.StoreError("edit: the project's source repository is not found")
     st = store.Store(cfg.data_dir, args.project)
@@ -686,7 +696,8 @@ def build_parser():
     p.add_argument("project")
     p.add_argument("file", help="the .tex file, relative to the LaTeX root")
     p.add_argument("--ops", required=True, help="JSON: [[offset, deleted_length, inserted_text], ...], ascending, "
-                                                "offsets in characters of the file as it is now")
+                                                "offsets in characters of the file as it is now; - reads it from stdin "
+                                                "(also as {\"ops\": ..., \"base\": blob})")
     p.add_argument("--base", help="refuse unless the file's blob id is this one")
     p.add_argument("--thread", help="the comment thread the edit serves")
     p.set_defaults(func=cmd_edit)
