@@ -389,7 +389,9 @@ async function syncFromDisk(path, diskSha) {
     updateFileState();
   }
   if (diffDesk) diffDesk.update();   // diff gutter
-  refreshReview().catch(() => {});   // the comments' places in the new text (the server maps them; a comment whose text was deleted is gone)
+  // the comments' places in the new text (the server maps them; a comment whose text was deleted is gone):
+  // the list and the marks are asked after the disk's text, the marks again whatever the list's ETag says
+  refreshReview().then(() => refreshMarks(true)).catch(() => {});
 }
 
 // Open a file in the editor, optionally at lines: at.line (and at.end) are lines of
