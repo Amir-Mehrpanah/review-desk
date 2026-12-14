@@ -1,5 +1,6 @@
 import gzip
 import json
+import time
 import os
 import tempfile
 import unittest
@@ -38,6 +39,22 @@ class ServerTest(unittest.TestCase):
         client = Client(self.base)
         self.assertEqual(client.login("Ann Lee")[0], 200)
         return client
+
+    def test_a_request_logs_method_path_keys_status_bytes_and_duration(self):
+        import io, re, urllib.request
+        from unittest import mock
+        err = io.StringIO()
+        with mock.patch.object(self.server.RequestHandlerClass, "quiet", False), mock.patch("sys.stderr", err):
+            body = urllib.request.urlopen(self.base + "/?secret=1&b=2").read()
+            for _ in range(100):   # the line is written just after the last byte
+                if " GET /?b&secret " in err.getvalue():
+                    break
+                time.sleep(0.02)
+        line = [l for l in err.getvalue().splitlines() if " GET /?b&secret " in l]
+        self.assertEqual(len(line), 1, err.getvalue())
+        self.assertRegex(line[0], r" GET /\?b&secret 200 (\d+) bytes \d+\.\d ms$")
+        self.assertGreaterEqual(int(re.search(r"(\d+) bytes", line[0]).group(1)), len(body))   # headers included
+        self.assertNotIn("secret=1", line[0])
 
     def test_verdict_needs_a_published_hitl_item_and_takes_the_session_author(self):
         client = self.ann()

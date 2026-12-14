@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -409,6 +410,46 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         if not self.quiet:
             sys.stderr.write("%s %s\n" % (self.log_date_time_string(), fmt % args))
+
+    # ---- request timing: one log line per request, to find the slow one ----
+    class _Counted:
+        """The response stream, counting the bytes written to it."""
+        def __init__(self, raw):
+            self.raw, self.count = raw, 0
+
+        def write(self, data):
+            self.count += len(data)
+            return self.raw.write(data)
+
+        def __getattr__(self, name):
+            return getattr(self.raw, name)
+
+    def setup(self):
+        super().setup()
+        self.wfile = self._Counted(self.wfile)
+
+    def parse_request(self):
+        self._t0 = time.monotonic()
+        self._status = "-"
+        self.wfile.count = 0
+        return super().parse_request()
+
+    def send_response(self, code, message=None):
+        self._status = code
+        super().send_response(code, message)
+
+    def log_request(self, code="-", size="-"):
+        pass   # replaced by the timed line of handle_one_request
+
+    def handle_one_request(self):
+        self._t0 = None
+        super().handle_one_request()
+        if self._t0 is None or not getattr(self, "command", None):
+            return
+        keys = sorted(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True))
+        path = urllib.parse.urlsplit(self.path).path + ("?" + "&".join(keys) if keys else "")
+        self.log_message("%s %s %s %d bytes %.1f ms", self.command, path, self._status, self.wfile.count,
+                         (time.monotonic() - self._t0) * 1000)
 
     def _headers(self, status, ctype, length, extra=None):
         self.send_response(status)
