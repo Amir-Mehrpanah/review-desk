@@ -7,10 +7,12 @@ removes the key). Keys outside KEYS and values of the wrong type are a ViewError
 """
 import json
 import os
+import threading
 
 from . import util
 
 MAX_BYTES = 64 * 1024
+_LOCK = threading.Lock()
 PROJECT_KEYS = ("layout", "place", "sideTab", "toggles", "compileLevel")
 GLOBAL_KEYS = ("theme", "editorFont", "project")
 TOGGLES = ("comments", "diffBars", "diffUnderline", "statusMarks", "grounding")
@@ -143,9 +145,10 @@ def update(data_dir, project, user, posted):
         if key not in PROJECT_KEYS and key not in GLOBAL_KEYS:
             raise ViewError("unknown key: " + str(key)[:40])
     mine, every = _paths(data_dir, project, user)
-    new_mine = _merge(util.read_json(mine) or {}, posted, PROJECT_KEYS)
-    new_every = _merge(util.read_json(every) or {}, posted, GLOBAL_KEYS)
-    if any(k in posted for k in PROJECT_KEYS):
-        util.write_json(mine, new_mine)
-    if any(k in posted for k in GLOBAL_KEYS):
-        util.write_json(every, new_every)
+    with _LOCK:   # the server threads post concurrently (toggle, place, beacon): read-merge-write one at a time, or an update is lost
+        new_mine = _merge(util.read_json(mine) or {}, posted, PROJECT_KEYS)
+        new_every = _merge(util.read_json(every) or {}, posted, GLOBAL_KEYS)
+        if any(k in posted for k in PROJECT_KEYS):
+            util.write_json(mine, new_mine)
+        if any(k in posted for k in GLOBAL_KEYS):
+            util.write_json(every, new_every)

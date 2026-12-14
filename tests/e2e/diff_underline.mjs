@@ -94,10 +94,14 @@ export async function checkDiffUnderline({ page, context, args, plan, check, set
   check('Show: "Diff bars" off hides the change bars in the gutter and the PDF; the underline stays (the toggles are independent)',
     await pressed(page) === 'false,true' && noBars.bars === 0 && !noBars.gutter && noBars.pdfUline > 0 && noBars.strike === 'whole', JSON.stringify(noBars));
   // remembered: a second page of this browser (same viewer) starts with them
-  await page.waitForFunction(async (proj) => {   // the page posts a change after a short quiet: wait until the server has it
-    const t = ((await (await fetch(`/api/p/${encodeURIComponent(proj)}/ui/state`, { credentials: 'same-origin' })).json()).toggles) || {};
-    return t.diffBars === false;
-  }, args.project, { timeout: 5000 });
+  for (let i = 0; i < 50; i++) {   // polled here: waitForFunction does not await an async predicate (it passed at once)
+    const off = await page.evaluate(async (proj) => {
+      const t = ((await (await fetch(`/api/p/${encodeURIComponent(proj)}/ui/state`, { credentials: 'same-origin' })).json()).toggles) || {};
+      return t.diffBars === false;
+    }, args.project);
+    if (off) break;
+    await page.waitForTimeout(100);
+  }
   const q = await context.newPage();
   q.on('pageerror', (e) => errors.push(String(e)));
   await q.goto(page.url());
