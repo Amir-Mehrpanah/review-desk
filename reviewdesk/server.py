@@ -940,6 +940,12 @@ class Handler(BaseHTTPRequestHandler):
                 "plancheck": self.plan_check_data(project, directory, manifest, []),
                 "grounding": self.grounding_data(project, directory, manifest),
                 "view": viewstate.read(self.app.data_dir, project, user.name)}   # the user's layout and place (viewstate.py)
+        place = boot["view"].get("place") if isinstance(boot["view"].get("place"), dict) else {}
+        if place.get("file") in (manifest.get("source") or {}).get("files", []):   # the open file's text: the editor starts with it
+            try:
+                boot["file"] = self.file_data(project, directory, manifest, place["file"])
+            except (OSError, ValueError, HttpError):
+                pass
         text = json.dumps(boot, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
         return '<script type="application/json" id="boot">' + text + "</script>"
 
@@ -1026,7 +1032,11 @@ class Handler(BaseHTTPRequestHandler):
         for key, value in fill.items():
             page = page.replace("<!--{}-->".format(key), value)
         if user and project:
-            page = viewhtml.apply(page, viewstate.read(self.app.data_dir, project, user.name))   # the layout, as the page was left
+            view = viewstate.read(self.app.data_dir, project, user.name)
+            page = viewhtml.apply(page, view)   # the layout, as the page was left
+            shown = (view.get("place") or {}).get("file") if isinstance(view.get("place"), dict) else None
+            if isinstance(shown, str) and shown in (manifest.get("source") or {}).get("files", []):
+                page = page.replace('<span id="file" title="Open file"></span>', '<span id="file" title="Open file">{}</span>'.format(render.esc(shown)), 1)
         etag = '"{}"'.format(repo.blob_sha(page.encode("utf-8"))[:20])
         return self.send_html(page, etag=etag, extra={"Cache-Control": "private, no-cache"})
 
@@ -1371,12 +1381,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.app.plan_sync_soon(project)
             saved["repo"] = self.app.disk_status(project, manifest)
             return self.send_json(saved)
-        path = (query.get("path") or [""])[0]
+        return self.send_json(self.file_data(project, directory, manifest, (query.get("path") or [""])[0]))
+
+    def file_data(self, project, directory, manifest, path):
+        """What GET file answers; also embedded in the page for the open file of the saved place (boot_script)."""
         text, sha, published = self.app.file_text(project, manifest, directory, path)
         out = {"path": path, "text": text, "sha": sha, "same_as_published": text == published}
         if text != published:
             out["line_map"] = anchor.line_map(published, text)
-        return self.send_json(out)
+        return out
 
     def diff(self, project, directory, manifest, query):
         """The hunks of a source file (the working tree's now) against a revision: `base`

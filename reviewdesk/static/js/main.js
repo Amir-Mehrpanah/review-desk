@@ -76,6 +76,14 @@ function embedded(project, key, path) {
   return api(path);
 }
 
+// The open file's text the page embedded (boot_script), once, for the project the page opened with
+function embeddedFile(path) {
+  const f = BOOT && BOOT.project === S.project && BOOT.file;
+  if (!f || f.path !== path) return null;
+  delete BOOT.file;
+  return f;
+}
+
 // The message line. -> the message's number, for unsay
 function say(text, isError) {
   const el = $('message');
@@ -162,6 +170,16 @@ function makeEditor() {
     },
   });
   const wrap = cm.getWrapperElement();
+  // the open file of the saved place came in the page: its text, cursor and scroll are in before the first paint
+  const first = BOOT && BOOT.file, at = first && BOOT.view && BOOT.view.place;
+  if (first) {
+    cm.swapDoc(CM.Doc(first.text, 'stex'));
+    cm.setOption('readOnly', false);
+    try {
+      if (at.cursor) cm.setSelection(at.cursor.from, at.cursor.to, { scroll: false });
+      if (at.scroll) cm.scrollTo(at.scroll.left, at.scroll.top);
+    } catch (e) { /* a place beyond the text */ }
+  }
   // The line at the top of the view stays there when the editor's size or text size changes.
   // With lineWrapping a new width changes the heights of the wrapped lines, and the same
   // scrollTop in pixels would show another line. Every size change of the editor (a pane shown
@@ -409,9 +427,10 @@ async function openFile(path, at = {}) {
   if (layout && !placing && !at.keep) layout.show('editor');
   let entry = S.docs.get(path);
   if (!entry) {
-    const data = await api(`/api/p/${S.project}/file?path=${encodeURIComponent(path)}`);
-    // the same text is already shown (a reload of the bundle, a second start-up pass): keep its doc, no swap
-    const shown = S.current === path && cm.getDoc();
+    const emb = embeddedFile(path);   // the page's own copy: no request at the start
+    const data = emb || await api(`/api/p/${S.project}/file?path=${encodeURIComponent(path)}`);
+    // the same text is already shown (a reload of the bundle, a second start-up pass, the page's own copy): keep its doc, no swap
+    const shown = (S.current === path || !!emb) && cm.getDoc();
     const same = shown && shown.getValue() === data.text;
     const doc = same ? shown : CM.Doc(data.text, 'stex');
     entry = { doc, sha: data.sha, saved: data.text, dirty: false };
@@ -1323,7 +1342,7 @@ async function loadProject(id) {
   // the server renders this project's comments in the page next time (server.py index)
   document.cookie = `rd_project=${encodeURIComponent(id)}; path=/; max-age=31536000; SameSite=Strict`;
   S.docs.clear(); S.selected = null; S.planCheck = null; S.planExtra = null; S.planStamp = undefined; S.planFiles = undefined; S.planSync = undefined; S.repoStamp = S.buildStamp = undefined;
-  clearEditor();
+  if (!(BOOT && BOOT.project === id && BOOT.file)) clearEditor();   // (the page's own file stays in the editor)
   const loading = say('Loading…');   // cleared at the end unless the reviewer was told something meanwhile (a save)
   await Promise.all([fetchBundle(id), loadSettings(id), reloadLists(['plan-list', 'hitl-list'])]);
   await refreshReview(true, true, false);   // (the detail: shown by putPlace)

@@ -85,6 +85,7 @@ export class PdfView {
     const ready = new Promise((resolve) => this.bus.on('pagesinit', () => {
       if (place && place.fitWidth === false && place.zoom) this.setScale(place.zoom);
       else if (this.fitWidth) this.fit(); else this.setScale(this.userScale);
+      this.restore(place);   // at its page too, before the first render
       resolve();
     }, { once: true }));
     this.viewer.setDocument(this.doc);
