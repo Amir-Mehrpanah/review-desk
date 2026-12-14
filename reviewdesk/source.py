@@ -31,7 +31,7 @@ import stat
 import subprocess
 import tempfile
 
-from . import anchor, diff, repo
+from . import anchor, diff, repo, util
 from . import journal as journal_mod
 from . import merge as merge_mod
 
@@ -43,6 +43,17 @@ class Source:
         self.top = top
         self.prefix = prefix
         self.journal = None       # journal.Journal: when set, every write here records its exact edit operations
+
+    @classmethod
+    def for_project(cls, latex_root, data_dir, project_id, bare=False):
+        """-> Source for `latex_root` carrying the project's journal (every write here is recorded), or None (`bare`: a directory
+        without a repository too). The one way to build a Source that writes."""
+        found = cls.at(latex_root)
+        if found is None and bare and latex_root and os.path.isdir(latex_root):
+            found = cls(os.path.abspath(latex_root), "")      # no repository: files on disk, still journaled
+        if found is not None:
+            found.journal = journal_mod.Journal(data_dir, util.safe_name(project_id))
+        return found
 
     @classmethod
     def at(cls, latex_root):

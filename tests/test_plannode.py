@@ -255,6 +255,10 @@ class PlanNodeTest(helpers.ServerMixin, unittest.TestCase):
         code, out, err = self.cli("add-node", "demo", "--file", "sec/intro.tex", "--line", "6", "--parent", "01-intro")
         self.assertEqual((code, out, err), (0, "01-intro-p2\n", ""))
         self.assertEqual(self.read(), INTRO.replace("\nSecond", "\n% plan: 01-intro-p2\nSecond"))
+        from reviewdesk import journal
+        got = journal.Journal(self.data, "demo").entries("sec/intro.tex")
+        self.assertEqual([e["by"]["kind"] for e in got], ["desk"])
+        self.assertEqual(journal.apply_ops(INTRO, got[0]["ops"]), self.read())
         with open(os.path.join(self.plans, "01-intro-p2.md"), encoding="utf-8") as handle:
             self.assertIn("title: 1 p2 -- Second paragraph, no marker.\nplace: marker\n", handle.read())
         self.assertEqual(self.check()["unplanned"], [])

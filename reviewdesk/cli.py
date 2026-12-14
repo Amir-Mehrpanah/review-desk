@@ -496,7 +496,7 @@ def cmd_plan(args):
     if args.id or args.status or not args.file or args.line is None or not (args.node_id if creating else args.parent):
         raise planmarks.PlanNodeError("add-node takes PROJECT, --file, --line and --parent" if not creating
                                       else "create-node takes PROJECT, --id, --file and --line")
-    src = source.Source.at(project["latex_root"])
+    src = source.Source.for_project(project["latex_root"], _config(args).data_dir, args.project)
     if src is None:
         raise planmarks.PlanNodeError("the project's sources are not in a git repository, so no marker can be saved")
     data, sha = src.read(args.file)
@@ -557,10 +557,9 @@ def cmd_edit(args):
         ops = json.loads(args.ops)
     except ValueError as error:
         raise store.StoreError("edit: --ops is not JSON ({})".format(error))
-    src = source.Source.at(cfg.project(args.project)["latex_root"])
+    src = source.Source.for_project(cfg.project(args.project)["latex_root"], cfg.data_dir, args.project)
     if src is None:
         raise store.StoreError("edit: the project's source repository is not found")
-    src.journal = journal_mod.Journal(cfg.data_dir, util.safe_name(args.project))
     st = store.Store(cfg.data_dir, args.project)
     with st.commit_lock():
         data, sha = src.read(args.file)

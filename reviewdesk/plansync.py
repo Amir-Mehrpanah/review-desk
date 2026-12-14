@@ -36,6 +36,7 @@ on -- a dry run lists those changes as the tree would be after the sync. The las
 lock (.commit.lock, server.App.lock), so it never runs beside a desk save, a
 commit or another sync.
 """
+import difflib
 import fnmatch
 import importlib.util
 import os
@@ -455,6 +456,20 @@ def _write(path, text):
         raise
 
 
+def edit_steps(text, ops):
+    """The exact edit operations (journal.py) that turn `text` into edit_text(text, ops)."""
+    new = edit_text(text, ops)
+    old_lines, new_lines = text.splitlines(True), new.splitlines(True)
+    starts = [0]
+    for line in old_lines:
+        starts.append(starts[-1] + len(line))
+    steps = []
+    for tag, a, b, c, d in difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes():
+        if tag != "equal":
+            steps.append([starts[a], starts[b] - starts[a], "".join(new_lines[c:d])])
+    return steps
+
+
 def edit_text(text, ops):
     """The text with the marker inserts and deletes of `ops` made (line numbers of `text`)."""
     lines = text.split("\n")
@@ -479,7 +494,7 @@ def _move(plan_dir, archive_dir, name, into_archive):
 
 def apply(plan_dir, plan, read_raw, save, opts):
     """Make the changes of `plan`: the new plan files, the marker edits of each
-    source file (`read_raw(name)` -> (text, sha), `save(name, new text, sha, text)`; a
+    source file (`read_raw(name)` -> (text, sha), `save(name, new text, sha, text, steps)`; a
     file that cannot be saved takes its new nodes back and is an error), the
     moves, the restores and the archive. -> [error texts]"""
     errors = []
@@ -496,7 +511,7 @@ def apply(plan_dir, plan, read_raw, save, opts):
         try:
             if text is None:
                 raise repo.Conflict("{} is gone".format(name))
-            save(name, edit_text(text, ops), sha, text)
+            save(name, edit_text(text, ops), sha, text, [edit_steps(text, ops)])
         except repo.Conflict as error:
             errors.append("{}: {}".format(name, error))
             for node_id in [i for i, f in plan.files_of.items() if f == name and i in made]:
@@ -591,32 +606,21 @@ def lock_path(data_dir, project_id):
     return os.path.join(_root(data_dir, project_id), ".plan-sync.lock")
 
 
-def _sources(entry):
+def _sources(entry, data_dir):
     """(names, read_raw, save) of a project's working tree: through its git
     repository (source.Source) when it has one, else the files on disk."""
     root = entry["latex_root"]
     names = bundle.source_files(root, tracked_only=True)
-    src = source.Source.at(root)
-    if src is not None:
-        def read_raw(name):
-            data, sha = src.read(name)
-            return (data.decode("utf-8", errors="replace") if data is not None else None), sha
+    src = source.Source.for_project(root, data_dir, entry["id"], bare=True)
+    if src is None:
+        raise repo.Conflict("{} is not a directory".format(root))
 
-        def save(name, text, sha, base):   # a change on disk since the read: merged by paragraph
-            src.save(name, text, sha, base, partial=False)
-    else:
-        def read_raw(name):
-            path = os.path.join(root, name)
-            if not os.path.isfile(path):
-                return None, None
-            with open(path, "rb") as handle:
-                data = handle.read()
-            return data.decode("utf-8", errors="replace"), repo.blob_sha(data)
+    def read_raw(name):
+        data, sha = src.read(name)
+        return (data.decode("utf-8", errors="replace") if data is not None else None), sha
 
-        def save(name, text, sha, base):
-            if read_raw(name)[1] != sha:
-                raise repo.Conflict("{} changed on disk during the sync; nothing was written".format(name))
-            source.Source._write(os.path.join(root, name), text.encode("utf-8"))
+    def save(name, text, sha, base, steps):   # a change on disk since the read: merged by paragraph
+        src.save(name, text, sha, base, partial=False, steps=steps)
     return names, read_raw, save
 
 
@@ -634,7 +638,7 @@ def run(entry, data_dir, dry_run=False):
         raise PlanSyncError("project {} has no plan directory".format(entry["id"]))
 
     def once():
-        names, read_raw, save = _sources(entry)
+        names, read_raw, save = _sources(entry, data_dir)
         texts = {}
 
         def read(name):

@@ -127,6 +127,17 @@ class SourceWritesTest(SourceCase):
         self.assertEqual(self.read(), helpers.INTRO)
 
 
+class ForProjectTest(unittest.TestCase):
+    def test_a_source_of_the_project_journals_its_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, data, top = helpers.make_project(tmp)
+            src = source.Source.for_project(project["latex_root"], data, "demo")
+            text, sha = src.read("sec/intro.tex")
+            src.save("sec/intro.tex", "Z" + text.decode(), sha, steps=[[[0, 0, "Z"]]])
+            got = journal.Journal(data, "demo").entries("sec/intro.tex")
+            self.assertEqual((got[0]["ops"], got[0]["by"]), ([[0, 0, "Z"]], {"kind": "desk"}))
+
+
 class SourceDirectTest(unittest.TestCase):
     def test_no_journal_no_steps_needed(self):
         with tempfile.TemporaryDirectory() as tmp:

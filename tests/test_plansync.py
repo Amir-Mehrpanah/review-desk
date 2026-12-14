@@ -80,6 +80,20 @@ class PlanSyncTest(unittest.TestCase):
         self.assertEqual(got["changes"], self.sync()["changes"])   # the same list, then made
         self.assertEqual(len(got["changes"]), 4, got)   # c-s1, c-p3, c-p2 moved, c-s1 rolled up to trial
 
+    def test_the_sync_write_is_journaled_with_exact_ops(self):
+        from reviewdesk import anchor, journal
+        before = self.read("ch.tex")
+        self.sync()
+        after = self.read("ch.tex")
+        got = journal.Journal(self.data, "t").entries("ch.tex")
+        self.assertTrue(got)
+        self.assertEqual([e["by"]["kind"] for e in got], ["desk"] * len(got))
+        self.assertEqual((got[0]["before"], got[-1]["after"]), (anchor.text_id(before), anchor.text_id(after)))
+        text = before
+        for entry in got:
+            text = journal.apply_ops(text, entry["ops"])
+        self.assertEqual(text, after)
+
     def test_new_heading_new_paragraph_and_move(self):
         got = self.sync()
         nodes = self.nodes()
