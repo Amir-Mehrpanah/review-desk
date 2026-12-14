@@ -813,13 +813,14 @@ function openStatusMenu(sel, anchor) {
 }
 
 // The items to decide: going to a place, the diff base (hitlpane.js); their list and detail are the server's.
-const hitl = hitlPane({ S, openFile, goRange, say, showPage: (page, go) => showPage(page, 0, go) });
+const hitl = hitlPane({ S, api, openFile, goRange, say, showPage: (page, go) => showPage(page, 0, go) });
 
 // ---- selection --------------------------------------------------------------
 // Selecting never changes the layout: a hidden pane stays hidden, a shown one shows the selection.
 // opts.stay (an editor comment mark, whose click itself goes to the PDF place): select only;
 // opts.quiet (a PDF pin): the PDF scrolls only when the place is off screen.
 async function select(sel, opts = {}) {
+  if (sel.kind === 'hitl') await hitl.load(sel.id);   // its places: the diff base and the lines to go to
   S.selected = sel;
   S.pinIdle = false;   // a click elsewhere on the PDF greys the selected comment's pin again
   keepPlace();
@@ -878,7 +879,7 @@ async function goAnchor(t, go = {}) {   // go.stay (selecting an item): a hidden
       await goSource(src.file, src.line || 1, { keep: true, ...go, ...placeLabel(src) });
     }
   } else if (a.type === 'hitl') {
-    await hitl.go(S.hitl.items.find((i) => i.id === a.item), 0, go);
+    await hitl.go(await hitl.load(a.item), 0, go);
   }
 }
 
@@ -1259,10 +1260,11 @@ async function loadLabels({ keys, file }) {
 
 // The bundle's manifest, plan, hitl and SyncTeX index.
 async function fetchBundle(id) {
-  const [info, plan, hitl, sync, syncLines] = await Promise.all([
-    embedded(id, 'manifest', `/api/p/${id}/manifest`), embedded(id, 'plan', `/api/p/${id}/plan`), embedded(id, 'hitl', `/api/p/${id}/hitl`),
+  const [info, plan, sync, syncLines] = await Promise.all([
+    embedded(id, 'manifest', `/api/p/${id}/manifest`), embedded(id, 'plan', `/api/p/${id}/plan`),
     api(`/api/p/${id}/synctex`), api(`/api/p/${id}/synctex/lines`)]);   // the server's forward lookups (sync.js)
-  S.manifest = info.manifest; S.repo = info.repo; S.plan = plan; S.hitl = hitl; S.sync = new SyncIndex(sync, syncLines);
+  S.manifest = info.manifest; S.repo = info.repo; S.plan = plan; S.hitl = { sections: [], items: [] };   // (items: those fetched, hitlpane.js)
+  S.sync = new SyncIndex(sync, syncLines);
   S.labels = new LabelIndex(null);
   loadLabels({ keys: planLabelKeys(plan).join(',') });   // the places of the plan nodes' labels only
   S.files = new Set(S.manifest.source.files.map((f) => f.path));
@@ -1315,7 +1317,9 @@ async function putPlace(p) {
     } else {
       clearEditor();
     }
-    const sel = p.sel, ok = sel && { plan: () => !!S.plan.nodes[sel.id], hitl: () => S.hitl.items.some((i) => i.id === sel.id),
+    const sel = p.sel;
+    if (sel && sel.kind === 'hitl') await hitl.load(sel.id);   // (its places, for the diff base)
+    const ok = sel && { plan: () => !!S.plan.nodes[sel.id], hitl: () => S.hitl.items.some((i) => i.id === sel.id),
       thread: () => S.threads.some((t) => t.id === sel.id), source: () => true, pdf: () => true }[sel.kind];
     S.selected = ok && ok() ? sel : null;
     if (p.sideTab) S.sideTab = p.sideTab;
@@ -1858,7 +1862,7 @@ function wireComments() {
     const goPlace = t.closest('#detail a.go-place');
     if (goPlace) {
       ev.preventDefault();
-      hitl.go(S.hitl.items.find((i) => i.id === goPlace.dataset.item), +goPlace.dataset.index).catch((e) => say(e.message, true));
+      hitl.load(goPlace.dataset.item).then((item) => hitl.go(item, +goPlace.dataset.index)).catch((e) => say(e.message, true));
       return;
     }
     const revise = t.closest('#detail .verdict-box button.revise');

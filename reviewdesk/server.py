@@ -630,6 +630,13 @@ class Handler(BaseHTTPRequestHandler):
                 light = self.app.plan_light(project, directory, manifest)
                 return self.send_body(light, "application/json; charset=utf-8", headers={
                     "Cache-Control": "no-cache", "ETag": '"{:x}"'.format(zlib.crc32(light))})
+            if get and what == "hitl" and rest == ["item"]:   # one item with its places (the page's boot carries none)
+                ident = (query.get("id") or [""])[0]
+                item = next((i for i in self.hitl_data(directory).get("items") or [] if i.get("id") == ident), None)
+                if item is None:
+                    raise HttpError(404, "no such hitl item")
+                etag = '"hitl-{}-{:x}"'.format(manifest["bundle_id"], zlib.crc32(json.dumps(item, sort_keys=True).encode()))
+                return self.send_json(item, extra={"ETag": etag, "Cache-Control": "private, no-cache"})
             if get and what == "hitl" and not rest:
                 return self.send_file(os.path.join(directory, what + ".json"), "application/json",
                                       {"Cache-Control": "no-cache"})
@@ -798,13 +805,14 @@ class Handler(BaseHTTPRequestHandler):
         with open(path, encoding="utf-8") as handle:
             return json.load(handle)
 
+    def hitl_data(self, directory):
+        return util.read_json(os.path.join(directory, "hitl.json"), default={"sections": [], "items": []})
+
     def boot_script(self, project, directory, manifest, user):
         """What the page's start would fetch (manifest, plan, hitl, labels, settings, plancheck, grounding,
         status), as the endpoints answer it, in one <script type="application/json" id="boot">."""
-        with open(os.path.join(directory, "hitl.json"), encoding="utf-8") as handle:
-            hitl = json.load(handle)
         boot = {"project": project, "manifest": self.manifest_data(project, manifest),
-                "plan": json.loads(self.app.plan_light(project, directory, manifest)), "hitl": hitl,
+                "plan": json.loads(self.app.plan_light(project, directory, manifest)),
                 "settings": self.settings_data(project, user),
                 "plancheck": self.plan_check_data(project, directory, manifest, []),
                 "grounding": self.grounding_data(project, directory, manifest),

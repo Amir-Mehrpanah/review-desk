@@ -4,9 +4,24 @@
 // hitl_list, hitl_detail). Items come from the bundle's hitl.json (reviewdesk/hitl.py): the
 // JSON format gives `where` places; the text format gives `refs` and `pages`.
 
-// app: {S, openFile, goRange, showPage, say}
+// app: {S, api, openFile, goRange, showPage, say}
 export function hitlPane(app) {
   const { S } = app;
+
+  // The items fetched so far (S.hitl.items): the page carries none; one comes with its places
+  // when it is selected or followed (hitl/item?id=). -> the item, or null when it is gone.
+  const asked = new Map();
+  function load(id) {
+    if (!id) return Promise.resolve(null);
+    const have = S.hitl.items.find((i) => i.id === id);
+    if (have) return Promise.resolve(have);
+    if (!asked.has(id)) {
+      asked.set(id, app.api(`/api/p/${S.project}/hitl/item?id=${encodeURIComponent(id)}`)
+        .then((item) => { S.hitl.items.push(item); return item; }, () => null)
+        .finally(() => asked.delete(id)));
+    }
+    return asked.get(id);
+  }
 
   // The places of an item: `where` (JSON), else its file references and page (text) (as panes.py places).
   function places(item) {
@@ -53,5 +68,5 @@ export function hitlPane(app) {
     return mine.length && mine.every((p) => p.lines) ? mine.map((p) => [p.lines[0], p.lines[1]]) : null;
   }
 
-  return { go, baseFor, baseLines, places };
+  return { load, go, baseFor, baseLines, places };
 }

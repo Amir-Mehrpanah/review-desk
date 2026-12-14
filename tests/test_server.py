@@ -62,7 +62,8 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(got)
         boot = json.loads(got.group(1))
         self.assertNotIn("labels", boot)   # the label places come per plan node key and open file (labels?keys=&file=)
-        for key, path in (("manifest", "manifest"), ("plan", "plan"), ("hitl", "hitl"),
+        self.assertNotIn("hitl", boot)   # an item comes with its places when selected (hitl/item?id=)
+        for key, path in (("manifest", "manifest"), ("plan", "plan"),
                           ("settings", "settings"), ("plancheck", "plancheck?file="), ("grounding", "grounding"),
                           ("status", "status")):
             self.assertEqual(boot[key], client.call("/api/p/demo/" + path)[1], key)
@@ -519,6 +520,9 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(plan["nodes"]["01-intro"]["source"], {"file": "sec/intro.tex", "label": "sec:intro", "line": 2,
                                                               "how": "label"})
         self.assertEqual(client.call("/api/p/demo/hitl")[1]["items"][0]["refs"], [{"file": "sec/intro.tex", "lines": [[3, 3]]}])
+        item = client.call("/api/p/demo/hitl")[1]["items"][0]
+        self.assertEqual(client.call("/api/p/demo/hitl/item?id=" + item["id"])[1], item)
+        self.assertEqual(client.call("/api/p/demo/hitl/item?id=nope")[0], 404)
         self.assertEqual(client.call("/api/p/demo/synctex")[1]["pages"], [])
 
 
