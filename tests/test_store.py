@@ -484,19 +484,20 @@ class AnswerQuoteTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def edited(self, new):
-        """Write `new` as the file and record the edit (all of the text, replaced from the first
-        difference to the last) in the journal, as the desk's write paths do."""
+    def edited(self, *swaps, tail=""):
+        """Replace each `old` of (old, new) in the file by `new` and record those edits, as one
+        session entry, in the journal; `tail` is appended (an insertion at the end)."""
         from reviewdesk import journal
-        old = helpers.INTRO
-        i = next((k for k in range(min(len(old), len(new))) if old[k] != new[k]), min(len(old), len(new)))
-        j = 0
-        while j < min(len(old), len(new)) - i and old[-1 - j] == new[-1 - j]:
-            j += 1
+        text, ops = helpers.INTRO, []
+        for old, new in swaps:
+            ops.append([helpers.INTRO.index(old), len(old), new])
+        if tail:
+            ops.append([len(helpers.INTRO), 0, tail])
+        new = journal.apply_ops(helpers.INTRO, ops)
         helpers.write(self.path, new)
         journal.Journal(self.store.data_dir, "demo").append(
-            {"file": "sec/intro.tex", "before": anchor.text_id(old), "after": anchor.text_id(new),
-             "ops": [[i, len(old) - i - j, new[i:len(new) - j]]], "by": {"kind": "session"}})
+            {"file": "sec/intro.tex", "before": anchor.text_id(text), "after": anchor.text_id(new),
+             "ops": ops, "by": {"kind": "session", "thread": self.thread}})
 
     def answer(self, *options):
         err = io.StringIO()
@@ -506,7 +507,7 @@ class AnswerQuoteTest(unittest.TestCase):
         return code, err.getvalue()
 
     def test_the_comment_goes_on_the_quoted_new_text(self):
-        self.edited(helpers.INTRO.replace("First paragraph.", "The first paragraph, rewritten."))
+        self.edited(("First paragraph.", "The first paragraph, rewritten."))
         self.assertEqual(self.answer("--quote", "The first paragraph, rewritten."), (0, ""))
         thread = self.store.thread(self.thread)
         a = thread["anchor"]
@@ -519,7 +520,7 @@ class AnswerQuoteTest(unittest.TestCase):
         self.assertEqual((thread["messages"][-1]["author"], self.store.queue()), (store.CLAUDE, []))
 
     def test_place_names_new_lines_and_reopens_a_removed_thread(self):
-        self.edited(helpers.INTRO.replace("First paragraph.\n", "") + "A new paragraph\nin two lines.\n")
+        self.edited(("First paragraph.\n", ""), tail="A new paragraph\nin two lines.\n")
         with open(self.path) as handle:
             text = handle.read()
         self.assertEqual(self.store.place(self.store.thread(self.thread), text)["status"], "removed")
@@ -530,7 +531,7 @@ class AnswerQuoteTest(unittest.TestCase):
                          ("open", False, 5, 6))
 
     def test_a_quote_not_there_or_there_twice_fails_and_posts_nothing(self):
-        self.edited(helpers.INTRO.replace("First paragraph.", "One paragraph, one paragraph."))
+        self.edited(("First paragraph.", "One paragraph, one paragraph."))
         code, err = self.answer("--quote", "First paragraph.")
         self.assertEqual(code, 1)
         self.assertIn("does not occur verbatim on sec/intro.tex:3", err)
@@ -542,6 +543,25 @@ class AnswerQuoteTest(unittest.TestCase):
         thread = self.store.thread(self.thread)
         self.assertEqual((len(thread["messages"]), thread["anchor"]["quote"]), (1, "First paragraph."))
         self.assertEqual(len(self.store.queue()), 1)
+
+    def test_refused_when_the_session_did_not_touch_the_comments_range(self):
+        self.edited(("Second paragraph.", "The second paragraph, rewritten."))
+        code, err = self.answer("--quote", "The second paragraph, rewritten.", "--place", "sec/intro.tex:5")
+        self.assertEqual(code, 1)
+        self.assertIn("stays where the reviewer put it", err)
+        self.assertIn("without --quote/--place", err)
+        self.assertEqual(self.untouched(), "First paragraph.")
+
+    def test_refused_when_place_is_outside_the_inserted_text(self):
+        self.edited(("First paragraph.", "The first paragraph, rewritten."))
+        code, err = self.answer("--quote", "Second paragraph.", "--place", "sec/intro.tex:5")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.untouched(), "First paragraph.")
+
+    def untouched(self):
+        thread = self.store.thread(self.thread)
+        self.assertEqual((len(thread["messages"]), len(self.store.queue())), (1, 1))
+        return thread["anchor"]["quote"]
 
 
 class AnglesTest(unittest.TestCase):

@@ -153,10 +153,14 @@ you did at that place (file:line), the question the reviewer must answer about
 it, or why you could not. Post it with
   {desk} --config {config} queue answer {project} {thread} [--quote "NEW TEXT" [--place FILE:LINE-END]] -
 with the text on standard input (a heredoc). That answer closes the request.
-When you changed the commented text, pass the new text with --quote (and --place
-when its line changed) so the comment stays on it. The quote must be the exact new
-text and occur once on those lines; if the command says it does not, fix the quote
-or the lines and post again.
+When you rewrote the commented text itself, pass the new text with --quote (and
+--place when its line changed) so the comment moves onto it. The desk allows it
+only when your edits deleted or changed text inside the comment's range and the
+--place range lies entirely inside text your edits inserted; otherwise the
+command refuses and posts nothing: the comment stays where the reviewer put it,
+so post the answer without --quote/--place. The quote must be the exact new
+text and occur once on those lines; if the command says it does not, fix the
+quote or the lines and post again.
 
 {request}
 """

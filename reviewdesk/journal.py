@@ -165,3 +165,41 @@ def map_through(start, end, chain):
             return DELETED
         start, end = mapped
     return start, end
+
+
+def session_rewrite(start, end, chain, thread):
+    """What the sessions of `thread` did to the range [start, end) of the first text of `chain`:
+    (touched, spans). `touched`: one of their entries deleted or changed text inside the range
+    (as it then stood). `spans`: the text those entries inserted, as merged (start, end) ranges
+    in the last text of the chain (inserted text later deleted is gone from them)."""
+    touched, spans, rng = False, [], (start, end)
+    for entry in chain:
+        ops = entry["ops"]
+        mine = entry["by"].get("kind") == "session" and entry["by"].get("thread") == thread
+        if mine and rng != DELETED:
+            lo, hi = rng
+            touched = touched or any((o > lo and o < hi) if d == 0 else (o < hi and o + d > lo)
+                                     for o, d, _ in ops)
+        elif mine:
+            touched = touched or bool(ops)       # the range was already deleted: nothing more to say
+        kept = []
+        for a, b in spans:
+            mapped = map_range(a, b, ops)
+            if mapped != DELETED:
+                kept.append(mapped)
+        spans = kept
+        if mine:
+            delta = 0
+            for offset, deleted, inserted in ops:
+                if inserted:
+                    spans.append((offset + delta, offset + delta + len(inserted)))
+                delta += len(inserted) - deleted
+        if rng != DELETED:
+            rng = map_range(rng[0], rng[1], ops)
+    merged = []
+    for a, b in sorted(spans):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+        else:
+            merged.append((a, b))
+    return touched, merged

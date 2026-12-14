@@ -470,6 +470,19 @@ class Store:
             return anchor_mod.removed(), None
         return anchor_mod.relocate(text, src, *mapped)
 
+    def session_rewrite(self, thread, text):
+        """(touched, spans) of journal.session_rewrite for the thread's comment against `text`, the
+        current text of its file, by the sessions of that thread; (False, []) when no recorded
+        edits lead from the comment's base to `text`, or the comment has no range."""
+        src = thread["anchor"]
+        if "start" not in src or not src.get("base"):
+            return False, []
+        chain = journal_mod.Journal(self.data_dir, util.safe_name(self.project)).chain(
+            src["file"], src["base"], anchor_mod.text_id(text))
+        if chain is None:
+            return False, []
+        return journal_mod.session_rewrite(int(src["start"]), int(src["end"]), chain, thread["id"])
+
     def place(self, thread, text):
         """locate, and store what it finds: the anchor rebased on `text` (kept as a blob; the thread
         in hand updated), so a read again starts from this version; a comment all of whose text was

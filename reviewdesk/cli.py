@@ -390,9 +390,19 @@ def _stated_place(cfg, st, args):
                 "deleted" if at["status"] == "removed" else "unplaced"))
         first, last = at["line"], at["end_line"]
     try:
-        return text, anchor_mod.place_quote(text, name, args.quote, first, last)
+        new = anchor_mod.place_quote(text, name, args.quote, first, last)
     except anchor_mod.AnchorError as error:
         raise store.StoreError("--quote: {}; give the exact new text and its lines with --place FILE:LINE[-END]".format(error))
+    refuse = ("--quote/--place refused: {}. The comment stays where the reviewer put it; "
+              "post the answer without --quote/--place")
+    if name != target["file"]:
+        raise store.StoreError(refuse.format("the comment is on {}, not {}".format(target["file"], name)))
+    touched, spans = st.session_rewrite(thread, text)
+    if not touched:
+        raise store.StoreError(refuse.format("this session did not delete or change text inside the comment's range"))
+    if not any(a <= new["start"] and new["end"] <= b for a, b in spans):
+        raise store.StoreError(refuse.format("the --place range is not inside text this session inserted"))
+    return text, new
 
 
 # ---- angles ------------------------------------------------------------------
