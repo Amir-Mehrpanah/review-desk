@@ -274,6 +274,7 @@ section('navigate', 'login, plan nodes and hitl items to their source and PDF pl
     if (p.page) await page.waitForFunction(() => (window.reviewDesk.pdf.rects || []).length > 0, null, { timeout: 5000 }).catch(() => {});
     else await page.waitForFunction(() => /typesets nothing/.test(document.getElementById('message').textContent), null, { timeout: 5000 }).catch(() => {});
     s = await state();
+    if (p.notice) await page.waitForSelector('#detail .place-notice', { timeout: 3000 }).catch(() => {});
     const notice = await page.locator('#detail .place-notice').count() ? await page.textContent('#detail .place-notice') : '';
     const how = await page.evaluate((id) => window.reviewDesk.S.plan.nodes[id].source.how, p.node);
     const said = await page.textContent('#message');
