@@ -219,6 +219,17 @@ class WfstoreInsertTest(SourceCase):
         self.assertEqual((got[0]["before"], got[0]["after"], got[0]["by"]), (blob(before), blob(after), {"kind": "session", "thread": "t1"}))
         self.assertEqual(journal.apply_ops(before, got[0]["ops"]), after)
 
+    def test_recorded_offset_is_the_real_insertion_point_when_text_repeats(self):
+        before = "x\n\n\nInserted line.\n"
+        with open(self.file, "w", encoding="utf-8") as handle:
+            handle.write(before)
+        cmd = " ".join(shlex.quote(a) for a in [sys.executable, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "review-desk"),
+                                                "--config", self.cfg.path, "edit", "demo", "--ops", "-", "--thread", "t1"])
+        done = self.insert({"WFSTORE_EDIT_CMD": cmd})
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        got = journal.Journal(self.data, "demo").entries(PATH)
+        self.assertEqual(got[0]["ops"], [[len(before), 0, "\nInserted line.\n"]])
+
     def test_failing_command_fails_the_insert(self):
         before = open(self.file, encoding="utf-8").read()
         done = self.insert({"WFSTORE_EDIT_CMD": "false"})
