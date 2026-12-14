@@ -1168,7 +1168,7 @@ async function loadProject(id) {
 
 async function loadPdf(place) {
   pdf.highlight([]);
-  const pages = await pdf.load(`/api/p/${S.project}/pdf?b=${encodeURIComponent(S.manifest.bundle_id)}`);
+  const pages = await pdf.load(`/api/p/${S.project}/pdf?b=${encodeURIComponent(S.manifest.bundle_id)}`, place);
   pdf.restore(place && place.page > pages ? { ...place, page: pages } : place);   // a shorter PDF: its last page
   $('page-count').textContent = pages;
   $('page').max = pages;
