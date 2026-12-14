@@ -1957,6 +1957,37 @@ function wireComments() {
     if (!d.matches || !d.matches('details.confirm[id]')) return;
     if (d.open) kept.open.add(d.id); else kept.open.delete(d.id);
   }, true);
+  // a comment row's Delete: the page's one confirmation, filled from the row's data-id and placed under it
+  const rc = $('row-confirm');
+  const closeRow = (focus) => { if (rc.hidden) return; const id = rc.dataset.id; rc.hidden = true; rc.dataset.id = '';
+    if (focus) { const b = document.querySelector(`#comments-list .thread-row[data-id="${id}"] .row-delete`); if (b) b.focus(); } };
+  document.addEventListener('click', (ev) => {
+    const t = ev.target;
+    const del = t.closest('#comments-list .row-delete[data-del]'), delId = del && del.closest('.thread-row').dataset.id;
+    if (del) {
+      const same = !rc.hidden && rc.dataset.id === delId;
+      closeRow(false);
+      if (same) return;
+      rc.dataset.id = delId; rc.dataset.del = del.dataset.del;
+      rc.firstElementChild.textContent = del.dataset.del === 'draft' ? 'Delete this draft?' : 'Delete this comment and its replies?';
+      rc.setAttribute('aria-label', rc.firstElementChild.textContent);
+      const r = del.closest('.thread-row').getBoundingClientRect();
+      rc.hidden = false;
+      rc.style.top = `${r.bottom - 2}px`; rc.style.right = `${Math.max(6, window.innerWidth - r.right + 6)}px`;
+      rc.querySelector('button.danger').focus();
+      return;
+    }
+    if (t.closest('#row-confirm button.cancel')) { closeRow(true); return; }
+    if (t.closest('#row-confirm button.danger')) {
+      const id = rc.dataset.id, draft = rc.dataset.del === 'draft';
+      closeRow(false);
+      htmx.ajax('POST', ui(`thread/${id}/${draft ? 'discard' : 'delete'}`), { source: '#sel-thread', swap: 'none',
+        values: draft ? {} : { all: '1' } }).catch(() => {});
+      return;
+    }
+    if (!rc.hidden && !t.closest('#row-confirm')) closeRow(false);
+  }, true);
+  document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && !rc.hidden) { ev.preventDefault(); ev.stopPropagation(); closeRow(true); } }, true);
   const closeConfirm = (d) => { d.open = false; d.querySelector('summary').focus(); };
   document.addEventListener('click', (ev) => {
     const t = ev.target;

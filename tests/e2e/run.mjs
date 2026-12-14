@@ -2002,12 +2002,12 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
     check('comments list: Resolve and Reopen on a row (mouse and keyboard) change the thread\'s status without opening it',
       resolved[0] === 'resolved' && resolved[1] && reopened[0] === 'open' && reopened[1], JSON.stringify([resolved, reopened]));
     await page.click(`${rowSel} .row-delete`);
-    const asked = await page.evaluate((sel) => { const c = document.querySelector(`${sel} .row-confirm`);
+    const asked = await page.evaluate((sel) => { const c = document.querySelector('#row-confirm:not([hidden])');
       return c && { text: c.textContent, focus: document.activeElement === c.querySelector('button.danger') }; }, rowSel);
     await page.keyboard.press('Escape');
-    const kept = await page.evaluate((sel) => !!document.querySelector(sel) && !document.querySelector(`${sel} details[open] .row-confirm`), rowSel);
+    const kept = await page.evaluate((sel) => !!document.querySelector(sel) && !!document.querySelector('#row-confirm[hidden]'), rowSel);
     await page.click(`${rowSel} .row-delete`);
-    await page.click(`${rowSel} .row-confirm button.danger`);
+    await page.click('#row-confirm button.danger');
     await page.waitForFunction((id) => !window.reviewDesk.S.threads.some((x) => x.id === id), id, { timeout: 5000 }).catch(() => {});
     const gone = await page.evaluate((id) => !window.reviewDesk.S.threads.some((x) => x.id === id), id);
     check('comments list: Delete on a row asks in the row (Esc keeps it), then deletes the thread and its request without opening it',
@@ -2024,7 +2024,7 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
     const draftMade = await page.evaluate(() => window.reviewDesk.S.threads.filter((x) => x.status === 'draft').length);
     await page.evaluate(() => { window.reviewDesk.S.selected = null; });
     await page.click('.thread-row.draft .row-delete');
-    await page.click('.thread-row.draft .row-confirm button.danger');
+    await page.click('#row-confirm button.danger');
     await page.waitForFunction(() => !window.reviewDesk.S.threads.some((x) => x.status === 'draft'), null, { timeout: 5000 }).catch(() => {});
     const draftGone = await page.evaluate(() => ({ drafts: window.reviewDesk.S.threads.filter((x) => x.status === 'draft').length,
       icons: document.querySelectorAll('.rd-cmt-icon.draft').length, selected: window.reviewDesk.S.selected }));

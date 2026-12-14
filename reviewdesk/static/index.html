@@ -143,6 +143,8 @@
     <div id="side-list" class="list" tabindex="0"><!--ui:hitl--></div>
     <!-- the comments list, rendered on the server (render.py comments_list) and polled by htmx -->
     <div id="comments-pane" class="list" hidden><!--ui:comments--></div>
+    <!-- the one confirmation of a comment row's Delete (main.js rowConfirm): filled from the row's data-id when asked -->
+    <div id="row-confirm" class="msg-confirm row-confirm" role="group" hidden><span></span><button type="button" class="danger">Delete</button><button type="button" class="cancel">Cancel</button></div>
     <div class="hsplit" id="split-detail" title="Drag to resize"></div>
     <!-- the selection's detail, rendered on the server and swapped in by htmx: a thread, a plan node or an item to decide -->
     <div id="detail" class="detail"><!--ui:detail--></div>

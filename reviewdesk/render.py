@@ -236,10 +236,8 @@ def comment_row(t, ctx, selected):
             RESOLVE if is_open else REOPEN))
     if draft or mine(t, ctx.user):
         label = "Delete draft" if draft else "Delete comment"
-        out.append(confirm("row-del", "del-" + t["id"], '<summary{}>{}</summary>'.format(
-            attrs(class_="row-act row-delete", title=label, aria_label=label), TRASH),
-            "Delete this draft?" if draft else "Delete this comment and its replies?",
-            post(ctx, "thread", t["id"], "discard" if draft else "delete", vals=None if draft else {"all": "1"})))
+        out.append('<button type="button"{}>{}</button>'.format(
+            attrs(class_="row-act row-delete", title=label, aria_label=label, data_del="draft" if draft else "comment"), TRASH))
     out.append("</span></div>")
     return "".join(out)
 

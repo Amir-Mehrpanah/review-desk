@@ -427,3 +427,8 @@ button.htmx-request, form.htmx-request button { cursor: progress; }
 .request-chip summary.request-stop:hover { background: var(--err); color: var(--panel); }
 /* a swap of the thread's polled part (htmx) keeps the panel's scroll as it is: no scroll anchoring */
 .detail { overflow-anchor: none; }
+
+/* the shared confirmation of a row's Delete: placed under the row asked (main.js rowConfirm) */
+#row-confirm { position: fixed; z-index: 30; margin: 0; padding: 4px 8px; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 5px; box-shadow: 0 2px 6px rgba(0, 0, 0, .15); flex: none; }
+#row-confirm[hidden] { display: none; }

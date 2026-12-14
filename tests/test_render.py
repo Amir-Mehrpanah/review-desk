@@ -97,10 +97,13 @@ class ListTest(unittest.TestCase):
         self.assertIn('hx-post="/api/p/demo/ui/thread/c-1/status"', row("c-1"))
         self.assertIn('hx-disabled-elt="this"', row("c-1"))
         self.assertIn("&quot;status&quot;:&quot;resolved&quot;", row("c-1"))
-        self.assertIn('ui/thread/c-1/delete', row("c-1"))
+        self.assertIn('class="row-act row-delete"', row("c-1"))
+        self.assertIn('data-del="comment"', row("c-1"))
+        self.assertNotIn("ui/thread/c-1/delete", row("c-1"))            # the one shared confirmation posts it
         self.assertNotIn("row-delete", row("c-2"))                      # not all of its messages are mine
         self.assertNotIn("row-resolve", row("c-3"))
-        self.assertIn('ui/thread/c-3/discard', row("c-3"))
+        self.assertIn('data-del="draft"', row("c-3"))
+        self.assertNotIn("<details", row("c-3"))
         self.assertIn('class="chip draft"', row("c-3"))
 
     def test_anchor_labels(self):
