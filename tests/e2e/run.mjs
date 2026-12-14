@@ -205,7 +205,7 @@ async function addComment(line, text) {
   await composed();
   await page.fill('#detail form.new-comment textarea', text);
   await page.click('#detail form.new-comment button[type=submit]');
-  const t = await page.waitForFunction((x) => (window.reviewDesk.S.threads || []).find((t) => t.messages[0].text === x), text, { timeout: 10000 })
+  const t = await page.waitForFunction((x) => (window.reviewDesk.S.threads || []).find((t) => t.brief === x), text, { timeout: 10000 })
     .then((h) => h.jsonValue());
   await page.waitForSelector(`#detail .thread[data-thread="${t.id}"]`);
   return threadsListed().find((x) => x.id === t.id);
@@ -215,7 +215,7 @@ async function answer(id, text) {
   execFileSync(cli, ['--data', args.data, 'queue', 'answer', args.project, id, text]);
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));   // the page refreshes the comments
   await page.waitForFunction(([i, x]) => { const t = window.reviewDesk.S.threads.find((y) => y.id === i);
-    return t && !t.request && t.messages.some((m) => m.text === x); }, [id, text], { timeout: 15000 });
+    return t && !t.request && [...document.querySelectorAll('#detail .msg-text')].some((m) => m.textContent === x); }, [id, text], { timeout: 15000 });
   await page.waitForSelector(`#detail .msg.claude`, { timeout: 15000 });
 }
 // a saved edit of the hitl item's file: a comment line put first (every line moves down by one)
@@ -414,8 +414,8 @@ section('defaults', 'the page without the test timings: its real live poll and h
   await page.waitForTimeout(1300);
   const cmtLate = await cmtPopShown();
   const cpop = await page.textContent('#cmt-pop').catch(() => '');
-  check('comment marks: holding the pointer on the highlight shows the thread\'s messages after 2 s, not at 1 s',
-    !cmtEarly && cmtLate && cpop.includes('Is this sentence needed here?') && cpop.includes('Test answer posted by the CLI'),
+  check('comment marks: holding the pointer on the highlight shows the thread\'s first message and how many follow after 2 s, not at 1 s',
+    !cmtEarly && cmtLate && cpop.includes('Is this sentence needed here?') && cpop.includes('+1 more'),
     JSON.stringify({ cmtEarly, cmtLate, text: cpop.slice(0, 160) }));
 });
 
@@ -930,8 +930,8 @@ section('marks', 'comment highlights, resolved glyphs and PDF pins, their popove
   const cmtEarly = await cmtPopShown();
   const cmtLate = await page.waitForSelector('#cmt-pop:not([hidden])', { timeout: 4000 }).then(() => true, () => false);
   const cpop = await page.textContent('#cmt-pop').catch(() => '');
-  check('comment marks: holding the pointer on the highlight shows the thread\'s messages after the hover delay, not at once',
-    !cmtEarly && cmtLate && cpop.includes('Is this sentence needed here?') && cpop.includes('Test answer posted by the CLI'),
+  check('comment marks: holding the pointer on the highlight shows the thread\'s first message and how many follow after the hover delay, not at once',
+    !cmtEarly && cmtLate && cpop.includes('Is this sentence needed here?') && cpop.includes('+1 more'),
     JSON.stringify({ cmtEarly, cmtLate, text: cpop.slice(0, 160) }));
   await page.evaluate(() => { window.reviewDesk.S.selected = null; window.reviewDesk.cm.setCursor({ line: 0, ch: 0 }); });
   await page.click(cmtSel);
@@ -1636,7 +1636,7 @@ section('grounding', 'citation grounding icons, popovers, live updates and reque
       await page.evaluate(async ([project, id, message]) => {
         await fetch(`/api/p/${project}/comments/${id}/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ message }) });
-      }, [args.project, redoThread, stored.messages[0].id]);
+      }, [args.project, redoThread, threadsListed().find((t) => t.id === redoThread).messages[0].id]);
     }
     // a citation with no record: a hollow "not checked" shield in the PDF and the editor; its popover
     // (after 1 s of hover) asks Claude to ground it. A placeholder \cite{todo...}: a dashed shield whose
@@ -1717,7 +1717,7 @@ section('grounding', 'citation grounding icons, popovers, live updates and reque
               JSON.stringify([working, finished]));
             await page.mouse.move(2, 2);
             await page.evaluate(async ([project, id]) => {   // the chat and its answer go (leave the later checks the comments they expect)
-              const t = window.reviewDesk.S.threads.find((x) => x.id === id);
+              const t = (await (await fetch(`/api/p/${project}/comments`)).json()).find((x) => x.id === id);   // (with its messages)
               if (t) await fetch(`/api/p/${project}/comments/${id}/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ message: t.messages[0].id }) });
             }, [args.project, sThread]);
@@ -1725,7 +1725,7 @@ section('grounding', 'citation grounding icons, popovers, live updates and reque
         }
         // leave the later checks the comments they expect
         await page.evaluate(async (project) => {
-          for (const t of window.reviewDesk.S.threads.filter((x) => x.claude_chat && x.grounding && x.messages.length === 1)) {
+          for (const t of (await (await fetch(`/api/p/${project}/comments`)).json()).filter((x) => x.claude_chat && x.grounding && x.messages.length === 1)) {
             await fetch(`/api/p/${project}/comments/${t.id}/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ message: t.messages[0].id }) });
           }
@@ -1776,9 +1776,9 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
     const inB = await page.inputValue(replyBox);
     await open(mine.id);
     const back = await page.inputValue(replyBox);
-    const count = await page.evaluate((id) => window.reviewDesk.S.threads.find((t) => t.id === id).messages.length, mine.id);
+    const count = await page.evaluate((id) => window.reviewDesk.S.threads.find((t) => t.id === id).n, mine.id);
     await page.click('#detail .thread form.composer button[type=submit]');
-    await page.waitForFunction(([id, n]) => window.reviewDesk.S.threads.find((t) => t.id === id).messages.length > n, [mine.id, count], { timeout: 5000 }).catch(() => {});
+    await page.waitForFunction(([id, n]) => window.reviewDesk.S.threads.find((t) => t.id === id).n > n, [mine.id, count], { timeout: 5000 }).catch(() => {});
     await open(other);
     await open(mine.id);
     // resolved: no reply box and no Reply button, Reopen only; reopened: the reply box again
@@ -1859,7 +1859,7 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
     await page.click('#detail form.composer button[type=submit]');
     await page.waitForSelector(`#detail .thread[data-thread="${made && made.id}"]`, { timeout: 5000 }).catch(() => {});
     const posted = await page.evaluate((id) => { const { S } = window.reviewDesk, t = S.threads.find((x) => x.id === id);
-      return { status: t && t.status, text: t && t.messages[0].text, drafts: S.threads.filter((x) => x.status === 'draft').length,
+      return { status: t && t.status, text: t && t.brief, drafts: S.threads.filter((x) => x.status === 'draft').length,
         rows: document.querySelectorAll('.thread-row.draft').length, icons: document.querySelectorAll('.CodeMirror .rd-cmt-icon.draft').length,
         mark: document.querySelectorAll(`.CodeMirror .rd-cmt[data-thread="${id}"]`).length };
     }, made && made.id);
@@ -1896,7 +1896,7 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
     if (box) await box.evaluate((el) => el.dispatchEvent(new FocusEvent('blur')));   // the old box left (Chrome: on its removal)
     await idle();
     const keyedOut = await page.evaluate((id) => { const t = window.reviewDesk.S.threads.find((x) => x.id === id), m = document.getElementById('message');
-      return { status: t && t.status, text: t && t.messages[0].text, error: m.classList.contains('error') ? m.textContent : '' }; }, keyed);
+      return { status: t && t.status, text: t && t.brief, error: m.classList.contains('error') ? m.textContent : '' }; }, keyed);
     check('drafts: a draft posted with Ctrl+Enter from its box is posted whole, and the box leaving the focus after it says no error',
       keyedOut.status === 'open' && keyedOut.text === 'a draft posted with the keys, at once' && !keyedOut.error, JSON.stringify(keyedOut));
     // -- comments list: Resolve, Reopen and Delete on the row, without opening the thread --
@@ -2069,7 +2069,8 @@ section('verdicts', 'hitl verdicts: approve, revise, withdraw', async () => {
     check('a settled item drops out of the list and the next one moves up',
       before.includes(plan.approve) && before.includes(plan.revise) && !after.includes(plan.approve) && !after.includes(plan.revise) &&
       after.length === before.length - 2, `${before.join()} -> ${after.join()}`);
-    await page.check('#show-settled');
+    await page.check('#show-settled');   // (the list from the server again: its rows once in)
+    await page.waitForSelector(`.hitl-row[data-id="${plan.approve}"]`, { timeout: 5000 }).catch(() => {});
     const badges = await page.evaluate(([a, r]) => [a, r].map((id) => {
       const row = document.querySelector(`.hitl-row[data-id="${id}"]`);
       return row ? (row.querySelector('.chip.verdict') || {}).textContent : null;
@@ -2079,6 +2080,7 @@ section('verdicts', 'hitl verdicts: approve, revise, withdraw', async () => {
     await page.click('#detail .verdict-box button[aria-label="Withdraw the verdict on this item"]');
     await page.waitForSelector('#detail .verdict-box button.approve');
     await page.uncheck('#show-settled');
+    await page.waitForFunction((id) => !document.querySelector(`.hitl-row[data-id="${id}"]`), plan.revise, { timeout: 5000 }).catch(() => {});
     const back = await rows();
     const left = JSON.parse(execFileSync(cli, ['--data', args.data, 'queue', 'list', args.project, '--json']).toString()).filter((q) => q.verdict);
     check('a withdrawn verdict puts the item back in the list and takes it out of the queue',
@@ -2122,7 +2124,6 @@ section('goals', 'angles and a plan node\'s goal data', async () => {
     post('Question as a contrast: set trained models against older programs', 2, 2, 'r2b');
     post('One-line question: one short sentence asks it', 2, 1, 'r2a');
     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-    await page.waitForFunction((u) => !!window.reviewDesk.S.angles[u], gunit);
     await page.fill('#filter', '');
     await page.dispatchEvent('#filter', 'input');
     const row = `.plan-row[data-id="${G.node}"]`;
@@ -3450,7 +3451,7 @@ section('markers', 'plan markers: unplanned paragraphs, Add, Remove and Create n
       await page.waitForSelector('#detail .place-notice', { timeout: 3000 }).catch(() => {});
       both.push(await page.evaluate((i) => ({ notice: (document.querySelector('#detail .place-notice') || {}).textContent,
         chip: (document.querySelector(`.plan-row[data-id="${i}"] .chip.warn`) || {}).textContent,
-        buttons: document.querySelectorAll('#detail button.remove-node, #detail button.add-node').length }), id));
+        buttons: document.querySelectorAll('#detail button.remove-node, #detail button.add-node').length, dbg: window.reviewDesk.detailState }), id));
     }
     rows = await paraRows();
     check('two nodes on one paragraph shows on both nodes, with no button; the paragraph left without a marker is unplanned again',
@@ -3578,13 +3579,15 @@ section('markers', 'plan markers: unplanned paragraphs, Add, Remove and Create n
       await page.waitForFunction(([id, t]) => { const n = window.reviewDesk.S.plan.nodes[id]; return n && n.goal && n.goal.goal && n.goal.goal.goal === t; },
         [gid, takeaway], { timeout: 15000 }).catch(() => {});
       const saved = fs.existsSync(goalFile) ? JSON.parse(fs.readFileSync(goalFile, 'utf8')) : null;
-      const enabled = await page.evaluate(() => !document.querySelector('#detail .goal-tab button.write-paragraph').disabled);
+      await page.waitForSelector('#detail .goal-tab button.write-paragraph:not([disabled])', { timeout: 5000 }).catch(() => {});
+      const enabled = await page.evaluate(() => { const b = document.querySelector('#detail .goal-tab button.write-paragraph'); return !b.disabled || b.title; });
       check('the goal goes into the node\'s goal data, made in format v1 (status goal-set); Write paragraph is enabled',
         !!saved && saved.version === 1 && saved.node === gid && JSON.stringify(saved.goal) ===
-          JSON.stringify({ goal: takeaway, goal_source: 'user', status: 'goal-set' }) && enabled,
+          JSON.stringify({ goal: takeaway, goal_source: 'user', status: 'goal-set' }) && enabled === true,
         JSON.stringify({ saved, enabled }));
+      // (the page's threads carry no messages: the stored thread, with them)
       const loopThread = (kind) => page.waitForFunction(([id, k]) => window.reviewDesk.S.threads.find((t) => t.loop === k && t.anchor.node === id),
-        [gid, kind], { timeout: 15000 }).then((h) => h.jsonValue());
+        [gid, kind], { timeout: 15000 }).then((h) => h.jsonValue()).then((t) => threadsListed().find((x) => x.id === t.id));
       await page.click('#detail .goal-tab button.ask-angles');
       const askT = await loopThread('angles');
       await page.waitForSelector(`#detail .thread[data-thread="${askT.id}"] .request-chip`, { timeout: 10000 }).catch(() => {});
@@ -3601,10 +3604,12 @@ section('markers', 'plan markers: unplanned paragraphs, Add, Remove and Create n
       for (let i = 0; i < 50 && !(fs.existsSync(goalFile) && JSON.parse(fs.readFileSync(goalFile, 'utf8')).goal.angle); i++) await page.waitForTimeout(100);
       const chosen = JSON.parse(fs.readFileSync(goalFile, 'utf8')).goal;
       const after2 = await page.evaluate((id) => window.reviewDesk.S.threads.filter((t) => t.anchor.node === id).length, gid);
-      const boxEmpty = (await page.inputValue('#detail form.node-comment textarea')) === '';
+      const boxEmpty = (await page.inputValue('#detail form.node-comment textarea')) === '' ||
+        await page.evaluate(() => ({ st: window.reviewDesk.detailState, draft: document.querySelector('#detail form.node-comment textarea').dataset.draft,
+          drafts: window.reviewDesk.S.threads.filter((t) => t.status === 'draft').map((t) => t.id), box: document.querySelector('#detail form.node-comment textarea').value }));
       check('an angle of one\'s own, written in the node\'s comment box and posted with Add as angle (no comment made), chosen, goes into the goal data (angle-chosen)',
         chosen.status === 'angle-chosen' && JSON.stringify(chosen.angle) === JSON.stringify({ chosen: 'user', text: own, chosen_by: args.user }) &&
-        after2 === before && boxEmpty, JSON.stringify({ chosen, before, after2, boxEmpty }));
+        after2 === before && boxEmpty === true, JSON.stringify({ chosen, before, after2, boxEmpty }));
       await page.click('#detail .goal-tab button.write-paragraph');
       const writeT = await loopThread('write');
       await page.waitForSelector(`#detail .thread[data-thread="${writeT.id}"] .request-chip`, { timeout: 10000 }).catch(() => {});
