@@ -674,6 +674,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.pdf_words(directory, manifest)
             if what == "comments":
                 return self.comments(project, directory, manifest, rest, user)
+            if get and what == "ui" and rest == ["grounding"]:   # a citation's card (panes.grounding_card)
+                return self.grounding_card(project, directory, manifest, query)
             if what == "ui" and rest:   # the comments pane as HTML (render.py), for htmx
                 return self.ui(project, directory, manifest, rest, query, user)
             if what == "angles":
@@ -697,10 +699,27 @@ class Handler(BaseHTTPRequestHandler):
         return {"bundle": manifest["bundle_id"], "repo": self.app.disk_status(project, manifest),
                 "compile": self.app.builds.status(project)}
 
+    # what only a citation's card reads: it comes with ui/grounding?id= when the card opens
+    CARD_FIELDS = ("claim", "quote", "explanation", "checked", "anchor", "claim_sha256", "paper_status",
+                   "stale_reason", "page", "assessed")
+
     def grounding_data(self, project, directory, manifest):
-        """The records; the not-yet-grounded citations come per open file / visible page (grounding_marks)."""
+        """The records with what the icons need; the not-yet-grounded citations come per open file /
+        visible page (grounding_marks), the card of a record when it opens (grounding_card)."""
         stamp, data = self.app.grounding(project, directory, manifest)
-        return dict(data, stamp=stamp, unchecked={})
+        cites = [{k: v for k, v in c.items() if k not in self.CARD_FIELDS} for c in data.get("citations") or []]
+        return dict(data, stamp=stamp, unchecked={}, citations=cites)
+
+    def grounding_card(self, project, directory, manifest, query):
+        """GET ui/grounding?id=<record id>: the card's body (claim, quote, explanation ...) as HTML;
+        ETag: the grounding stamp and the id."""
+        stamp, data = self.app.grounding(project, directory, manifest)
+        record_id = (query.get("id") or [""])[0]
+        record = next((c for c in data.get("citations") or [] if record_id and c.get("id") == record_id), None)
+        if record is None:
+            raise HttpError(404, "no grounding record " + record_id)
+        etag = '"gc-{}"'.format(hashlib.sha1("{}|{}".format(stamp, record_id).encode()).hexdigest()[:20])
+        return self.send_html(panes.grounding_card(record), etag=etag)
 
     def grounding_marks(self, project, directory, manifest, query):
         """The not-yet-grounded citations the overlay needs: ?file=<name> (the editor: the file on

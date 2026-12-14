@@ -660,6 +660,40 @@ def hitl_detail(hitl, item_id, ctx, threads, steps):
     return detail_stamp("hitl/" + item_id, "".join(out))
 
 
+# ---- a citation's card --------------------------------------------------------------------
+VERDICT_LABEL = {"grounded": "Grounded", "partial": "Partly grounded", "ungrounded": "Not grounded", "unavailable": "Unavailable"}
+
+
+def grounding_card(c):
+    """The body of a grounding record's popover (the head and the Redo button are the page's):
+    the stale note, claim, quote with its page, acceptance, explanation and date."""
+    out = []
+    if c.get("stale"):
+        reason = c.get("stale_reason")
+        out.append('<p class="gr-stale-note">{}</p>'.format(esc(
+            "Claim changed since the check" if not reason or reason == "claim changed since the check"
+            else reason[0].upper() + reason[1:])))
+    if c.get("claim"):
+        out.append("<p><b>Claim: </b>{}</p>".format(esc(c["claim"])))
+    if c.get("verdict") == "unavailable":
+        out.append('<p class="muted">{}</p>'.format(
+            "The downloaded PDF is not the cited work; place the right one in cited_papers/."
+            if c.get("paper_status") == "mismatch" else "No copy of the paper in cited_papers/."))
+    elif c.get("quote"):
+        out.append('<blockquote class="gr-quote">{}{}</blockquote>'.format(
+            esc(c["quote"]), ' <span class="muted">(p. {})</span>'.format(esc(c["page"])) if c.get("page") else ""))
+    acc = c.get("accepted")
+    if acc:
+        assessed = c.get("assessed")
+        judged = " (the check judged it {})".format(esc(VERDICT_LABEL.get(assessed, assessed).lower())) if assessed else ""
+        out.append('<p class="gr-accepted">Accepted as supported by {} on {}{}.</p>'.format(esc(acc.get("by")), esc(acc.get("date")), judged))
+    if c.get("explanation"):
+        out.append("<p>{}</p>".format(esc(c["explanation"])))
+    if c.get("checked"):
+        out.append('<p class="muted small">Checked {}</p>'.format(esc(c["checked"])))
+    return "".join(out)
+
+
 # ---- the plan sync icon -------------------------------------------------------------------
 def plan_sync(st, project=None):
     """Beside the build's info icon (plansync.status; none without a plan_sync config):

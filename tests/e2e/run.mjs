@@ -1516,6 +1516,7 @@ section('grounding', 'citation grounding icons, popovers, live updates and reque
       gi && gi.right && gi.above && gi.svg && gi.stale === 'false' && /grounded/.test(gi.label), JSON.stringify(gi));
     await page.hover(pdfIconSel(g.page, '[data-verdict="grounded"]'));
     await page.waitForSelector('#gr-pop:not([hidden])', { timeout: 3000 }).catch(() => {});
+    await page.waitForFunction(() => document.querySelector('#gr-pop .gr-card').children.length, null, { timeout: 3000 }).catch(() => {});
     const pop = await page.textContent('#gr-pop');
     check('grounding: hovering the icon opens a popover with the verdict, the claim, the quote with its page and the date',
       /^Grounded/.test(pop) && pop.includes('Claim:') && pop.includes(g.quote) && pop.includes(`(p. ${g.quotePage})`) && pop.includes('Checked '), pop.slice(0, 160));
@@ -1635,8 +1636,10 @@ section('grounding', 'citation grounding icons, popovers, live updates and reque
       const laterSel = '.CodeMirror .gr-mark[data-key="later99"][data-verdict="grounded"]';
       await page.waitForFunction((t) => { const { S } = window.reviewDesk; const e = S.docs.get(S.current); return e && e.doc.getValue() === t; },
         withAdded, { timeout: 15000 }).catch(() => {});
-      const laterPop = await page.waitForSelector(laterSel, { timeout: 15000 }).then((el) =>
+      let laterPop = await page.waitForSelector(laterSel, { timeout: 15000 }).then((el) =>
         el.evaluate((x) => { x.focus(); return document.getElementById('gr-pop').textContent; }), () => null);
+      await page.waitForFunction(() => document.getElementById('gr-pop').querySelector('.gr-card').children.length, null, { timeout: 5000 }).catch(() => {});
+      laterPop = await page.evaluate(() => document.getElementById('gr-pop').textContent);
       check('grounding: a citation added on disk after the build: its editor icon\'s popover says the PDF was built before it, not that it left the file',
         !!laterPop && laterPop.includes('Not in the current PDF: it was built before this citation was added. Rebuild to place it.') &&
         !laterPop.includes('no longer in the file'), JSON.stringify(laterPop && laterPop.slice(0, 200)));

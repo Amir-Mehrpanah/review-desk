@@ -601,6 +601,10 @@ class LiveGroundingTest(helpers.ServerMixin, unittest.TestCase):
         data = self.client.call("/api/p/demo/grounding")[1]
         self.assertEqual(data["stamp"], live1["grounding"])
         c = data["citations"][0]
+        for gone in ("claim", "quote", "explanation", "anchor", "checked"):
+            self.assertNotIn(gone, c)
+        card = self.client.call("/api/p/demo/ui/grounding?id=r1")[1]
+        self.assertIn(b"<b>Claim: </b>Second paragraph.", card)
         # the fixture's anchor holds no \cite of the key: no place (grounding.find_cite, rule c)
         self.assertEqual((c["file"], c["line"], c["verdict"], c["anchor_status"], c["stale"]),
                          ("sec/intro.tex", None, "grounded", "no cite in anchor", True))
@@ -633,8 +637,8 @@ class LiveGroundingTest(helpers.ServerMixin, unittest.TestCase):
         before = self.client.call("/api/p/demo/grounding")[1]
         self.assertEqual(before["citations"][0]["editor"]["rule"], "c")
         self.assertEqual(before["citations"][0]["editor"]["stale_reason"], "the citation is not in the file on disk")
-        self.assertEqual(before["citations"][0]["stale_reason"],
-                         "the citation is no longer in the file: neither in the build's source nor on disk")
+        self.assertIn(b"The citation is no longer in the file: neither in the build&#x27;s source nor on disk",
+                      self.client.call("/api/p/demo/ui/grounding?id=r1")[1])
         intro = os.path.join(self.project["latex_root"], "sec", "intro.tex")
         with open(intro, "w") as handle:
             handle.write(helpers.INTRO.replace("Second paragraph.", "Second paragraph~\\cite{k}."))
@@ -644,8 +648,8 @@ class LiveGroundingTest(helpers.ServerMixin, unittest.TestCase):
         self.assertEqual(data["stamp"], live["grounding"])
         c = data["citations"][0]
         self.assertEqual((c["rule"], c["line"]), ("c", None))   # the PDF's sources: no \cite of k
-        self.assertEqual(c["stale_reason"],   # placed on disk, not in the build's source: the PDF is older
-                         "Not in the current PDF: it was built before this citation was added. Rebuild to place it.")
+        self.assertIn(b"Not in the current PDF: it was built before this citation was added. Rebuild to place it.",
+                      self.client.call("/api/p/demo/ui/grounding?id=r1")[1])   # placed on disk, not in the build's source
         self.assertEqual(c["editor"], {"sha": live["files"]["sec/intro.tex"], "rule": "b", "line": 5,
                                        "from": len("Second paragraph~"), "ch": len("Second paragraph~\\cite{k}"),
                                        "key_index": 0, "claim_spans": [], "stale": True,
@@ -655,7 +659,12 @@ class LiveGroundingTest(helpers.ServerMixin, unittest.TestCase):
         c = self.client.call("/api/p/demo/grounding")[1]["citations"][0]
         self.assertEqual((c["editor"]["rule"], c["editor"]["line"], c["editor"]["ch"]), ("c", None, None))
         self.assertEqual(c["editor"]["stale_reason"], "the key is cited 2 times in the file on disk; the record cannot be placed")
-        self.assertEqual(c["stale_reason"], "the citation is not in the build's source")
+        self.assertNotIn("stale_reason", c)   # the card's, not the icon's
+        status, card, headers = self.client.call("/api/p/demo/ui/grounding?id=r1")
+        self.assertEqual(status, 200)
+        self.assertIn(b"The citation is not in the build", card)
+        self.assertEqual(self.client.call("/api/p/demo/ui/grounding?id=r1", headers={"If-None-Match": headers["ETag"]})[0], 304)
+        self.assertEqual(self.client.call("/api/p/demo/ui/grounding?id=nope")[0], 404)
 
     def test_redo_opens_one_claude_chat_on_the_exact_cite(self):
         """Redo check: a Claude chat anchored on exactly the record's \\cite in the file on

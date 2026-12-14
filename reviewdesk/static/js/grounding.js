@@ -71,6 +71,7 @@ export class Grounding {
     this.app = app;
     this.delay = app.delay || DELAY;
     this.cites = [];
+    this.cards = new Map();   // {record id: the card's HTML} of this stamp
     this.unchecked = { pdf: [], editor: [] };   // fetched per open file / rendered page (grounding/marks)
     this.gotFiles = new Set(); this.gotPages = new Set(); this.asked = new Set();
     this.marks = new WeakMap(); // per CodeMirror doc, its icons: [{item, shows, bm (bookmark), cite, claims (text marks), ...}]
@@ -106,7 +107,7 @@ export class Grounding {
     if (seq !== this.seq) return;           // a later load is on its way
     this.stamp = data && data.stamp;
     this.cites = (data && data.citations) || [];
-    this.gotFiles.clear(); this.gotPages.clear(); this.asked.clear();
+    this.gotFiles.clear(); this.gotPages.clear(); this.asked.clear(); this.cards.clear();
     this.titles = (data && data.titles) || {};   // {key: title} of the .bib files (grounding.bib_titles)
     this.draw();
   }
@@ -241,22 +242,31 @@ export class Grounding {
       this.askButton(c)].filter(Boolean);
   }
 
+  // The card of a record: the head and the Redo button are drawn at once, the rest (claim, quote,
+  // explanation ...) is the server's fragment ui/grounding?id=, fetched when the card opens (kept per stamp).
   recordBody(c) {
     const v = VERDICT[c.verdict] || VERDICT.unavailable;
-    const quote = c.quote ? h('blockquote', { class: 'gr-quote' }, c.quote, c.page ? h('span', { class: 'muted' }, ` (p. ${c.page})`) : null) : null;
+    const detail = h('div', { class: 'gr-card' });
+    const known = c.id && this.cards.get(c.id);
+    if (known !== undefined) detail.innerHTML = known;
+    else if (c.id) this.fetchCard(c, detail);
     return [
       h('div', { class: 'gr-head' }, h('span', { class: `gr-badge gr-${c.verdict}${c.stale ? ' gr-stale' : ''}` }, v.label), ' ',
         this.paper(c)),
-      c.stale ? h('p', { class: 'gr-stale-note' }, c.stale_reason === 'claim changed since the check' || !c.stale_reason
-        ? 'Claim changed since the check' : c.stale_reason[0].toUpperCase() + c.stale_reason.slice(1)) : null,
-      c.claim ? h('p', {}, h('b', {}, 'Claim: '), c.claim) : null,
-      c.verdict === 'unavailable' ? h('p', { class: 'muted' }, c.paper_status === 'mismatch'
-        ? 'The downloaded PDF is not the cited work; place the right one in cited_papers/.' : 'No copy of the paper in cited_papers/.') : quote,
-      c.accepted ? h('p', { class: 'gr-accepted' }, `Accepted as supported by ${c.accepted.by} on ${c.accepted.date}` +
-        (c.assessed ? ` (the check judged it ${VERDICT[c.assessed] ? VERDICT[c.assessed].label.toLowerCase() : c.assessed})` : '') + '.') : null,
-      c.explanation ? h('p', {}, c.explanation) : null,
-      c.checked ? h('p', { class: 'muted small' }, `Checked ${c.checked}`) : null,
-      this.redoButton(c)].filter(Boolean);
+      detail,
+      this.redoButton(c)];
+  }
+
+  async fetchCard(c, detail) {
+    const seq = this.seq;
+    let html = null;
+    try {
+      const r = await fetch(`/api/p/${this.app.S.project}/ui/grounding?id=${encodeURIComponent(c.id)}`, { credentials: 'same-origin' });
+      if (r.ok) html = await r.text();
+    } catch (e) { /* the card stays without its text */ }
+    if (html === null || seq !== this.seq) return;
+    this.cards.set(c.id, html);
+    detail.innerHTML = html;
   }
 
   // An open Claude chat asked about `c` (a record: its id; an unchecked item: its ident)
