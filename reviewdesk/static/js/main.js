@@ -7,6 +7,7 @@ import { CiteHover } from './citehover.js';
 import { SyncIndex, LabelIndex } from './sync.js';
 import { PdfView } from './pdfview.js';
 import { Layout } from './layout.js';
+import { viewGet, viewSet, viewToggle, toggleOf, useProject, flushView, placeToServer, placeFromServer } from './viewstate.js';   // the viewer's state, kept by the server
 import { h, setText, setHidden, setAttr } from './dom.js';
 import { hitlPane } from './hitlpane.js';
 import { DiffDesk } from './diff.js';         // diff gutter
@@ -211,18 +212,22 @@ function makeEditor() {
     keepTop();
   }).observe(wrap);
   // Ctrl+wheel over the editor sets its text size (the CSS variable --rd-editor-font), not
-  // the page's zoom; kept per viewer in localStorage. cm.refresh() remeasures the lines, so
+  // the page's zoom; kept per viewer by the server (viewstate.js). cm.refresh() remeasures the lines, so
   // marks, icons, gutters and popovers follow the new size.
   let fontPx = EDITOR_FONT.def;
+  // the variable is on #editor, where the server renders it (viewhtml.py), and reaches .CodeMirror by inheritance
+  const fontBox = wrap.parentElement;
   const setFont = (px) => {
-    if (wrap.clientWidth) place = topPlace();
-    keepTop(() => wrap.style.setProperty('--rd-editor-font', px + 'px'));
+    if (fontBox.style.getPropertyValue('--rd-editor-font') !== px + 'px') {
+      if (wrap.clientWidth) place = topPlace();
+      keepTop(() => fontBox.style.setProperty('--rd-editor-font', px + 'px'));
+    }
     fontPx = px;
   };
-  try { fontPx = Number(localStorage.getItem('rd-editor-font')) || EDITOR_FONT.def; } catch (e) { /* private mode */ }
+  fontPx = Number(viewGet('editorFont')) || EDITOR_FONT.def;
   const saved = Math.min(EDITOR_FONT.max, Math.max(EDITOR_FONT.min, fontPx));
   fontPx = EDITOR_FONT.def;
-  if (saved !== EDITOR_FONT.def) setFont(saved);
+  if (saved !== EDITOR_FONT.def) setFont(saved);   // already so in the page: no write
   // capture phase on the wrapper: CodeMirror's own wheel handler (on its scroller, inside)
   // never sees a Ctrl+wheel, so the text does not scroll while it grows
   wrap.addEventListener('wheel', (ev) => {
@@ -232,7 +237,7 @@ function makeEditor() {
     const next = Math.min(EDITOR_FONT.max, Math.max(EDITOR_FONT.min, fontPx + (ev.deltaY < 0 ? EDITOR_FONT.step : -EDITOR_FONT.step)));
     if (next === fontPx) return;
     setFont(next);
-    try { localStorage.setItem('rd-editor-font', String(fontPx)); } catch (e) { /* private mode */ }
+    viewSet({ editorFont: fontPx });
   }, { passive: false, capture: true });
   cm.addKeyMap(findBar(cm));   // search box: Ctrl+F, Enter next, Shift+Enter previous, Esc closes
   cm.on('change', () => {
@@ -1266,7 +1271,7 @@ async function act(path, body) {
 }
 
 // The unsent text of a thread's reply box, by thread id: shown again when the thread is
-// opened again, kept per project in localStorage across a reload; gone once the reply is
+// opened again, kept per project by the server across a reload; gone once the reply is
 // sent or the thread resolved.
 let replyDrafts = null;   // {project, texts: {threadId: text}}
 function replyStore() {
@@ -1322,8 +1327,8 @@ async function loadProject(id) {
   const loading = say('Loading…');   // cleared at the end unless the reviewer was told something meanwhile (a save)
   await Promise.all([fetchBundle(id), loadSettings(id), reloadLists(['plan-list', 'hitl-list'])]);
   await refreshReview(true, true, false);   // (the detail: shown by putPlace)
-  let saved = null;
-  try { saved = JSON.parse(localStorage.getItem('rd-place-' + id) || 'null'); } catch (e) { /* private mode */ }
+  const state = await useProject(id, (p) => api(`/api/p/${encodeURIComponent(p)}/ui/state`));
+  let saved = state.place || state.sideTab ? placeFromServer(state.place, state.sideTab) : null;
   // what the URL names (?thread=, ?node=, ?item=: rendered in the page by the server) is the one selected
   const named = urlPick;
   urlPick = null;   // the page's first project only
@@ -1406,7 +1411,7 @@ async function fetchBundle(id) {
 
 // ---- the reader's place ------------------------------------------------------------
 // Open file, cursor and scroll, selection, tabs, list scroll and PDF place: kept
-// across a Compile reload (reloadBundle) and, per project in localStorage, across
+// across a Compile reload (reloadBundle) and, per project by the server, across
 // a page reload (loadProject).
 let placing = false, placed = false, placeTimer = 0;
 
@@ -1446,7 +1451,8 @@ async function putPlace(p) {
 function storePlace() {
   clearTimeout(placeTimer); placeTimer = 0;
   if (!S.project || !placed || placing || B.reloading) return;
-  try { localStorage.setItem('rd-place-' + S.project, JSON.stringify(takePlace())); } catch (e) { /* private mode */ }
+  const p = takePlace();
+  viewSet({ place: placeToServer(p), sideTab: p.sideTab || null });
 }
 
 function keepPlace() { if (!placeTimer) placeTimer = setTimeout(storePlace, 400); }
@@ -1545,8 +1551,7 @@ function secondsSince(build) { return Math.round(build.elapsed + (performance.no
 
 // compile level (bundle.LEVELS): per viewer, default normal
 function compileLevel() {
-  let v = null;
-  try { v = localStorage.getItem('rd-compile-level'); } catch (e) { /* private mode */ }
+  const v = viewGet('compileLevel');
   const opt = v && [...$('compile-level').options].find((o) => o.value === v && !o.hidden && !o.disabled);
   return opt ? v : 'normal';
 }
@@ -1800,8 +1805,8 @@ function drawSettings() {
   $('engine-label').hidden = !S.engine;
   $('engine').replaceChildren(...S.engines.map((e) => h('option', { value: e }, ENGINE_NAMES[e] || e)));
   $('engine').value = S.engine || '';
-  for (const o of $('compile-level').options) o.hidden = o.value !== 'normal' && S.engine !== 'lualatex';
-  $('compile-level').value = compileLevel();
+  for (const o of $('compile-level').options) setHidden(o, o.value !== 'normal' && S.engine !== 'lualatex');
+  if ($('compile-level').value !== compileLevel()) $('compile-level').value = compileLevel();
   setText($('user-name'), S.user ? S.user.name : '');
 }
 
@@ -2093,18 +2098,18 @@ function wire() {
   });
   $('open-only').addEventListener('change', () => { drawCommentMarks(); updatePins(); reloadComments().catch(() => {}); });
   // the Comments toggle: comment marks in the editor and pins in the PDF (a new comment's pin stays)
-  try { S.commentsHidden = localStorage.getItem('rd-comments') === 'off'; } catch (e) { /* storage blocked: shown */ }
-  $('comments-toggle').setAttribute('aria-pressed', String(!S.commentsHidden));
+  S.commentsHidden = !toggleOf('comments', true);
+  setAttr($('comments-toggle'), 'aria-pressed', String(!S.commentsHidden));
   $('comments-toggle').addEventListener('click', () => {
     S.commentsHidden = !S.commentsHidden;
-    try { localStorage.setItem('rd-comments', S.commentsHidden ? 'off' : 'on'); } catch (e) { /* private mode */ }
-    $('comments-toggle').setAttribute('aria-pressed', String(!S.commentsHidden));
+    viewToggle('comments', !S.commentsHidden);
+    setAttr($('comments-toggle'), 'aria-pressed', String(!S.commentsHidden));
     drawCommentMarks(); updatePins();
   });
   $('show-settled').addEventListener('change', () => refreshPane('hitl-list'));
   $('project').addEventListener('change', () => {
     if (dirtyFiles().length && !confirm('There are unsaved edits. Switch project anyway?')) { $('project').value = S.project; return; }
-    try { localStorage.setItem('rd-project', $('project').value); } catch (e) { /* private mode */ }
+    viewSet({ project: $('project').value });
     loadProject($('project').value).catch((e) => say(e.message, true));
   });
   $('compile').addEventListener('click', () => {
@@ -2114,9 +2119,9 @@ function wire() {
   try {   // compile level, per viewer; the old Fast compile checkbox's key has no level now
     localStorage.removeItem('rd-fast-compile');
   } catch (e) { /* private mode */ }
-  $('compile-level').value = compileLevel();
+  if ($('compile-level').value !== compileLevel()) $('compile-level').value = compileLevel();
   $('compile-level').addEventListener('change', () => {
-    try { localStorage.setItem('rd-compile-level', $('compile-level').value); } catch (e) { /* private mode */ }
+    viewSet({ compileLevel: $('compile-level').value });
   });
   $('build-close').addEventListener('click', () => $('build-dialog').close());
   // selection comment: the Comment buttons are gone; selecting text shows an icon (selcomment.js)
@@ -2128,7 +2133,7 @@ function wire() {
   $('list').addEventListener('scroll', keepPlace, { passive: true });
   cm.on('cursorActivity', keepPlace);
   cm.on('scroll', keepPlace);
-  window.addEventListener('pagehide', storePlace);
+  window.addEventListener('pagehide', () => { storePlace(); flushView(true); });
   window.addEventListener('beforeunload', (ev) => { if (dirtyFiles().length) { ev.preventDefault(); ev.returnValue = ''; } });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && S.project) refreshReview().catch(() => {}); });
   wireComments();
@@ -2178,10 +2183,10 @@ async function start() {
   $('project').replaceChildren(...projects.map((p) => h('option', { value: p.id }, p.title)));
   if (!projects.length) { say('No project is published yet. Run: review-desk publish PROJECT', true); return; }
   let wanted = new URLSearchParams(location.search).get('project');
-  try { wanted = wanted || localStorage.getItem('rd-project'); } catch (e) { /* private mode */ }
+  wanted = wanted || viewGet('project');
   const id = projects.some((p) => p.id === wanted) ? wanted : projects[0].id;
   $('project').value = id;
-  try { localStorage.setItem('rd-project', id); } catch (e) { /* private mode */ }
+  viewSet({ project: id });
   await loadProject(id);
 }
 

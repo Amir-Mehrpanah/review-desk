@@ -12,7 +12,9 @@ const LABELS = { files: 'file explorer', plan: 'plan tree', editor: 'source edit
                  side: 'comments and items to decide' };
 const DEFAULT_VISIBLE = ['plan', 'editor', 'pdf', 'side'];
 const DEFAULT_WEIGHTS = { files: 0.7, plan: 1.1, editor: 1.6, pdf: 1.7, side: 1.1 };
-const KEY = 'rd-layout';
+import { viewGet, viewSet } from './viewstate.js';
+import { setHidden, setAttr } from './dom.js';
+
 const MIN = 140;        // px: the narrowest a pane gets by dragging
 const STEP = 24;        // px per arrow key on a divider (Shift: four times)
 
@@ -22,6 +24,7 @@ export class Layout {
     this.root = root;
     this.hooks = hooks || {};
     this.panes = {};
+    this.wired = new WeakSet();   // the dividers with their listeners
     for (const id of PANES) this.panes[id] = root.querySelector(`.pane[data-pane="${id}"]`);
     this.visible = new Set(DEFAULT_VISIBLE);
     this.weights = { ...DEFAULT_WEIGHTS };
@@ -59,39 +62,55 @@ export class Layout {
     for (const id of PANES) {
       const el = this.panes[id];
       if (!el) continue;
-      el.hidden = !this.visible.has(id);
-      el.style.setProperty('--grow', String(this.weights[id]));
+      setHidden(el, !this.visible.has(id));
+      this.grow(id);
     }
     for (const b of document.querySelectorAll('.pane-toggle')) {
-      b.setAttribute('aria-pressed', String(this.visible.has(b.dataset.pane)));
+      setAttr(b, 'aria-pressed', String(this.visible.has(b.dataset.pane)));
     }
     const empty = this.root.querySelector('#no-panes');
-    if (empty) empty.hidden = this.visible.size > 0;
+    if (empty) setHidden(empty, this.visible.size > 0);
     this.drawDividers();
     const shown = PANES.filter((p) => this.visible.has(p) && !before.has(p));
     if (this.ready && this.hooks.change) this.hooks.change({ shown });
   }
 
+  // the server renders the weights in the page: nothing is written when the pane has its weight
+  grow(id) {
+    const w = String(this.weights[id]);
+    if (this.panes[id].style.getPropertyValue('--grow') !== w) this.panes[id].style.setProperty('--grow', w);
+  }
+
   width(id) { return this.panes[id].getBoundingClientRect().width; }
 
+  // The server renders the dividers of the layout it renders (viewhtml.py): when they are the ones
+  // to draw they stay, only wired; otherwise they are made again.
   drawDividers() {
-    for (const old of this.root.querySelectorAll(':scope > .vsplit')) old.remove();
     const shown = PANES.filter((p) => this.visible.has(p) && this.panes[p]);
+    const old = [...this.root.querySelectorAll(':scope > .vsplit')];
+    const same = old.length === shown.length - 1 && old.every((bar, i) => bar.dataset.left === shown[i] && bar.dataset.right === shown[i + 1]
+      && bar.nextElementSibling === this.panes[shown[i + 1]]);
+    if (!same) for (const bar of old) bar.remove();
     for (let i = 1; i < shown.length; i++) {
       const a = shown[i - 1], b = shown[i];
-      const bar = document.createElement('div');
-      bar.className = 'vsplit';
-      bar.tabIndex = 0;
-      bar.setAttribute('role', 'separator');
-      bar.setAttribute('aria-orientation', 'vertical');
-      bar.setAttribute('aria-label', `Resize the ${LABELS[a]} and the ${LABELS[b]}`);
-      bar.setAttribute('aria-valuemin', '0');
-      bar.setAttribute('aria-valuemax', '100');
-      bar.title = 'Drag to resize, or focus and use the arrow keys';
-      bar.dataset.left = a;
-      bar.dataset.right = b;
+      let bar = same ? old[i - 1] : null;
+      if (!bar) {
+        bar = document.createElement('div');
+        bar.className = 'vsplit';
+        bar.tabIndex = 0;
+        bar.setAttribute('role', 'separator');
+        bar.setAttribute('aria-orientation', 'vertical');
+        bar.setAttribute('aria-label', `Resize the ${LABELS[a]} and the ${LABELS[b]}`);
+        bar.setAttribute('aria-valuemin', '0');
+        bar.setAttribute('aria-valuemax', '100');
+        bar.title = 'Drag to resize, or focus and use the arrow keys';
+        bar.dataset.left = a;
+        bar.dataset.right = b;
+        this.panes[b].before(bar);
+      }
       this.value(bar);
-      this.panes[b].before(bar);
+      if (this.wired.has(bar)) continue;
+      this.wired.add(bar);
       bar.addEventListener('pointerdown', (ev) => this.drag(ev, bar));
       bar.addEventListener('keydown', (ev) => {
         if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
@@ -106,7 +125,7 @@ export class Layout {
 
   value(bar) {
     const a = this.weights[bar.dataset.left], b = this.weights[bar.dataset.right];
-    bar.setAttribute('aria-valuenow', String(Math.round(100 * a / (a + b))));
+    setAttr(bar, 'aria-valuenow', String(Math.round(100 * a / (a + b))));
   }
 
   // Move the border between panes a and b by dx pixels from widths wa and wb;
@@ -118,8 +137,7 @@ export class Layout {
     const sum = this.weights[a] + this.weights[b];
     this.weights[a] = sum * na / total;
     this.weights[b] = sum - this.weights[a];
-    this.panes[a].style.setProperty('--grow', String(this.weights[a]));
-    this.panes[b].style.setProperty('--grow', String(this.weights[b]));
+    this.grow(a); this.grow(b);
     for (const bar of this.root.querySelectorAll(':scope > .vsplit')) this.value(bar);
   }
 
@@ -145,15 +163,12 @@ export class Layout {
   }
 
   save() {
-    try {
-      localStorage.setItem(KEY, JSON.stringify({ v: 1, visible: [...this.visible], weights: this.weights }));
-    } catch (e) { /* storage blocked: the layout lasts for this page only */ }
+    viewSet({ layout: { visible: [...this.visible], weights: this.weights } });
   }
 
   load() {
-    let data = null;
-    try { data = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) { return; }
-    if (!data || data.v !== 1) return;
+    const data = viewGet('layout');
+    if (!data) return;
     if (Array.isArray(data.visible)) this.visible = new Set(PANES.filter((p) => data.visible.includes(p)));
     for (const p of PANES) {
       const w = Number(data.weights && data.weights[p]);

@@ -33,7 +33,7 @@ from . import synctex as synctex_mod   # the SyncTeX lookups the page asks for
 from . import agent as agent_mod   # the Goal tab's requests name the desk's command
 from . import render, assets as assets_mod   # the comments pane rendered here (htmx); the page's bundled assets
 from . import panes   # the plan tree, plan node detail, items to decide and plan sync icon rendered here (htmx)
-from . import viewstate   # the viewer's layout and place, kept per user
+from . import viewstate, viewhtml   # the viewer's layout and place, kept per user
 
 # The Goal tab's requests to Claude (a Claude chat on the plan node, store.ask_loop): fixed texts
 ANGLES_REQUEST = """Propose angles for plan node {node}; do not write the paragraph, and change no source file. Its goal \
@@ -938,7 +938,8 @@ class Handler(BaseHTTPRequestHandler):
                 "plan": json.loads(self.app.plan_light(project, directory, manifest)),
                 "settings": self.engine_info(project),   # the engine only (the compile levels); the model and its list come when the gear opens or the ask button shows
                 "plancheck": self.plan_check_data(project, directory, manifest, []),
-                "grounding": self.grounding_data(project, directory, manifest)}
+                "grounding": self.grounding_data(project, directory, manifest),
+                "view": viewstate.read(self.app.data_dir, project, user.name)}   # the user's layout and place (viewstate.py)
         text = json.dumps(boot, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
         return '<script type="application/json" id="boot">' + text + "</script>"
 
@@ -1024,6 +1025,8 @@ class Handler(BaseHTTPRequestHandler):
                      "ui:pick": render.esc(":".join(pick) if pick else ""), "ui:poll": str(poll)})
         for key, value in fill.items():
             page = page.replace("<!--{}-->".format(key), value)
+        if user and project:
+            page = viewhtml.apply(page, viewstate.read(self.app.data_dir, project, user.name))   # the layout, as the page was left
         etag = '"{}"'.format(repo.blob_sha(page.encode("utf-8"))[:20])
         return self.send_html(page, etag=etag, extra={"Cache-Control": "private, no-cache"})
 

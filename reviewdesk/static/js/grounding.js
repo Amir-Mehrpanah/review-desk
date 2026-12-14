@@ -35,9 +35,9 @@
 // checked one, "Suggest citations" for a placeholder; while such a request is pending
 // the button opens that thread. A toolbar toggle hides the icons; the choice is kept per
 // browser (`rd-grounding`).
-import { h } from './dom.js';
+import { h, setAttr } from './dom.js';
+import { toggleOf, viewToggle } from './viewstate.js';
 
-const KEY = 'rd-grounding';
 const DELAY = 1000;    // ms the pointer stays on an icon before its popover opens
 const SIZE = 9;        // icon size in PDF points (at least 12 px)
 const VERDICT = {
@@ -79,10 +79,10 @@ export class Grounding {
     this.asks = new WeakMap();    // per doc: {timer, version (its edits so far), touched (the line handles edited)}
     this.pageSeq = new Map();   // per page, the latest drawPage (it awaits the page's links)
     this.on = true;
-    try { this.on = localStorage.getItem(KEY) !== 'off'; } catch (e) { /* storage blocked: shown */ }
+    this.on = toggleOf('grounding', true);
     this.button = document.getElementById('grounding-toggle');
     if (this.button) {
-      this.button.setAttribute('aria-pressed', String(this.on));
+      setAttr(this.button, 'aria-pressed', String(this.on));
       this.button.addEventListener('click', () => this.toggle());
     }
     this.pop = h('div', { id: 'gr-pop', class: 'gr-pop', role: 'dialog', 'aria-label': 'Citation grounding', hidden: true });
@@ -113,8 +113,8 @@ export class Grounding {
 
   toggle() {
     this.on = !this.on;
-    try { localStorage.setItem(KEY, this.on ? 'on' : 'off'); } catch (e) { /* private mode */ }
-    if (this.button) this.button.setAttribute('aria-pressed', String(this.on));
+    viewToggle('grounding', this.on);
+    if (this.button) setAttr(this.button, 'aria-pressed', String(this.on));
     this.hidePop();
     this.draw();
   }

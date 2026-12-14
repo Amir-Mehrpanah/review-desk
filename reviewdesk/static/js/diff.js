@@ -29,7 +29,8 @@
 // Show (the settings' toggles, each remembered per viewer in localStorage): "Diff bars" shows
 // or hides the gutter marks and the PDF change bars; "Diff underline" the changed words in
 // both panes (js/diffwords.js). Each alone, both or none.
-import { h } from './dom.js';
+import { h, setAttr } from './dom.js';
+import { toggleOf, viewToggle } from './viewstate.js';
 import { EditorWords, PdfWords } from './diffwords.js';
 
 export const GUTTER = 'rd-diff';
@@ -362,15 +363,15 @@ export class DiffDesk {
     this.pdfWords = new PdfWords(app.pdf, (item, el, byKey) => this.bars.toggle(item, el, byKey));
     this.results = [];
     this.show = { bars: true, underline: false };
-    for (const [what, id, key] of [['bars', 'diff-bars', 'rd-diff-bars'], ['underline', 'diff-underline', 'rd-diff-underline']]) {
-      try { const v = localStorage.getItem(key); if (v) this.show[what] = v === 'on'; } catch (e) { /* storage blocked: the default */ }
+    for (const [what, id, key] of [['bars', 'diff-bars', 'diffBars'], ['underline', 'diff-underline', 'diffUnderline']]) {
+      this.show[what] = toggleOf(key, this.show[what]);
       const button = document.getElementById(id);
       if (!button) continue;
-      button.setAttribute('aria-pressed', String(this.show[what]));
+      setAttr(button, 'aria-pressed', String(this.show[what]));
       button.addEventListener('click', () => {
         this.show[what] = !this.show[what];
-        try { localStorage.setItem(key, this.show[what] ? 'on' : 'off'); } catch (e) { /* private mode */ }
-        button.setAttribute('aria-pressed', String(this.show[what]));
+        viewToggle(key, this.show[what]);
+        setAttr(button, 'aria-pressed', String(this.show[what]));
         this.draw();
       });
     }

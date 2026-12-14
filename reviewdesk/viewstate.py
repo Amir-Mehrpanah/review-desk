@@ -15,6 +15,7 @@ PROJECT_KEYS = ("layout", "place", "sideTab", "toggles", "compileLevel")
 GLOBAL_KEYS = ("theme", "editorFont", "project")
 TOGGLES = ("comments", "diffBars", "diffUnderline", "statusMarks", "grounding")
 PLACE_STR = ("file",)
+PDF_NUM = ("page", "scale", "top", "offset", "zoom", "left")
 PLACE_ANY = ("cursor", "scroll", "sel", "listScroll")
 
 
@@ -84,7 +85,11 @@ def check(key, value):
                 out[k] = _plain(x, "place." + k)
             elif k == "pdf":
                 p = _dict(x, "place.pdf")
-                out[k] = {n: _num(p[n], "place.pdf." + n) for n in ("page", "scale", "top") if n in p}
+                out[k] = {n: _num(p[n], "place.pdf." + n) for n in PDF_NUM if n in p}
+                if "fitWidth" in p:
+                    if not isinstance(p["fitWidth"], bool):
+                        raise ViewError("place.pdf.fitWidth must be true or false")
+                    out[k]["fitWidth"] = p["fitWidth"]
             else:
                 raise ViewError("unknown place key: " + k[:40])
         return out

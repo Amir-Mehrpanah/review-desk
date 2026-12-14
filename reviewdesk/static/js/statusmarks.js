@@ -22,10 +22,10 @@
 // and the detail panel's status chip open the same menu (main.js openStatusMenu). The pick
 // is posted by htmx (ui/status: the server runs the plans tool), whose answer swaps in the
 // plan tree and the detail; the page then rereads the plan for these marks.
-import { h } from './dom.js';
+import { h, setAttr } from './dom.js';
+import { toggleOf, viewToggle } from './viewstate.js';
 
 export const GUTTER = 'rd-status';
-const KEY = 'rd-status-marks';
 const SIZE = 11;     // icon size in PDF points (at least 12 px)
 const GAP = 11;      // points between the page's leftmost text and the icon's right edge
 
@@ -40,7 +40,7 @@ export class StatusMarks {
     this.marks = [];
     this.key = null;
     this.on = true;
-    try { this.on = localStorage.getItem(KEY) !== 'off'; } catch (e) { /* storage blocked: shown */ }
+    this.on = toggleOf('statusMarks', true);
     this.button = document.getElementById('status-marks');
     if (this.button) this.button.addEventListener('click', () => this.toggle());
     const cm = app.cm;
@@ -79,12 +79,12 @@ export class StatusMarks {
 
   showButton() {
     if (!this.button) return;
-    this.button.setAttribute('aria-pressed', String(this.on));
+    setAttr(this.button, 'aria-pressed', String(this.on));
   }
 
   toggle() {
     this.on = !this.on;
-    try { localStorage.setItem(KEY, this.on ? 'on' : 'off'); } catch (e) { /* private mode */ }
+    viewToggle('statusMarks', this.on);
     this.showButton();
     this.setGutter();
     this.draw();

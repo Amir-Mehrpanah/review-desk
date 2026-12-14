@@ -13,10 +13,12 @@
     try { if (value == null) localStorage.removeItem(key); else localStorage.setItem(key, value); } catch (e) { /* private mode */ }
   }
 
-  function current() { var t = load(THEME_KEY); return t === 'light' || t === 'dark' ? t : 'system'; }
+  function current() {
+    if (root.hasAttribute('data-view')) return root.getAttribute('data-theme') || 'system';   // the server rendered the theme
+    var t = load(THEME_KEY); return t === 'light' || t === 'dark' ? t : 'system'; }
   function applyTheme(theme) {
-    if (theme === 'light' || theme === 'dark') root.setAttribute('data-theme', theme);
-    else root.removeAttribute('data-theme');
+    if (theme === 'light' || theme === 'dark') { if (root.getAttribute('data-theme') !== theme) root.setAttribute('data-theme', theme); }
+    else if (root.hasAttribute('data-theme')) root.removeAttribute('data-theme');
   }
   function applyDim(on) {
     if (on) root.setAttribute('data-pdf-dim', ''); else root.removeAttribute('data-pdf-dim');
@@ -29,10 +31,11 @@
   function wire() {
     var choice = document.getElementById('theme');   // the settings panel's Theme select
     if (choice) {
-      choice.value = theme;
+      if (choice.value !== theme) choice.value = theme;
       choice.addEventListener('change', function () {
         theme = ORDER.indexOf(choice.value) >= 0 ? choice.value : 'system';
         store(THEME_KEY, theme === 'system' ? null : theme);
+        if (window.rdView) window.rdView.set({ theme: theme === 'system' ? null : theme });
         applyTheme(theme);
       });
     }
