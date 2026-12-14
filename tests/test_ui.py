@@ -6,7 +6,9 @@ import os
 import re
 import tempfile
 import unittest
+import urllib.error
 import urllib.parse
+import urllib.request
 from unittest import mock
 
 from reviewdesk import assets, server, store
@@ -113,6 +115,13 @@ class UiTest(unittest.TestCase):
         self.assertCountEqual(re.findall(r'data-id="(c-[^"]+)"', html), [second, first])   # (newest first: test_render)
         self.assertNotIn("threads-json", html)
         self.assertEqual({t["id"] for t in ann.call("/api/p/demo/ui/marks?id=" + first)[1]["threads"]}, {first})
+        both = ann.call("/api/p/demo/ui/marks?id={}&id={}".format(first, second))   # (parts combine: one request)
+        self.assertEqual({t["id"] for t in both[1]["threads"]}, {first, second})
+        request = urllib.request.Request(ann.base + "/api/p/demo/ui/marks?id={}&id={}".format(first, second),
+                                         headers={"If-None-Match": both[2]["ETag"], "Cookie": ann.cookie})
+        with self.assertRaises(urllib.error.HTTPError) as cached:   # (urllib raises on 304)
+            urllib.request.urlopen(request)
+        self.assertEqual(cached.exception.code, 304)
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertEqual(ann.call("/api/p/demo/ui/comments?open=1", headers={"If-None-Match": headers["ETag"]})[0], 304)
         self.assertEqual(re.findall(r'data-id="(c-[^"]+)"', ann.html("/api/p/demo/ui/comments?open=1&q=THOUGHT")[1]), [second])

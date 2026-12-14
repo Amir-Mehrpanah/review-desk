@@ -1127,29 +1127,36 @@ const reloadComments = () => reloadLists(['comments-list']);
 const markSrc = { file: new Map(), page: new Map(), id: new Map() };
 const markAsked = new Set();
 let markPages = new Set(), markTimer = 0, markGen = 0;
-const markQuery = (kind, key) => `marks?${kind}=${encodeURIComponent(key)}&resolved=1`;
 function unionMarks() {
   const all = new Map();
   for (const src of Object.values(markSrc)) for (const list of src.values()) for (const t of list) all.set(t.id, t);
   return [...all.values()];
 }
-// fetch the marks of kind 'file' (key: the path), 'pages' (key: "1,2") or 'id'; true when they changed S.threads
-async function fetchMarks(kind, key) {
-  const id = kind + key, gen = markGen;
-  if (markAsked.has(id) || !S.project) return false;
-  markAsked.add(id);
+// fetch parts [[kind, key]...] in ONE request: kind 'file' (key: the path), 'pages' (key: "1,2") or 'id';
+// the threads come as one union and are sorted back to the parts. True when they changed S.threads
+async function fetchMarks(kind, key) { return fetchParts([[kind, key]]); }
+async function fetchParts(parts) {
+  const gen = markGen;
+  parts = parts.filter(([kind, key]) => !markAsked.has(kind + key));
+  if (!parts.length || !S.project) return false;
+  for (const [kind, key] of parts) markAsked.add(kind + key);
+  const q = parts.map(([kind, key]) => `${kind}=${encodeURIComponent(key)}`).join('&');
   let out = null;
-  try { out = await api(ui(markQuery(kind, key))); } catch (e) { /* asked again at the next draw */ }
-  markAsked.delete(id);
+  try { out = await api(ui(`marks?${q}&resolved=1`)); } catch (e) { /* asked again at the next draw */ }
+  for (const [kind, key] of parts) markAsked.delete(kind + key);
   if (!out || gen !== markGen) return false;
-  if (kind === 'pages') {
-    const pages = key.split(',');
-    for (const n of pages) markSrc.page.set(n, []);
-    for (const t of out.threads) for (const n of pages) {
-      const a = t.anchor.type === 'pdf' ? t.anchor.page : t.mark ? t.mark.page : null;
-      markSrc.page.get(a != null ? String(a) : pages[0]).push(t);   // (a line-placed one: kept with the batch's first page)
-    }
-  } else markSrc[kind].set(key, out.threads);
+  for (const [kind, key] of parts) {
+    if (kind === 'pages') {
+      const pages = key.split(',');
+      for (const n of pages) markSrc.page.set(n, []);
+      for (const t of out.threads) {
+        const a = t.anchor.type === 'pdf' ? t.anchor.page : t.mark ? t.mark.page : null;
+        if (a != null && !pages.includes(String(a))) continue;
+        markSrc.page.get(a != null ? String(a) : pages[0]).push(t);   // (a line-placed one: kept with the batch's first page)
+      }
+    } else if (kind === 'file') markSrc.file.set(key, out.threads.filter((t) => t.anchor.type === 'source' && t.anchor.file === key));
+    else markSrc.id.set(key, out.threads.filter((t) => t.id === key));
+  }
   const was = S.threads;
   S.threads = unionMarks();
   return JSON.stringify(was) !== JSON.stringify(S.threads);
@@ -1186,8 +1193,8 @@ async function refreshMarks(onlyIfChanged) {
   const files = [...markSrc.file.keys()], pages = [...markSrc.page.keys()].map(Number).sort((a, b) => a - b), ids = new Set(markSrc.id.keys());
   if (S.selected && S.selected.kind === 'thread') ids.add(S.selected.id);   // (its status decides what its detail shows)
   const was = S.threads;
-  await Promise.all([...files.map((f) => fetchMarks('file', f)), pages.length ? fetchMarks('pages', pages.join(',')) : null,
-    ...[...ids].map((i) => fetchMarks('id', i))]);
+  const parts = [...files.map((f) => ['file', f]), ...(pages.length ? [['pages', pages.join(',')]] : []), ...[...ids].map((i) => ['id', i])];
+  await fetchParts(parts);   // (ONE request; the browser's ETag makes it a 304 when nothing changed)
   S.threads = unionMarks();
   if (onlyIfChanged && JSON.stringify(was) === JSON.stringify(S.threads)) return;
   marksChanged(was, false);   // (a plan node's or an item's comments are no marks: their lists and detail follow the list too)
@@ -1201,7 +1208,11 @@ function onThreads(was, first) {
   if (first) return;
   refreshPane('plan-list'); refreshPane('hitl-list');
   const sel = S.selected;
-  if (sel && (sel.kind === 'plan' || sel.kind === 'hitl')) refreshDetail();
+  if (sel && (sel.kind === 'plan' || sel.kind === 'hitl')) {
+    // (only when the threads on this node / item changed: a poll that found nothing new fetches nothing)
+    const on = (t) => (sel.kind === 'plan' ? t.anchor.node : t.anchor.item) === sel.id;
+    if (JSON.stringify((was || []).filter(on)) !== JSON.stringify(S.threads.filter(on))) refreshDetail();
+  }
   else if (sel && sel.kind === 'thread' && detailKey() === 'thread:' + sel.id) {
     const now = S.threads.find((t) => t.id === sel.id), before = (was || []).find((t) => t.id === sel.id);
     const root = $('detail').querySelector(':scope > .thread-detail'), shown = root ? root.dataset.status : 'draft';
@@ -2193,7 +2204,7 @@ function wire() {
     if (pending) refreshMarks(true).catch(() => {});   // (a request's state moves: the comments list may be on another tab, not polling)
     if (!pending && Date.now() - lastRefresh < 5 * TIMING.poll) { live.then(() => { polls++; }); return; }
     lastRefresh = Date.now();
-    Promise.all([live, refreshReview(false, false, true, false).catch(() => {})]).then(() => { polls++; });
+    Promise.all([live, refreshReview(false, false, !pending, false).catch(() => {})]).then(() => { polls++; });   // (a pending request's state moves in the marks: onThreads fetches the detail when its node's threads changed)
   }, TIMING.poll);
 
   // the age of each step shown (a request chip, render.py) goes on between the polls

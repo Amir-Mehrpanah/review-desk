@@ -842,34 +842,33 @@ class Handler(BaseHTTPRequestHandler):
     def ui_marks(self, project, directory, manifest, user, query):
         """The marks data (render.mark_data) of threads, as the editor marks and PDF pins need
         it: ?file=F (anchored in F), ?pages=a,b (pins on those PDF pages: a PDF anchor, the build's
-        mark, or the first typeset line of the comment's text), ?id=ID (one thread). Resolved
+        mark, or the first typeset line of the comment's text), ?id=ID (one thread). Each may repeat
+        and they combine (one request for everything fetched): the union, one ETag. Resolved
         ones only with resolved=1. {"threads": [...]}; ETag + gzip (send_body)."""
         threads = self.comment_threads(project, directory, manifest, user)
         if (query.get("resolved") or [""])[0] != "1":
             threads = [t for t in threads if t["status"] != "resolved"]
-        file, ident = (query.get("file") or [None])[0], (query.get("id") or [None])[0]
-        if ident:
-            threads = [t for t in threads if t["id"] == ident]
-        elif file:
-            threads = [t for t in threads if t["anchor"].get("type") == "source" and t["anchor"].get("file") == file]
-        else:
-            try:
-                pages = {int(n) for n in (query.get("pages") or [""])[0].split(",") if n}
-            except ValueError:
-                raise HttpError(400, "pages are numbers")
-            lines = self.app.sync_index(directory)[0].subset(pages=sorted(pages))["lines"] if pages else {}
+        files, idents = set(query.get("file") or []), set(query.get("id") or [])
+        try:
+            pages = {int(n) for value in query.get("pages") or [] for n in value.split(",") if n}
+        except ValueError:
+            raise HttpError(400, "pages are numbers")
+        lines = self.app.sync_index(directory)[0].subset(pages=sorted(pages))["lines"] if pages else {}
 
-            def on_pages(t):
-                a = t["anchor"]
-                if a.get("type") == "pdf":
-                    return a.get("page") in pages
-                if a.get("type") != "source":
-                    return False
-                if t.get("mark"):
-                    return t["mark"].get("page") in pages
-                rects = lines.get(a.get("file"), {}).get((t.get("at") or {}).get("line"))
-                return bool(rects)
-            threads = [t for t in threads if on_pages(t)]
+        def wanted(t):   # any one of the parts asks for it
+            a = t["anchor"]
+            if t["id"] in idents:
+                return True
+            if a.get("type") == "source" and a.get("file") in files:
+                return True
+            if a.get("type") == "pdf":
+                return a.get("page") in pages
+            if a.get("type") != "source" or not pages:
+                return False
+            if t.get("mark"):
+                return t["mark"].get("page") in pages
+            return bool(lines.get(a.get("file"), {}).get((t.get("at") or {}).get("line")))
+        threads = [t for t in threads if wanted(t)]
         out = json.dumps({"threads": [render.mark_data(t) for t in threads]}, separators=(",", ":"), sort_keys=True).encode("utf-8")
         return self.send_body(out, "application/json; charset=utf-8", headers={
             "Cache-Control": "private, no-cache", "ETag": '"marks-{:x}"'.format(zlib.crc32(out))})
