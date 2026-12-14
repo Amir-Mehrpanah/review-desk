@@ -74,6 +74,7 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(self.st.queue("done")[0]["note"], "")   # claimed without a note: the chip says "Claude is working…"
         args = self.calls_made()[0]
         self.assertIn("acceptEdits", args)
+        self.assertIn("PreToolUse", json.loads(args[args.index("--settings") + 1])["hooks"])
         self.assertNotIn("--resume", args)
         self.assertIsNone(self.agent.next_request())
 

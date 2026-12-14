@@ -1,0 +1,87 @@
+import io
+import json
+import os
+import shutil
+import tempfile
+import unittest
+
+from reviewdesk import anchor, hooks, journal
+
+
+class HooksTest(unittest.TestCase):
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d)
+        self.root = os.path.join(self.d, "tex")
+        os.makedirs(self.root)
+        self.file = os.path.join(self.root, "a.tex")
+        self.env = {"REVIEW_DESK_DATA": os.path.join(self.d, "data"), "REVIEW_DESK_PROJECT": "p",
+                    "REVIEW_DESK_ROOT": self.root, "REVIEW_DESK_THREAD": "t1"}
+
+    def write(self, text):
+        with open(self.file, "w") as h:
+            h.write(text)
+
+    def run_hook(self, which, **data):
+        out = io.StringIO()
+        import contextlib
+        with contextlib.redirect_stdout(out):
+            hooks.main([which], io.StringIO(json.dumps(dict(data, cwd=self.d))), self.env)
+        return json.loads(out.getvalue()) if out.getvalue() else None
+
+    def denied(self, **data):
+        out = self.run_hook("pre", **data)
+        return bool(out and out["hookSpecificOutput"]["permissionDecision"] == "deny")
+
+    def test_write_existing_denied_new_allowed(self):
+        self.write("x")
+        self.assertTrue(self.denied(tool_name="Write", tool_input={"file_path": self.file}))
+        self.assertFalse(self.denied(tool_name="Write", tool_input={"file_path": self.file + "2"}))
+        self.assertFalse(self.denied(tool_name="Write", tool_input={"file_path": "/tmp/zz-none"}))
+
+    def test_bash(self):
+        for cmd in ("sed -i s/a/b/ {f}", "echo hi > {f}", "cat x >> {f}", "tee {f} < x", "mv x {f}",
+                    "rm {f}", "python3 -c \"open('{f}','w').write('x')\"", "perl -pi -e s/a/b/ {f}",
+                    "sed -i s/a/b/ tex/a.tex"):
+            self.assertTrue(self.denied(tool_name="Bash", tool_input={"command": cmd.format(f=self.file)}), cmd)
+        for cmd in ("cat {f}", "grep x {f} 2>&1", "sed -n 1p {f} > /dev/null", "echo hi > /tmp/o", "ls {f}"):
+            self.assertFalse(self.denied(tool_name="Bash", tool_input={"command": cmd.format(f=self.file)}), cmd)
+
+    def test_read_allowed(self):
+        self.assertFalse(self.denied(tool_name="Read", tool_input={"file_path": self.file}))
+
+    def edit(self, tool, args, new_text, uid="u1"):
+        self.run_hook("pre", tool_name=tool, tool_input=args, tool_use_id=uid)
+        self.write(new_text)
+        self.run_hook("post", tool_name=tool, tool_input=args, tool_use_id=uid)
+        return journal.Journal(self.env["REVIEW_DESK_DATA"], "p").entries("a.tex")
+
+    def test_edit_recorded(self):
+        self.write("one two one")
+        args = {"file_path": self.file, "old_string": "two", "new_string": "2!"}
+        entries = self.edit("Edit", args, "one 2! one")
+        self.assertEqual(len(entries), 1)
+        e = entries[0]
+        self.assertEqual(e["ops"], [[4, 3, "2!"]])
+        self.assertEqual(e["by"], {"kind": "session", "thread": "t1"})
+        self.assertEqual((e["before"], e["after"]), (anchor.text_id("one two one"), anchor.text_id("one 2! one")))
+
+    def test_replace_all_and_multiedit(self):
+        self.write("ab ab")
+        args = {"file_path": self.file, "old_string": "ab", "new_string": "c", "replace_all": True}
+        e = self.edit("Edit", args, "c c")[0]
+        self.assertEqual(e["ops"], [[0, 2, "c"], [3, 2, "c"]])
+        self.write("x y")
+        args = {"file_path": self.file, "edits": [{"old_string": "x", "new_string": "yy"},
+                                                  {"old_string": "yy y", "new_string": "z"}]}
+        entries = self.edit("MultiEdit", args, "z", "u2")
+        self.assertEqual([e["ops"] for e in entries[1:]], [[[0, 1, "yy"]], [[0, 4, "z"]]])
+
+    def test_mismatch_records_nothing(self):
+        self.write("one two")
+        args = {"file_path": self.file, "old_string": "two", "new_string": "2"}
+        self.assertEqual(self.edit("Edit", args, "other text"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

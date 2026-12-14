@@ -36,6 +36,7 @@ TIMES = {
     "tests.test_goaltab": (1.6, 2.4),
     "tests.test_grounding": (1.4, 1.8),
     "tests.test_headings": (0.0, 0.0),
+    "tests.test_hooks": (0.0, 0.0),
     "tests.test_hitl_json": (0.0, 0.0),
     "tests.test_journal": (0.0, 0.0),
     "tests.test_linemarks": (0.0, 13.7),

@@ -105,7 +105,7 @@ import threading
 import time
 
 from . import anchor as anchor_mod
-from . import repo, source, store, util
+from . import hooks, repo, source, store, util
 
 POLL = 5
 AGENTS = {}               # project -> its Agent (start), for a reviewer's Stop (stop)
@@ -125,7 +125,8 @@ How to work:
 - Do what the request asks. Use the skills that fit the task (the Skill tool lists
   them; for example citation-grounding for citations, academic-writing with the
   orchestrator for prose).
-- Change files only as far as the request needs, with the Edit tool. Other Claude
+- Edit source files only with the Edit tool (every other way of writing them is refused).
+  Change files only as far as the request needs. Other Claude
   sessions work on other comments in the same files at the same time: never rewrite
   a whole file (Write) you did not create, never run git add, commit, stash,
   checkout, reset or restore. Commit only when the request asks for a commit, and
@@ -167,7 +168,8 @@ class Agent:
         self.cwd = self.conf.get("cwd") and cfg.resolve(self.conf["cwd"]) or entry["latex_root"]
         self.models = store.models_of(cfg, project)
         self.store = store.Store(cfg.data_dir, project, self.models)
-        self.source = source.Source.at(entry["latex_root"])
+        self.root = entry["latex_root"]
+        self.source = source.Source.at(self.root)
         self.dir = os.path.join(self.store.root, "agent")
         os.makedirs(os.path.join(self.dir, "logs"), exist_ok=True)
         self.state_path = os.path.join(self.dir, "sessions.json")
@@ -287,6 +289,7 @@ class Agent:
         session = self._state()["sessions"].get(thread)
         args = list(self.command) + ["-p", self.prompt(thread), "--output-format", "stream-json", "--verbose"]
         args += self.conf.get("args") or DEFAULT_ARGS
+        args += ["--settings", hooks.settings()]
         if asked[-1].get("model"):
             args += ["--model", self.models.get(asked[-1]["model"], asked[-1]["model"])]
         if session:
@@ -302,6 +305,9 @@ class Agent:
         # a desk session answers a request by editing files itself; a user hook that keeps
         # an interactive main session from editing (orchestrator role) lets this one through
         env["CLAUDE_ALLOW_DIRECT_EDITS"] = "1"
+        # the hooks (hooks.py) deny writes outside Edit and journal each Edit
+        env.update(REVIEW_DESK_DATA=self.cfg.data_dir, REVIEW_DESK_PROJECT=self.project,
+                   REVIEW_DESK_ROOT=self.root, REVIEW_DESK_THREAD=thread)
         messages = [e["message"] for e in asked]
         mine = set(messages)
         result, tasks, said_last = {}, {}, None
