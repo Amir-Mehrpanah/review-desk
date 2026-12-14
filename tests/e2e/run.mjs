@@ -503,20 +503,12 @@ section('redraws', 'one paint per pane after a reload: the editor, the PDF and t
     const t = document.getElementById('theme'); t.value = 'dark'; t.dispatchEvent(new Event('change', { bubbles: true }));
     const ed = window.reviewDesk.cm.getScrollerElement();
     for (let i = 0; i < 3; i++) ed.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: -100, bubbles: true, cancelable: true })); });
-  await idle();
-  // the server holds all of it
-  let saved = {};
-  for (let i = 0; i < 100; i++) {
-    saved = await api('GET');
-    const pl = saved.place || {};
-    if (saved.theme === 'dark' && saved.editorFont > 0 && saved.sideTab === 'comments' && saved.toggles && saved.toggles.grounding === false &&
-        saved.toggles.diffBars === false && saved.layout && !saved.layout.visible.includes('plan') && pl.file && pl.scroll && pl.pdf && pl.pdf.page === want.last) break;
-    await page.waitForTimeout(100);
-  }
-  console.error('saved state: ' + JSON.stringify(saved));
+  // reloaded at once, as a reviewer would: the discrete changes are already posted, the scroll places travel with the page
   await page.reload();
   await page.waitForSelector('.plan-row', { state: 'attached' });
   await page.waitForSelector('.page[data-loaded]', { timeout: 60000 });
+  const saved = await api('GET');   // what the server holds after the reload
+  console.error('saved state: ' + JSON.stringify(saved));
   await page.waitForTimeout(10000);
   const R2 = await page.evaluate(() => window.__redraws);
   const after = await page.evaluate(() => { const { cm, S, layout } = window.reviewDesk;
@@ -3380,7 +3372,6 @@ section('layout', 'pane toggles, the file explorer, close buttons, dividers, lay
 
   // memory
   const saved = await lay();
-  await uiStateUntil(page, 'layout', (v) => v && v.weights && Math.abs(v.weights.editor / (v.weights.editor + v.weights.pdf) - saved.w.editor / (saved.w.editor + saved.w.pdf)) < 0.01);   // posted
   await page.reload();
   await page.waitForSelector('.plan-row');
   await page.waitForSelector('.page[data-loaded]', { timeout: 60000 });

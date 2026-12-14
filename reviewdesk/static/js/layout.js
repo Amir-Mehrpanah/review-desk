@@ -163,7 +163,7 @@ export class Layout {
   }
 
   save() {
-    viewSet({ layout: { visible: [...this.visible], weights: this.weights } });
+    viewSet({ layout: { visible: [...this.visible], weights: this.weights } }, { now: true });
   }
 
   load() {

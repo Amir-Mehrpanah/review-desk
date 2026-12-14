@@ -35,7 +35,7 @@
       choice.addEventListener('change', function () {
         theme = ORDER.indexOf(choice.value) >= 0 ? choice.value : 'system';
         store(THEME_KEY, theme === 'system' ? null : theme);
-        if (window.rdView) window.rdView.set({ theme: theme === 'system' ? null : theme });
+        if (window.rdView) window.rdView.set({ theme: theme === 'system' ? null : theme }, { now: true });
         applyTheme(theme);
       });
     }

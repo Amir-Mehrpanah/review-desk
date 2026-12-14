@@ -255,7 +255,7 @@ function makeEditor() {
     const next = Math.min(EDITOR_FONT.max, Math.max(EDITOR_FONT.min, fontPx + (ev.deltaY < 0 ? EDITOR_FONT.step : -EDITOR_FONT.step)));
     if (next === fontPx) return;
     setFont(next);
-    viewSet({ editorFont: fontPx });
+    viewSet({ editorFont: fontPx }, { now: true });
   }, { passive: false, capture: true });
   cm.addKeyMap(findBar(cm));   // search box: Ctrl+F, Enter next, Shift+Enter previous, Esc closes
   cm.on('change', () => {
@@ -451,6 +451,7 @@ async function openFile(path, at = {}) {
     loadFileMarks(path);
     markFile();
     loadLabels({ file: path });   // that file's label places (for a line that holds only labels)
+    storePlace(true);             // the file opened is a discrete change: posted at once
   }
   updateFileState();
   let line = at.line, endLine = at.end;
@@ -1482,11 +1483,11 @@ async function putPlace(p) {
   }
 }
 
-function storePlace() {
+function storePlace(now) {
   clearTimeout(placeTimer); placeTimer = 0;
   if (!S.project || !placed || placing || B.reloading) return;
   const p = takePlace();
-  viewSet({ place: placeToServer(p), sideTab: p.sideTab || null });
+  viewSet({ place: placeToServer(p), sideTab: p.sideTab || null }, now ? { now: true } : undefined);
 }
 
 function keepPlace() { if (!placeTimer) placeTimer = setTimeout(storePlace, 400); }
@@ -2119,7 +2120,7 @@ function wire() {
   for (const b of document.querySelectorAll('.tabs button[data-tab]')) {
     b.addEventListener('click', () => {
       if (b.dataset.tab !== 'plan') S.sideTab = b.dataset.tab;
-      drawList(); keepPlace();
+      drawList(); storePlace(true);
     });
   }
   // the lists' filters, "open only" and "show settled" are the server's (sent with each htmx request)
@@ -2145,7 +2146,7 @@ function wire() {
   $('show-settled').addEventListener('change', () => refreshPane('hitl-list'));
   $('project').addEventListener('change', () => {
     if (dirtyFiles().length && !confirm('There are unsaved edits. Switch project anyway?')) { $('project').value = S.project; return; }
-    viewSet({ project: $('project').value });
+    viewSet({ project: $('project').value }, { now: true });
     loadProject($('project').value).catch((e) => say(e.message, true));
   });
   $('compile').addEventListener('click', () => {
@@ -2157,7 +2158,7 @@ function wire() {
   } catch (e) { /* private mode */ }
   if ($('compile-level').value !== compileLevel()) $('compile-level').value = compileLevel();
   $('compile-level').addEventListener('change', () => {
-    viewSet({ compileLevel: $('compile-level').value });
+    viewSet({ compileLevel: $('compile-level').value }, { now: true });
   });
   $('build-close').addEventListener('click', () => $('build-dialog').close());
   // selection comment: the Comment buttons are gone; selecting text shows an icon (selcomment.js)
@@ -2223,7 +2224,7 @@ async function start() {
   wanted = wanted || viewGet('project');
   const id = projects.some((p) => p.id === wanted) ? wanted : projects[0].id;
   $('project').value = id;
-  viewSet({ project: id });
+  viewSet({ project: id }, { now: true });
   await loadProject(id);
 }
 

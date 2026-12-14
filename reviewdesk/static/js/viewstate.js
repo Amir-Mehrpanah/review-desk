@@ -1,6 +1,6 @@
 // The viewer's layout and place, kept by the server per user (viewstate.py: GET/POST ui/state).
 // The page's start reads them from the boot JSON (boot.view); every change goes through viewSet,
-// which posts them debounced (400 ms) and, when the page is hidden, by sendBeacon.
+// which posts a discrete change at once (opts.now), a continuous one debounced (400 ms) and, when the page is hidden, by sendBeacon.
 // Reply drafts (rd-replies-*) are not here: unsent text stays per browser, in localStorage.
 // One-time migration: a viewer with an empty server state and the old localStorage keys posts them once.
 
@@ -120,20 +120,22 @@ export async function useProject(id, fetchState) {
 
 export function viewGet(key) { return data[key]; }
 
-// set keys (null removes one); posted after 400 ms of quiet
-export function viewSet(keys) {
+// set keys (null removes one). Continuous values (scroll, cursor) are posted after 400 ms of quiet and flushed on pagehide;
+// opts.now (every discrete change: layout, toggle, tab, theme, font, level, file) posts at once, with the pending keys, keepalive
+export function viewSet(keys, opts) {
   for (const [k, v] of Object.entries(keys)) {
     if (JSON.stringify(v ?? null) === JSON.stringify(data[k] ?? null)) continue;   // the server has it: nothing to post
     const copy = v === undefined ? null : JSON.parse(JSON.stringify(v));   // a copy: the caller goes on changing its object
     if (copy === null) delete data[k]; else data[k] = copy;
     pending[k] = copy;
   }
+  if (opts && opts.now) { flushView(false); return; }
   if (!timer && Object.keys(pending).length) timer = setTimeout(() => flushView(false), DELAY);
 }
 
 // one toggle of `toggles` (comments, diffBars, ...): the others stay
 export function viewToggle(name, on) {
-  viewSet({ toggles: { ...(data.toggles || {}), [name]: on } });
+  viewSet({ toggles: { ...(data.toggles || {}), [name]: on } }, { now: true });
 }
 export function toggleOf(name, def) {
   const t = data.toggles;
