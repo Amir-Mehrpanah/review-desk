@@ -147,9 +147,9 @@ class AgentTest(unittest.TestCase):
 
     def test_the_prompt_keeps_the_session_on_the_commented_place(self):
         prompt = self.agent.prompt(self.ask("@claude fix this"))
-        self.assertIn("Stay on the commented place", prompt)
-        self.assertIn("Work only there", prompt)
-        self.assertIn("No side\n  notes", prompt)
+        self.assertIn("Stay on what the request names", prompt)
+        self.assertIn("do not re-check other places", prompt)
+        self.assertIn("No side notes", prompt)
 
     def test_the_prompt_has_one_answer_command_that_can_name_the_new_text(self):
         prompt = self.agent.prompt(self.ask("@claude fix this"))

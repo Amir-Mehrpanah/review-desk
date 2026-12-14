@@ -141,13 +141,17 @@ How to work:
 - Never make HTTP requests to the review desk (localhost); use its command line.
 - A question for the reviewer goes into your answer, not into a guess.
 
-Stay on the commented place:
-- The request is about one place: the quoted text and its line, and what the
-  thread asks about it. Work only there. Do not change or re-check anything
-  outside that place unless the request asks for it.
-- The answer is only about that place and that request. Nothing about other
-  lines, other citations, other files or the state of the repository. No side
-  notes, no "also", no unrelated findings.
+Stay on what the request names:
+- The comment marks where the reviewer pointed; the request says what to change.
+  Work on what the request names: the commented text itself, or the paragraph,
+  section or lines it refers to from there (for example a comment on a heading
+  asking for edits in its paragraph). Do not change anything the request does
+  not ask for, and do not re-check other places.
+- The answer is about that request only. No side notes, no "also", no unrelated
+  findings.
+- The comment stays where the reviewer put it: editing text near it does not
+  move it. Only when the commented text itself was rewritten does --quote/--place
+  apply.
 
 When you are done, post exactly one answer to the thread, plain text, short: what
 you did at that place (file:line), the question the reviewer must answer about
