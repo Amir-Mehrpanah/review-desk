@@ -274,12 +274,31 @@ function replaceText(doc, text) {
   while (b < old.length - a && b < text.length - a && old[old.length - 1 - b] === text[text.length - 1 - b]) b++;
   doc.replaceRange(text.slice(a, text.length - b), doc.posFromIndex(a), doc.posFromIndex(old.length - b), '+disk');
 }
+// replaceText with the edit tracking suspended: the change is not an edit of the user's.
+function replaceTextUntracked(entry, text) {
+  entry.untracked = true;
+  try { replaceText(entry.doc, text); } finally { entry.untracked = false; }
+}
+// The text the lists of operations `steps` make of `text` (each on the text the one before made), or
+// null when one is out of range.
+function applySteps(text, steps) {
+  for (const ops of steps) {
+    let out = '', at = 0;
+    for (const [off, del, ins] of ops) {
+      if (off < at || off + del > text.length) return null;
+      out += text.slice(at, off) + ins; at = off + del;
+    }
+    text = out + text.slice(at);
+  }
+  return text;
+}
 
 // The exact edits since the text last saved or loaded (entry.saved), for the save: entry.steps is
 // one [[offset, deleted, inserted]] per CodeMirror change, each on the text the one before made
 // (UTF-16 offsets; the server converts and checks them). entry.shadow is the text after the last change.
 function trackChanges(entry) {
   entry.doc.on('change', (doc, ch) => {
+    if (entry.untracked) return;
     const text = entry.shadow;
     let off = 0;
     for (let l = 0; l < ch.from.line; l++) off = text.indexOf('\n', off) + 1;
@@ -290,12 +309,25 @@ function trackChanges(entry) {
   });
   rebase(entry);
 }
-// The editor's text is not a sequence of recorded edits of entry.saved (it was just replaced as a
-// whole): the one edit that replaces all of it.
+// The editor's text is entry.saved (just loaded or saved): no edits. Never a whole-file edit.
 function rebase(entry) {
+  entry.shadow = entry.doc.getValue();
+  entry.steps = [];
+  entry.noChain = false;
+}
+// The editor shows `out.text` of a merge (the server's, `out.disk` the file's text now): its base is
+// the disk's text and its edits the server's exact steps, checked here to make the editor's text from
+// the disk's. Without them (no journal chain) the edits are unknown: entry.noChain, the save is a journal break.
+function adoptMerge(entry, out) {
+  const mine = entry.steps;
+  entry.sha = out.sha; entry.saved = out.disk;
+  replaceTextUntracked(entry, out.text);
   const text = entry.doc.getValue();
   entry.shadow = text;
-  entry.steps = text === entry.saved ? [] : [[[0, entry.saved.length, text]]];
+  if (text === out.disk) { entry.steps = []; entry.noChain = false; }
+  else if (out.disk === entry.base0) { entry.steps = mine; entry.noChain = false; }
+  else if (out.steps && applySteps(out.disk, out.steps) === text) { entry.steps = out.steps; entry.noChain = false; }
+  else { entry.steps = []; entry.noChain = true; }
 }
 
 // A paragraph changed both on disk and in the editor (the server's merge by paragraph): the
@@ -327,11 +359,11 @@ async function syncFromDisk(path, diskSha) {
   if (!entry || !diskSha || diskSha === entry.sha || entry.saving) return;   // saving: the desk's own write
   if (entry.dirty) {
     const mine = entry.doc.getValue();
-    const out = await api(`/api/p/${S.project}/file`, { path, text: mine, base: entry.saved, merge: true });
+    const base = entry.saved;
+    const out = await api(`/api/p/${S.project}/file`, { path, text: mine, base, merge: true, steps: entry.steps });
     if (S.docs.get(path) !== entry || entry.saving || entry.doc.getValue() !== mine) return;   // typed meanwhile: the next poll merges
-    entry.sha = out.sha; entry.saved = out.disk;
-    replaceText(entry.doc, out.text);
-    rebase(entry);
+    entry.base0 = base;
+    adoptMerge(entry, out);
     markConflicts(entry, path, out.conflicts);
     entry.dirty = entry.doc.getValue() !== entry.saved;
     if (S.current === path) { drawCommentMarks(); if (statusMarks) statusMarks.drawGutter(); updateFileState(); }
@@ -514,7 +546,7 @@ async function save() {
   entry.saving = true;
   try {
     const sent = entry.steps.length;
-    const out = await api(`/api/p/${S.project}/file`, { path, text, base_sha: entry.sha, base: entry.saved, steps: entry.steps });
+    const out = await api(`/api/p/${S.project}/file`, { path, text, base_sha: entry.sha, base: entry.saved, steps: entry.steps, ...(entry.noChain ? { break: true } : {}) });
     const conflicts = out.conflicts || [], editor = conflicts.length ? out.editor : out.text;
     // based: the editor's text is now an edit of the text written. Else it still is an edit of
     // the old base, which is kept, and the next /live poll merges it onto the disk (syncFromDisk)
@@ -522,18 +554,15 @@ async function save() {
     markConflicts(entry, path, []);
     if (editor !== text) {   // merged with a change on disk: the editor shows it, with what was typed since the save began
       const now = entry.doc.getValue();
-      if (now === text) replaceText(entry.doc, editor);
-      else if (conflicts.length) based = false;
-      else {
-        const shown = await api(`/api/p/${S.project}/file`, { path, text: now, base: text, merge: true });
-        if (entry.doc.getValue() === now && !(shown.conflicts || []).length) replaceText(entry.doc, shown.text);
-        else based = false;
-      }
+      // a conflict, or typed since: the old base and steps are kept, the next /live poll merges
+      // (syncFromDisk, with the exact steps)
+      if (now === text && !conflicts.length) replaceTextUntracked(entry, editor);
+      else based = false;
     }
     if (based) {
-      entry.sha = out.sha; entry.saved = out.text;
+      entry.sha = out.sha; entry.saved = out.text; entry.noChain = false;
       if (out.text === text) entry.steps = entry.steps.slice(sent);   // typed since: still exact edits of the text saved
-      else rebase(entry);
+      else { entry.shadow = entry.doc.getValue(); entry.steps = []; }   // the editor shows the text written
     }
     entry.dirty = entry.doc.getValue() !== entry.saved; entry.saving = false;
     S.repo = out.repo;

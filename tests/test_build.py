@@ -159,11 +159,15 @@ class BuildTest(unittest.TestCase):
                                                                   "line": 9, "base": base, "start": start, "end": start + 9}},
                        {"id": "c-2", "status": "resolved", "anchor": {"type": "source", "file": "sections/intro.tex", "line": 6,
                                                                       "base": base, "start": text.index("a^2"), "end": text.index("a^2") + 3}}]
+            def locate(thread, current):   # as Store.locate with the base the current text: the exact recorded range
+                src = thread["anchor"]
+                assert src["base"] == anchor.text_id(current)
+                return anchor.relocate(current, src, int(src["start"]), int(src["end"]))
             project = {"id": "paper", "title": "Paper", "main": "main.tex", "latex_root": root,
                        "build": {"work_dir": os.path.join(tmp, "build"), "commands": "auto", "engine": "pdflatex",
                                  "path": [TEX_BIN], "env": {}}}
             for level in ("normal", "part"):
-                directory, manifest = bundle.build_bundle(project, os.path.join(tmp, "out"), comments=(threads, {base: text}.get),
+                directory, manifest = bundle.build_bundle(project, os.path.join(tmp, "out"), comments=(threads, locate),
                                                           level=level)
                 self.assertEqual((manifest["build"]["level"], manifest["build"]["part"]), ("normal", None))
                 if level == "part":   # pdflatex: the full build, with the reason

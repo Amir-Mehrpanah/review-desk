@@ -82,6 +82,24 @@ class SourceWritesTest(SourceCase):
             self.assertEqual(self.read(), before)
         self.assertEqual(self.entries(), [])
 
+    def test_a_break_save_writes_the_text_records_nothing_and_unplaces_comments(self):
+        from reviewdesk import store
+        before = self.read()
+        st = store.Store(self.data, "demo")
+        st.put_blob(before)
+        i = before.index("Third.")
+        t = st.add_thread("Ann", anchor.make(before, PATH, before[:i].count("\n") + 1, before[:i].count("\n") + 1,
+                                             "Third.", ch=0), "hi")
+        sha = self.client.call("/api/p/demo/file?path=" + PATH)[1]["sha"]
+        new = "% top\n" + before
+        status, out, _ = self.client.call("/api/p/demo/file", {"path": PATH, "text": new, "base_sha": sha,
+                                                              "steps": [], "break": True})
+        self.assertEqual(status, 200, out)
+        self.assertEqual(self.read(), new)
+        self.assertEqual(self.entries(), [])
+        with self.assertLogs("reviewdesk.store", "WARNING"):
+            self.assertEqual(st.place(t, new)["status"], "unplaced")
+
     def test_offsets_are_utf16_units(self):
         before = self.read()
         self.assertEqual(self.save("\U0001F600" + before, [[[0, 0, "\U0001F600"]]])[0], 200)
