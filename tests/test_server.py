@@ -569,6 +569,13 @@ class PageAsksTest(helpers.ServerMixin, unittest.TestCase):
         self.assertEqual((status, headers["Content-Encoding"]), (200, "gzip"))
         lines = json.loads(gzip.decompress(raw))["lines"]
         self.assertEqual(lines, json.loads(json.dumps(index.lines())))
+        names = json.loads(gzip.decompress(self.client.call("/api/p/demo/synctex/lines?names=1")[1]))
+        self.assertEqual(names["files"], sorted(index.lines()))
+        one = json.loads(gzip.decompress(self.client.call("/api/p/demo/synctex/lines?file=sec/a.tex")[1]))
+        self.assertEqual(one["lines"], json.loads(json.dumps({"sec/a.tex": index.lines()["sec/a.tex"]})))
+        page = json.loads(gzip.decompress(self.client.call("/api/p/demo/synctex/lines?pages=1")[1]))
+        self.assertEqual(page["left"]["1"] > 0, True)
+        self.assertEqual(self.client.call("/api/p/demo/synctex/lines?pages=x")[0], 400)
         hit = self.client.call("/api/p/demo/synctex/inverse?page=1&x=73&y=95")[1]
         self.assertEqual(hit, {"hit": {"file": "sec/a.tex", "line": 3}})
         self.assertEqual(self.client.call("/api/p/demo/synctex/inverse?page=1&x=100&y=300")[1], {"hit": None})

@@ -641,10 +641,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_file(os.path.join(directory, what + ".json"), "application/json",
                                       {"Cache-Control": "no-cache"})
             if get and what == "synctex" and rest == ["lines"]:   # every line's PDF rects (synctex.Index.lines)
-                etag = '"lines-{}"'.format(manifest["bundle_id"])
+                part = None   # ?names=1: the files with typeset lines; ?file=F: that file's lines; ?pages=1,2: those pages' lines and left margins
+                if "names" in query:
+                    part = lambda index: {"files": sorted(index.lines())}
+                elif "file" in query:
+                    part = lambda index: index.subset(file=query["file"][0])
+                elif "pages" in query:
+                    try:
+                        pages = sorted({int(n) for n in query["pages"][0].split(",") if n})
+                    except ValueError:
+                        raise HttpError(400, "pages are numbers")
+                    part = lambda index: index.subset(pages=pages)
+                etag = '"lines-{}{}"'.format(manifest["bundle_id"], "-{:x}".format(zlib.crc32(self.path.encode())) if part else "")
                 if self.headers.get("If-None-Match") == etag:
                     return self._headers(304, "application/json", 0, {"ETag": etag, "Cache-Control": "private, no-cache"})
-                body = self.app.sync_index(directory)[1]
+                body = self.app.sync_index(directory)[1] if not part else gzip.compress(
+                    json.dumps(part(self.app.sync_index(directory)[0]), separators=(",", ":")).encode("utf-8"), 6)
                 self._headers(200, "application/json", len(body),
                               {"Content-Encoding": "gzip", "Cache-Control": "private, no-cache", "ETag": etag})
                 if self.command != "HEAD":

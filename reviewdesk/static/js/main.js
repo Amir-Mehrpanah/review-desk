@@ -366,6 +366,7 @@ async function syncFromDisk(path, diskSha) {
 // Returns the editor line placed at, true when opened without one, false on failure.
 async function openFile(path, at = {}) {
   if (!S.files.has(path)) { say(`${path} is not among the project's source files`, true); return false; }
+  await S.sync.ensureFile(path);
   // Opening a file shows the editor; at.keep (going to a plan, hitl or comment item)
   // loads it without changing the layout, so a hidden editor stays hidden.
   if (layout && !placing && !at.keep) layout.show('editor');
@@ -1260,11 +1261,14 @@ async function loadLabels({ keys, file }) {
 
 // The bundle's manifest, plan, hitl and SyncTeX index.
 async function fetchBundle(id) {
-  const [info, plan, sync, syncLines] = await Promise.all([
-    embedded(id, 'manifest', `/api/p/${id}/manifest`), embedded(id, 'plan', `/api/p/${id}/plan`),
-    api(`/api/p/${id}/synctex`), api(`/api/p/${id}/synctex/lines`)]);   // the server's forward lookups (sync.js)
+  const [info, plan] = await Promise.all([
+    embedded(id, 'manifest', `/api/p/${id}/manifest`), embedded(id, 'plan', `/api/p/${id}/plan`)]);
   S.manifest = info.manifest; S.repo = info.repo; S.plan = plan; S.hitl = { sections: [], items: [] };   // (items: those fetched, hitlpane.js)
-  S.sync = new SyncIndex(sync, syncLines);
+  S.sync = new SyncIndex(`/api/p/${id}/synctex/lines`, api, () => {   // the forward lookups (sync.js) come after the first paint
+    if (S.project !== id) return;
+    drawFiles(); updatePins(); if (statusMarks) statusMarks.update();
+  });
+  S.sync.loadNames();
   S.labels = new LabelIndex(null);
   loadLabels({ keys: planLabelKeys(plan).join(',') });   // the places of the plan nodes' labels only
   S.files = new Set(S.manifest.source.files.map((f) => f.path));
@@ -2064,6 +2068,7 @@ async function boot() {
                             } });
   window.reviewDesk.diff = diffDesk;
   // status marks: the plan pane's status icons beside the text, in the editor gutter and the PDF margin
+  pdf.bus.on("pagerendered", (e) => { if (S.sync) S.sync.want(e.pageNumber); });
   statusMarks = new StatusMarks({ cm, pdf, S, curLineOf, placeOf, select: (sel) => select(sel),
     planMark: (n) => [STATUS_MARK[n.status] || '?', 'st-' + (n.status || 'none')],
     livePlace: planPlace, strayMarkers, createNode,   // plan markers: editor places on disk now; Create node

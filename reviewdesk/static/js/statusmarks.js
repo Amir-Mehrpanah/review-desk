@@ -94,8 +94,8 @@ export class StatusMarks {
   update() {
     const { S } = this.app;
     const key = S.manifest ? S.manifest.bundle_id : null;
-    if (key !== this.key || S.plan !== this.plan || S.sync !== this.sync || S.labels !== this.labels || S.planCheck !== this.check) {
-      this.key = key; this.plan = S.plan; this.sync = S.sync; this.labels = S.labels; this.check = S.planCheck;
+    if (key !== this.key || S.plan !== this.plan || S.sync !== this.sync || S.sync.rev !== this.rev || S.labels !== this.labels || S.planCheck !== this.check) {
+      this.key = key; this.plan = S.plan; this.sync = S.sync; this.rev = S.sync.rev; this.labels = S.labels; this.check = S.planCheck;
       this.marks = this.compute();
     }
     this.draw();
@@ -170,17 +170,7 @@ export class StatusMarks {
   }
 
   // the leftmost text on page n (PDF points), from the SyncTeX index
-  pageLeft(n) {
-    const sync = this.app.S.sync;
-    if (this.leftOf && this.leftOf.sync === sync && this.leftOf.map.has(n)) return this.leftOf.map.get(n);
-    if (!this.leftOf || this.leftOf.sync !== sync) this.leftOf = { sync, map: new Map() };
-    const flat = sync.pages[n - 1] || [];
-    let left = Infinity;
-    for (let i = 2; i < flat.length; i += 6) if (flat[i] > 0 && flat[i] < left) left = flat[i];
-    left = Number.isFinite(left) ? left / sync.unit : 72;
-    this.leftOf.map.set(n, left);
-    return left;
-  }
+  pageLeft(n) { return this.app.S.sync.pageLeft(n); }
 
   drawPdf() {
     const { pdf, S } = this.app;

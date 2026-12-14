@@ -234,6 +234,27 @@ class Index:
             self._lines = out
         return self._lines
 
+    def subset(self, file=None, pages=None):
+        """The forward map of one file (`file`) or of the given 1-based pages, as lines(),
+        with each page's leftmost text x in PDF points: {"lines": {...}, "left": {page: x}}.
+        What the page needs: the places of the plan marks and comments it draws now."""
+        out, left, u = {}, {}, float(self.unit)
+        wanted = [p for p in (pages or []) if 1 <= p <= len(self.pages)]
+        for n in wanted:
+            flat = self.pages[n - 1]
+            xs = [flat[i + 2] for i in range(0, len(flat), 6) if flat[i + 2] > 0]
+            left[str(n)] = min(xs) / u if xs else 72
+        if file is not None:
+            if file in self.lines():
+                out[file] = self.lines()[file]
+        else:
+            for name, by_line in self.lines().items():
+                for line, rects in by_line.items():
+                    keep = [r for r in rects if r[0] in wanted]
+                    if keep:
+                        out.setdefault(name, {})[line] = keep
+        return {"lines": out, "left": left}
+
     def forward(self, name, line):
         """Source line -> the rects of exactly that line, sorted by page, y, x.
 

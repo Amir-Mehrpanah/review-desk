@@ -4,22 +4,72 @@
 //   (Index.lines: {file: {line: [[page, x, y, w, h]]}}, PDF points from the top-left,
 //   sorted by page, y, x); a line typeset nothing: none.
 // - inverse: a PDF point's source line is asked for (main.js inverse: synctex/inverse).
-// `raw` (the bundle's index: {unit, files, pages}) stays here as `unit` and `pages` for
-// the plan marks' page margin (statusmarks.js pageLeft).
 
 export class SyncIndex {
-  constructor(raw, lines) {
-    this.unit = (raw && raw.unit) || 10;
-    this.pages = (raw && raw.pages) || [];
-    this.lines = (lines && lines.lines) || {};
+  // `url`: the bundle's synctex/lines endpoint. Nothing is loaded with the page: the places
+  // come per open file (ensureFile) and per rendered page (ensurePages, with its left margin
+  // for the plan marks), the file names that typeset anything once (names); `onload` runs
+  // when something arrived, so the marks draw again.
+  constructor(url, get, onload) {
+    this.url = url; this.get = get; this.onload = onload || (() => {});
+    this.files = {};          // file -> {line: rects}, the whole file
+    this.pageLines = {};      // file -> {line: {page: rects}}, of the pages loaded
+    this.left = {};           // page -> leftmost text x (PDF points)
+    this.pagesDone = new Set();
+    this.asked = new Map();
+    this.names = null;        // Set of files with typeset lines, once known
+    this.rev = 0;
   }
 
-  has(name) { return Object.prototype.hasOwnProperty.call(this.lines, name); }
+  once(key, query, take) {
+    if (!this.asked.has(key)) {
+      this.asked.set(key, this.get(`${this.url}?${query}`).then((d) => { take(d); this.rev++; this.onload(); })
+        .catch(() => this.asked.delete(key)));
+    }
+    return this.asked.get(key);
+  }
+
+  loadNames() { return this.once('names', 'names=1', (d) => { this.names = new Set(d.files); }); }
+
+  ensureFile(name) {
+    return this.once('f:' + name, 'file=' + encodeURIComponent(name), (d) => { Object.assign(this.files, d.lines); });
+  }
+
+  ensurePages(pages) {
+    const todo = pages.filter((n) => !this.pagesDone.has(n));
+    if (!todo.length) return Promise.resolve();
+    todo.forEach((n) => this.pagesDone.add(n));
+    return this.once('p:' + todo.join(), 'pages=' + todo.join(','), (d) => {
+      Object.assign(this.left, d.left);
+      for (const [f, by] of Object.entries(d.lines)) {
+        for (const [line, rects] of Object.entries(by)) {
+          const mine = ((this.pageLines[f] || (this.pageLines[f] = {}))[line] || (this.pageLines[f][line] = {}));
+          for (const r of rects) (mine[r[0]] || (mine[r[0]] = [])).push(r);   // by page: the server's order within it
+        }
+      }
+    });
+  }
+
+  // a rendered page wants its places: the pages rendered together go in one request
+  want(n) {
+    (this.queue || (this.queue = new Set())).add(n);
+    if (!this.timer) this.timer = setTimeout(() => { const q = [...this.queue]; this.queue = null; this.timer = 0; this.ensurePages(q); }, 20);
+  }
+
+  // does the build hold anything of this file (true until the names are known)
+  has(name) { return this.names ? this.names.has(name) : true; }
+
+  pageLeft(n) { return this.left[n] === undefined ? 72 : this.left[n]; }
 
   // Source line -> the rects [{page, line, x, y, w, h}] of exactly that line (the server's
-  // order); [] when the line typeset nothing or the file is not in the index.
+  // order); [] when the line typeset nothing, the file is not in the index, or its place is
+  // not loaded yet (the marks draw again when it is).
   forward(name, line) {
-    const rects = (this.has(name) && this.lines[name][line]) || [];
+    let rects = (this.files[name] || {})[line];
+    if (!rects) {   // the pages loaded: in page order
+      const by = (this.pageLines[name] || {})[line] || {};
+      rects = Object.keys(by).map(Number).reduce((all, n) => all.concat(by[n]), []);
+    }
     return rects.map(([page, x, y, w, h]) => ({ page, line, x, y, w, h }));
   }
 }
