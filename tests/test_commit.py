@@ -349,7 +349,7 @@ class StaleBaseTest(unittest.TestCase):
                 # a browser save: marked against the new HEAD; no PDF bar (a bundle without a TeX run has no line marks)
                 loaded = client.call("/api/p/demo/file?path=" + PATH)[1]
                 self.assertEqual(client.call("/api/p/demo/file", {"path": PATH, "text": "% top\n" + loaded["text"],
-                                                                 "base_sha": loaded["sha"]})[0], 200)
+                                                                 "base_sha": loaded["sha"], "steps": [[[0, 0, "% top\n"]]]})[0], 200)
                 body = client.call("/api/p/demo/diff?path=" + PATH)[1]
                 self.assertEqual([(h["kind"], h["start"]) for h in body["hunks"]], [("added", 1)])
                 self.assertEqual(body["hunks"][0]["bars"], [])

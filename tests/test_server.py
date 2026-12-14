@@ -379,7 +379,8 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(loaded["same_as_published"])
         new_text = "% a new first line\n" + loaded["text"]
         status, saved, _ = client.call("/api/p/demo/file", {"path": "sec/intro.tex", "text": new_text,
-                                                            "base_sha": loaded["sha"], "author": "Mallory"})
+                                                            "base_sha": loaded["sha"], "author": "Mallory",
+                                                            "steps": [[[0, 0, "% a new first line\n"]]]})
         self.assertEqual(status, 200, saved)
         self.assertTrue(saved["changed"])
         self.assertEqual(saved["repo"]["changed"], ["sec/intro.tex"])

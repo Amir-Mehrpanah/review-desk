@@ -280,7 +280,7 @@ def add_node(plan_dir, tree, taken, file_name, text, line, parent_id, save, main
     of `file_name` (its text `text`; `main`: the main file) under `parent_id`:
     the plan file `<parent>-p<N>` (next_id, `taken`: the ids not to use again;
     node_text) and the text with its marker above that line, given to
-    `save(new text)`; when the save fails the plan file is removed again.
+    `save(new text, [the edit operation])`; when the save fails the plan file is removed again.
     PlanNodeError when the line is not the first line of a prose paragraph,
     the paragraph has a marker above it, or `parent_id` is no plan node.
     -> the new node id"""
@@ -297,7 +297,7 @@ def add_node(plan_dir, tree, taken, file_name, text, line, parent_id, save, main
     write_node(plan_dir, tree, node_id, parent_id, file_name, parent["status"],
                number=title_number(parent["title"]), words=para["words"])
     try:
-        save(insert_marker(text, line, node_id))
+        save(insert_marker(text, line, node_id), [marker_op(text, line, node_id)])
     except BaseException:
         os.unlink(os.path.join(plan_dir, node_id + ".md"))
         raise
@@ -367,11 +367,17 @@ def create_node(plan_dir, tree, files, read_file, file_name, line, node_id, main
     return parent
 
 
-def insert_marker(text, line, node_id):
-    """The text with the marker of `node_id` inserted above line `line` (1-based)."""
+def marker_op(text, line, node_id):
+    """The edit operation (journal.py) that inserts the marker of `node_id` above line `line` (1-based)."""
     parts = text.split("\n")
     end = "\r" if parts[line - 1].endswith("\r") else ""
-    return "\n".join(parts[:line - 1] + ["% plan: " + node_id + end] + parts[line - 1:])
+    return [sum(len(p) + 1 for p in parts[:line - 1]), 0, "% plan: " + node_id + end + "\n"]
+
+
+def insert_marker(text, line, node_id):
+    """The text with the marker of `node_id` inserted above line `line` (1-based)."""
+    offset, _, inserted = marker_op(text, line, node_id)
+    return text[:offset] + inserted + text[offset:]
 
 
 def next_id(plan_dir, parent, taken=()):

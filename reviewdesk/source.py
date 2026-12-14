@@ -31,7 +31,8 @@ import stat
 import subprocess
 import tempfile
 
-from . import diff, repo
+from . import anchor, diff, repo
+from . import journal as journal_mod
 from . import merge as merge_mod
 
 MAX_MESSAGE = 2000
@@ -41,6 +42,7 @@ class Source:
     def __init__(self, top, prefix):
         self.top = top
         self.prefix = prefix
+        self.journal = None       # journal.Journal: when set, every write here records its exact edit operations
 
     @classmethod
     def at(cls, latex_root):
@@ -108,7 +110,38 @@ class Source:
             merged = merge_mod.merge(base, text, disk)
         return dict(merged, disk=disk, sha=current_sha)
 
-    def save(self, path, text, base_sha, base=None, partial=True):
+    @staticmethod
+    def run_steps(before, steps, utf16=False):
+        """(texts, steps): the texts `before` goes through by `steps` (lists of edit operations,
+        journal.py, each on the text the one before made), `before` first, and the steps in
+        characters (`utf16`: they came in UTF-16 code units, as a browser counts). ValueError
+        when an operation is out of range, or cuts a surrogate pair."""
+        texts, chars = [before], []
+        for ops in steps:
+            text = texts[-1]
+            if utf16 and any(ord(c) > 0xFFFF for c in text):
+                at, unit = {}, 0
+                for i, c in enumerate(text + "\0"):
+                    at[unit] = i
+                    unit += 2 if ord(c) > 0xFFFF else 1
+                try:
+                    ops = [[at[o[0]], at[o[0] + o[1]] - at[o[0]], o[2]] for o in ops]
+                except (KeyError, TypeError, IndexError):
+                    raise ValueError("an operation is out of range or inside a character")
+            chars.append(ops)
+            texts.append(journal_mod.apply_ops(text, ops))
+        return texts, chars
+
+    def record(self, path, texts, steps, kind):
+        """Append one journal entry per step (when there is a journal): `texts` from run_steps."""
+        if self.journal:
+            for i, ops in enumerate(steps):
+                a, b = anchor.text_id(texts[i]), anchor.text_id(texts[i + 1])
+                if a != b:
+                    self.journal.append({"file": path, "before": a, "after": b, "ops": ops,
+                                         "by": {"kind": kind}, "text": texts[i]})
+
+    def save(self, path, text, base_sha, base=None, partial=True, steps=None, kind="desk", utf16=False):
         """Write `text` into the working-tree file; nothing is committed or staged.
 
         `base_sha` is the blob id the editor loaded and `base` its text: if the file
@@ -116,6 +149,12 @@ class Source:
         it by paragraph (merge). A paragraph both changed keeps the disk's text and
         is named in "conflicts"; with `partial` False such a paragraph is a Conflict
         and nothing is written. No `base` of that blob id: Conflict, nothing written.
+
+        With a journal, `steps` are required: the exact edit operations (journal.py) that turned
+        the text the writer started from (`base`) into `text`, one list per change, each on
+        the text the one before made. They must produce `text` (else Conflict, nothing written);
+        they are recorded as they are, by `kind`, when the file on disk is that text, else the
+        operations the merge applied to the disk's text are.
         -> {"sha", "changed", "text": the text written, "conflicts": [{"start", "end"}],
             "editor": the merged text with the editor's own paragraphs where they conflict}"""
         full = self.path_of(path)
@@ -123,6 +162,18 @@ class Source:
         if current is None:
             raise repo.Conflict("{} is not in the working tree any more; nothing was written".format(path))
         merged = {"written": text, "text": text, "conflicts": []}
+        texts = None
+        if self.journal:
+            start = base if base_sha != current_sha else current.decode("utf-8")
+            try:
+                if steps is None or start is None:
+                    raise ValueError("none were sent")
+                texts, steps = self.run_steps(start, steps, utf16)
+                if texts[-1] != text:
+                    raise ValueError("they do not produce the text")
+            except ValueError as error:
+                raise repo.Conflict("the edit operations of {} do not match the text sent ({}); nothing "
+                                    "was written".format(path, error))
         if base_sha != current_sha:
             if base is None or repo.blob_sha(base.encode("utf-8")) != base_sha:
                 raise repo.Conflict("{} changed on disk since you opened it; nothing was written".format(path))
@@ -136,6 +187,11 @@ class Source:
         if data == current:
             return dict(out, sha=current_sha, changed=False)
         self._write(full, data)
+        if merged.get("ops") is not None:        # merged onto a changed disk: what was applied to it
+            disk = current.decode("utf-8")
+            self.record(path, [disk, text], [merged["ops"]], kind)
+        elif texts:
+            self.record(path, texts, steps, kind)
         return dict(out, sha=repo.blob_sha(data), changed=True)
 
     @staticmethod
@@ -247,16 +303,23 @@ class Source:
             raise repo.Conflict("no changes against HEAD in {}; nothing was discarded".format(path))
         if hunk is None:
             new = head
+            try:
+                got, ops = diff.apply_hunks_ops(work, head, [diff.reverse(h) for h in diff.hunks(head, work)])
+            except diff.Mismatch:
+                got = None
+            if got != head:
+                ops = [[0, len(work), head]]                # the hunks do not give HEAD: the whole text replaced
         else:
             try:
                 if not diff.current([hunk], head, work):
                     raise diff.Mismatch("the change is not one of its changes against HEAD any more", hunk)
-                new = diff.apply_hunks(work, head, [diff.reverse(hunk)])
+                new, ops = diff.apply_hunks_ops(work, head, [diff.reverse(hunk)])
             except diff.Mismatch as error:
                 raise repo.Conflict("HEAD of {} changed since the desk showed this change ({}). Reload; "
                                     "nothing was discarded".format(path, error))
         out = new.encode("utf-8")
         self._write(self.path_of(path), out)
+        self.record(path, [work, new], [ops], "desk")
         return {"sha": repo.blob_sha(out)}
 
 def conflict_lines(conflicts):

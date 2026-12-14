@@ -1,0 +1,146 @@
+"""Every write the desk makes to a source file records its exact edit operations (journal.py)."""
+import tempfile
+import unittest
+
+from reviewdesk import anchor, diff, journal, merge, planmarks, repo, source
+from tests import helpers
+from tests.test_commit import PATH, SourceCase
+
+
+def blob(text):
+    return anchor.text_id(text)
+
+
+class MergeOpsTest(unittest.TestCase):
+    def check(self, base, mine, theirs):
+        got = merge.merge(base, mine, theirs)
+        self.assertEqual(journal.apply_ops(theirs, got["ops"]), got["written"])
+        return got
+
+    def test_ops_turn_the_disk_into_what_is_written(self):
+        base = "a\n\nb\n\nc\n"
+        got = self.check(base, "a\n\nB\n\nc\n", "A\n\nb\n\nc\n")
+        self.assertEqual(got["written"], "A\n\nB\n\nc\n")
+        self.assertEqual(got["ops"], [[3, 1, "B"]])
+        self.assertEqual(self.check(base, base, "A\n\nb\n\nc\n")["ops"], [])
+        self.assertEqual(self.check(base, "a\n\nb\n\nc\n\nd\n", "a\n\nb\n\nc\n\ne\n")["ops"][0][1], 0)  # both add: an insertion
+        self.check(base, "a\n\nX\n\nc\n", "a\n\nY\n\nc\n")                                    # a conflict: the disk's kept
+
+
+class HunkOpsTest(unittest.TestCase):
+    def test_ops_are_the_edits_of_the_hunks(self):
+        head, work = "a\nb\nc\nd\n", "A\nb\nc\nD\n"
+        for hunks in (diff.hunks(head, work), diff.hunks(head, work)[:1]):
+            text, ops = diff.apply_hunks_ops(head, work, hunks)
+            self.assertEqual(journal.apply_ops(head, ops), text)
+        self.assertEqual(diff.apply_hunks_ops(head, work, diff.hunks(head, work))[1], [[0, 2, "A\n"], [6, 2, "D\n"]])
+        text, ops = diff.apply_hunks_ops("a\nb", "a\nb\nc\n", diff.hunks("a\nb", "a\nb\nc\n"))   # a last line gains "\n"
+        self.assertEqual(journal.apply_ops("a\nb", ops), text)
+
+    def test_marker_op(self):
+        text = "x\n\ny\n"
+        op = planmarks.marker_op(text, 3, "n-p1")
+        self.assertEqual(journal.apply_ops(text, [op]), planmarks.insert_marker(text, 3, "n-p1"))
+        self.assertEqual(op, [3, 0, "% plan: n-p1\n"])
+
+
+class SourceWritesTest(SourceCase):
+    def entries(self):
+        return journal.Journal(self.data, "demo").entries(PATH)
+
+    def read(self):
+        with open(self.file, encoding="utf-8") as handle:
+            return handle.read()
+
+    def save(self, text, steps, sha=None):
+        sha = sha or self.client.call("/api/p/demo/file?path=" + PATH)[1]["sha"]
+        return self.client.call("/api/p/demo/file", {"path": PATH, "text": text, "base_sha": sha, "steps": steps})
+
+    def test_editor_save_records_each_step(self):
+        before = self.read()
+        new = "% top\n" + before.replace("Third.", "Third!")
+        i = before.index("Third.") + len("% top\n")
+        status, out, _ = self.save(new, [[[0, 0, "% top\n"]], [[i + 5, 1, "!"]]])
+        self.assertEqual(status, 200, out)
+        got = self.entries()
+        self.assertEqual([e["by"]["kind"] for e in got], ["editor", "editor"])
+        self.assertEqual(got[0]["before"], blob(before))
+        self.assertEqual(got[0]["ops"], [[0, 0, "% top\n"]])
+        self.assertEqual(got[0]["after"], got[1]["before"])
+        self.assertEqual(got[1]["after"], blob(new))
+        self.assertEqual(self.read(), new)
+
+    def test_steps_that_do_not_make_the_text_refuse_the_save(self):
+        before = self.read()
+        for steps in (None, [], [[[0, 0, "% other\n"]]], [[[999999, 0, "x"]]]):
+            status, out, _ = self.save("% top\n" + before, steps)
+            self.assertEqual(status, 409, (steps, out))
+            self.assertEqual(self.read(), before)
+        self.assertEqual(self.entries(), [])
+
+    def test_offsets_are_utf16_units(self):
+        before = self.read()
+        self.assertEqual(self.save("\U0001F600" + before, [[[0, 0, "\U0001F600"]]])[0], 200)
+        new = "\U0001F600" + before + "!"
+        # after the emoji, offset 2 + len(before) in UTF-16, len(before) + 1 in characters
+        self.assertEqual(self.save(new, [[[len(before) + 2, 0, "!"]]])[0], 200)
+        self.assertEqual(self.entries()[1]["ops"], [[len(before) + 1, 0, "!"]])
+        self.assertEqual(self.save("x" + new, [[[1, 0, "x"]]])[0], 409)    # offset 1 is inside the pair: refused
+        self.assertEqual(self.read(), new)
+
+    def test_merged_save_records_what_the_merge_applied_to_the_disk(self):
+        base = self.read()
+        sha = self.client.call("/api/p/demo/file?path=" + PATH)[1]["sha"]
+        disk = base.replace("Third.", "Third, on disk.")
+        helpers.write(self.file, disk)
+        mine = base.replace("First paragraph, edited.", "First paragraph, mine.")
+        j = base.index("edited.")
+        status, out, _ = self.client.call("/api/p/demo/file", {
+            "path": PATH, "text": mine, "base_sha": sha, "base": base, "steps": [[[j, 7, "mine."]]]})
+        self.assertEqual(status, 200, out)
+        written = self.read()
+        self.assertIn("mine.", written)
+        self.assertIn("on disk.", written)
+        got = self.entries()
+        self.assertEqual(len(got), 1)
+        self.assertEqual((got[0]["before"], got[0]["after"], got[0]["by"]["kind"]),
+                         (blob(disk), blob(written), "editor"))
+        self.assertEqual(journal.apply_ops(disk, got[0]["ops"]), written)
+
+    def test_discard_records_its_ops_as_the_desk(self):
+        body = self.hunks()
+        before = self.read()
+        status, out, _ = self.client.call("/api/p/demo/discard", {"path": PATH, "hunk": body["hunks"][0],
+                                                                  "sha": body["sha"]})
+        self.assertEqual(status, 200, out)
+        got = self.entries()
+        self.assertEqual(len(got), 1)
+        self.assertEqual((got[0]["before"], got[0]["after"], got[0]["by"]["kind"]),
+                         (blob(before), blob(self.read()), "desk"))
+        self.assertEqual(journal.apply_ops(before, got[0]["ops"]), self.read())
+        body = self.hunks()
+        status, out, _ = self.client.call("/api/p/demo/discard", {"path": PATH, "all": True, "sha": body["sha"]})
+        self.assertEqual(status, 200, out)
+        last = self.entries()[-1]
+        self.assertEqual(last["after"], blob(self.read()))
+        self.assertEqual(last["by"]["kind"], "desk")
+        self.assertEqual(self.read(), helpers.INTRO)
+
+
+class SourceDirectTest(unittest.TestCase):
+    def test_no_journal_no_steps_needed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, data, top = helpers.make_project(tmp)
+            src = source.Source.at(project["latex_root"])
+            text, sha = src.read("sec/intro.tex")
+            self.assertTrue(src.save("sec/intro.tex", text.decode() + "x", sha)["changed"])
+            src.journal = journal.Journal(data, "demo")
+            sha = src.read("sec/intro.tex")[1]
+            with self.assertRaises(repo.Conflict):
+                src.save("sec/intro.tex", "y", sha)
+            self.assertTrue(src.save("sec/intro.tex", "y", sha, steps=[[[0, len(text) + 1, "y"]]])["changed"])
+            self.assertEqual(src.journal.entries("sec/intro.tex")[0]["by"], {"kind": "desk"})
+
+
+if __name__ == "__main__":
+    unittest.main()

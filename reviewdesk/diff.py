@@ -64,7 +64,7 @@ import subprocess
 import tempfile
 from collections import Counter
 
-from . import headings, planmarks
+from . import headings, journal, planmarks
 
 KINDS = {"replace": "modified", "insert": "added", "delete": "deleted"}
 HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
@@ -417,7 +417,13 @@ def _bare(line):
 
 
 def apply_hunks(base_text, work_text, hunks):
-    """`base_text` with these hunks applied, the new lines taken from `work_text`
+    """`base_text` with these hunks applied (apply_hunks_ops without the operations)."""
+    return apply_hunks_ops(base_text, work_text, hunks)[0]
+
+
+def apply_hunks_ops(base_text, work_text, hunks):
+    """(text, ops): `base_text` with these hunks applied, the new lines taken from `work_text`;
+    ops are the exact edit operations on `base_text` (journal.py: [offset, deleted, inserted]).
     (for Commit: base is the file at HEAD, work the working-tree file).
 
     Each hunk must fit both: the base has its old lines at `old_start`, the work
@@ -426,6 +432,10 @@ def apply_hunks(base_text, work_text, hunks):
     caller's check (`current`)."""
     base, work = _keep_ends(base_text), _keep_ends(work_text)
     base_bare, work_bare = [_bare(x) for x in base], [_bare(x) for x in work]
+    starts = [0]
+    for line in base:
+        starts.append(starts[-1] + len(line))
+    ops = []
     # last first, so the places of those before stay; an insertion and a deletion at one old line in
     # text order (the new text's order), so the last first is the one with the later new line
     for hunk in sorted(hunks, key=lambda x: (x["old_start"], x["start"]), reverse=True):
@@ -434,11 +444,22 @@ def apply_hunks(base_text, work_text, hunks):
             raise Mismatch("HEAD no longer has the old lines at line {}".format(o + 1), hunk)
         if work_bare[n:n + len(new)] != new:
             raise Mismatch("the file does not have these lines at line {}".format(n + 1), hunk)
+        ops.append([starts[o], starts[o + len(old)] - starts[o], "".join(work[n:n + len(new)])])
         base[o:o + len(old)] = work[n:n + len(new)]
     for i in range(len(base) - 1):          # a former last line without "\n" that is no longer last
         if not base[i].endswith("\n"):
             base[i] += "\n"
-    return "".join(base)
+    text = "".join(base)
+    ops.reverse()
+    try:
+        exact = journal.apply_ops(base_text or "", ops) == text
+    except ValueError:
+        exact = False
+    if not exact and ops:                   # the "\n" above joined two edits: one op over their whole span
+        first, last = ops[0][0], ops[-1][0] + ops[-1][1]
+        tail = len(base_text or "") - last
+        ops = [[first, last - first, text[first:len(text) - tail]]]
+    return text, ops
 
 
 def _key(hunk):

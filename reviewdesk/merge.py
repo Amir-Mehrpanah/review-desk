@@ -63,7 +63,8 @@ def _lines(parts):
 def merge(base, mine, theirs):
     """-> {"text": the merged text with mine in a conflicting paragraph (for the editor),
            "written": the merged text with theirs there (safe to write),
-           "conflicts": [{"start", "end"}: 1-based lines of each conflicting paragraph in "text"]}"""
+           "conflicts": [{"start", "end"}: 1-based lines of each conflicting paragraph in "text"],
+           "ops": the edit operations (journal.py) that turn `theirs` into "written"}"""
     old = blocks(base)
     tagged = sorted([(c, "mine") for c in _changes(old, blocks(mine))] +
                     [(c, "theirs") for c in _changes(old, blocks(theirs))],
@@ -75,11 +76,13 @@ def merge(base, mine, theirs):
         else:
             groups.append([(change, side)])
     text, written, conflicts, at = [], [], [], 0
+    ops, written_len, delta = [], 0, 0              # delta: the length change of `ops` so far
     for group in groups:
         lo = min(c[0] for c, _ in group)
         hi = max(c[1] for c, _ in group)
         text.extend(old[at:lo])
         written.extend(old[at:lo])
+        written_len += sum(len(b) for b in old[at:lo])
         ours = _text_of(old, [c for c, s in group if s == "mine"], lo, hi)
         other = _text_of(old, [c for c, s in group if s == "theirs"], lo, hi)
         sides = {s for _, s in group}
@@ -102,7 +105,19 @@ def merge(base, mine, theirs):
             conflicts.append({"start": start, "end": start + max(_lines(ours[a:b]), 1) - 1})
         text.extend(ours)
         written.extend(other)
+        had = "".join(_text_of(old, [c for c, s in group if s == "theirs"], lo, hi))   # in `theirs` now
+        now = "".join(other)
+        if had != now:
+            cut = 0                                 # the text both share at either end is not an edit
+            while cut < min(len(had), len(now)) and had[cut] == now[cut]:
+                cut += 1
+            end = 0
+            while end < min(len(had), len(now)) - cut and had[len(had) - 1 - end] == now[len(now) - 1 - end]:
+                end += 1
+            ops.append([written_len + cut - delta, len(had) - cut - end, now[cut:len(now) - end]])
+            delta += len(now) - len(had)
+        written_len += len(now)
         at = hi
     text.extend(old[at:])
     written.extend(old[at:])
-    return {"text": "".join(text), "written": "".join(written), "conflicts": conflicts}
+    return {"text": "".join(text), "written": "".join(written), "conflicts": conflicts, "ops": ops}

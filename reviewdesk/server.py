@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import anchor, auth as auth_mod, bundle, compile as compile_mod, diff as diff_mod, repo, store, util
 from . import config as config_mod, source as source_mod   # commit
+from . import journal as journal_mod
 from . import goaldata, statusedit   # status edit
 from . import plantree, planmarks   # plan markers: paragraph changes and their one-click actions
 from . import plansync   # plan sync: the plan tree brought in line with the sources
@@ -168,6 +169,7 @@ class App:
                 if found is None:
                     return None
                 self.sources[root] = found
+            self.sources[root].journal = journal_mod.Journal(self.data_dir, util.safe_name(project))
             return self.sources[root]
 
     def store(self, project):   # with the project's mention -> model table (store.models_of)
@@ -913,7 +915,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise HttpError(400, "base is required to merge")
                 return self.send_json(source.merge(path, base, text))
             with self.app.lock(project):
-                saved = source.save(path, text, str(body.get("base_sha", "")), base)
+                steps = body.get("steps")
+                saved = source.save(path, text, str(body.get("base_sha", "")), base,
+                                    steps=steps if isinstance(steps, list) else None, kind="editor", utf16=True)
             if saved.get("changed"):
                 self.app.plan_sync_soon(project)
             saved["repo"] = self.app.disk_status(project, manifest)
@@ -1184,8 +1188,8 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(409, "the paragraph at {}:{} has no plan node to go under: {}".format(path, line, para["reason"]))
         nodes, saved = got["tree"]["nodes"], {}
 
-        def save(new_text):   # a change on disk since the read: merged by paragraph
-            saved.update(source.save(path, new_text, sha, text, partial=False))
+        def save(new_text, ops):   # a change on disk since the read: merged by paragraph
+            saved.update(source.save(path, new_text, sha, text, partial=False, steps=[ops]))
 
         try:
             node_id = planmarks.add_node(got["entry"]["plan_dir"], got["tree"], set(got["markers"].by_id) | set(nodes),

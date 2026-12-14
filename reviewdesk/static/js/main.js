@@ -262,6 +262,29 @@ function replaceText(doc, text) {
   doc.replaceRange(text.slice(a, text.length - b), doc.posFromIndex(a), doc.posFromIndex(old.length - b), '+disk');
 }
 
+// The exact edits since the text last saved or loaded (entry.saved), for the save: entry.steps is
+// one [[offset, deleted, inserted]] per CodeMirror change, each on the text the one before made
+// (UTF-16 offsets; the server converts and checks them). entry.shadow is the text after the last change.
+function trackChanges(entry) {
+  entry.doc.on('change', (doc, ch) => {
+    const text = entry.shadow;
+    let off = 0;
+    for (let l = 0; l < ch.from.line; l++) off = text.indexOf('\n', off) + 1;
+    off += ch.from.ch;
+    const deleted = ch.removed.join('\n').length, inserted = ch.text.join('\n');
+    entry.steps.push([[off, deleted, inserted]]);
+    entry.shadow = text.slice(0, off) + inserted + text.slice(off + deleted);
+  });
+  rebase(entry);
+}
+// The editor's text is not a sequence of recorded edits of entry.saved (it was just replaced as a
+// whole): the one edit that replaces all of it.
+function rebase(entry) {
+  const text = entry.doc.getValue();
+  entry.shadow = text;
+  entry.steps = text === entry.saved ? [] : [[[0, entry.saved.length, text]]];
+}
+
 // A paragraph changed both on disk and in the editor (the server's merge by paragraph): the
 // editor keeps its own text there, unsaved, with an amber background on its lines; the disk
 // keeps the other text until the next save writes the editor's. The marks go at that save.
@@ -295,6 +318,7 @@ async function syncFromDisk(path, diskSha) {
     if (S.docs.get(path) !== entry || entry.saving || entry.doc.getValue() !== mine) return;   // typed meanwhile: the next poll merges
     entry.sha = out.sha; entry.saved = out.disk;
     replaceText(entry.doc, out.text);
+    rebase(entry);
     markConflicts(entry, path, out.conflicts);
     entry.dirty = entry.doc.getValue() !== entry.saved;
     if (S.current === path) { drawCommentMarks(); if (statusMarks) statusMarks.drawGutter(); updateFileState(); }
@@ -309,6 +333,7 @@ async function syncFromDisk(path, diskSha) {
   doc.setValue(data.text);
   setPubLines(doc, data.line_map);
   doc.clearHistory();                       // no undo back to the old text
+  rebase(entry);
   doc.setCursor(cursor, null, { scroll: false });
   entry.dirty = false;
   refreshPlanCheck();                       // plan markers: a load of the disk's text
@@ -336,6 +361,7 @@ async function openFile(path, at = {}) {
     const data = await api(`/api/p/${S.project}/file?path=${encodeURIComponent(path)}`);
     const doc = CM.Doc(data.text, 'stex');
     entry = { doc, sha: data.sha, saved: data.text, dirty: false };
+    trackChanges(entry);
     setPubLines(doc, data.line_map);
     doc.clearHistory();
     S.docs.set(path, entry);
@@ -468,7 +494,8 @@ async function save() {
   const text = entry.doc.getValue();
   entry.saving = true;
   try {
-    const out = await api(`/api/p/${S.project}/file`, { path, text, base_sha: entry.sha, base: entry.saved });
+    const sent = entry.steps.length;
+    const out = await api(`/api/p/${S.project}/file`, { path, text, base_sha: entry.sha, base: entry.saved, steps: entry.steps });
     const conflicts = out.conflicts || [], editor = conflicts.length ? out.editor : out.text;
     // based: the editor's text is now an edit of the text written. Else it still is an edit of
     // the old base, which is kept, and the next /live poll merges it onto the disk (syncFromDisk)
@@ -484,7 +511,11 @@ async function save() {
         else based = false;
       }
     }
-    if (based) { entry.sha = out.sha; entry.saved = out.text; }
+    if (based) {
+      entry.sha = out.sha; entry.saved = out.text;
+      if (out.text === text) entry.steps = entry.steps.slice(sent);   // typed since: still exact edits of the text saved
+      else rebase(entry);
+    }
     entry.dirty = entry.doc.getValue() !== entry.saved; entry.saving = false;
     S.repo = out.repo;
     if (diffDesk) diffDesk.update();   // diff gutter
