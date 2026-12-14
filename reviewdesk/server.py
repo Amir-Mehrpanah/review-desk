@@ -6,6 +6,7 @@ name, so it is reachable only from this machine or through an ssh tunnel.
 Every write is stamped with the user of the session cookie.
 """
 import gzip
+import zlib
 import hashlib
 import json
 import mimetypes
@@ -92,6 +93,7 @@ class App:
         self.words_cache = {}
         self.plan_lock = threading.Lock()   # the live plan (App.plan): per project, its key and JSON
         self.plan_cache = {}
+        self.plan_light_cache = {}
         self.sync_lock = threading.Lock()   # SyncTeX lookups: the last bundle's index and its gzipped lines
         self.sync_cache = None
         self.sources = {}                        # latex_root -> Source, see source()
@@ -202,6 +204,22 @@ class App:
         if data is None:
             data, sha = published, repo.blob_sha(published)
         return data.decode("utf-8", errors="replace"), sha, published.decode("utf-8", errors="replace")
+
+    def plan_light(self, project, directory, manifest):
+        """The live plan without the nodes' text (body): what the page's JS reads. The text comes
+        server-rendered with the node's detail (ui/detail). Kept per plan data."""
+        data = self.plan(project, directory, manifest)
+        with self.plan_lock:
+            cached = self.plan_light_cache.get(project)
+            if cached and cached[0] is data:
+                return cached[1]
+        plan = json.loads(data.decode("utf-8"))
+        for node in (plan.get("nodes") or {}).values():
+            node.pop("body", None)
+        light = json.dumps(plan).encode()
+        with self.plan_lock:
+            self.plan_light_cache[project] = (data, light)
+        return light
 
     def plan(self, project, directory, manifest):
         """The plan tree as it is on disk now (bundle.live_plan: every plan file and goal
@@ -600,8 +618,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(self.labels_data(directory))
                 return self.send_file(path, "application/json", {"Cache-Control": "no-cache"})
             if get and what == "plan" and not rest:   # the plan on disk now (App.plan)
-                return self.send_body(self.app.plan(project, directory, manifest), "application/json; charset=utf-8",
-                                      headers={"Cache-Control": "no-store"})
+                light = self.app.plan_light(project, directory, manifest)
+                return self.send_body(light, "application/json; charset=utf-8", headers={
+                    "Cache-Control": "no-cache", "ETag": '"{:x}"'.format(zlib.crc32(light))})
             if get and what == "hitl" and not rest:
                 return self.send_file(os.path.join(directory, what + ".json"), "application/json",
                                       {"Cache-Control": "no-cache"})
@@ -737,7 +756,7 @@ class Handler(BaseHTTPRequestHandler):
         with open(os.path.join(directory, "hitl.json"), encoding="utf-8") as handle:
             hitl = json.load(handle)
         boot = {"project": project, "manifest": self.manifest_data(project, manifest),
-                "plan": json.loads(self.app.plan(project, directory, manifest)), "hitl": hitl,
+                "plan": json.loads(self.app.plan_light(project, directory, manifest)), "hitl": hitl,
                 "labels": self.labels_data(directory), "settings": self.settings_data(project, user),
                 "plancheck": self.plan_check_data(project, directory, manifest),
                 "grounding": self.grounding_data(project, directory, manifest),
