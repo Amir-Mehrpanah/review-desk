@@ -2135,7 +2135,7 @@ function wire() {
   cm.on('scroll', keepPlace);
   window.addEventListener('pagehide', storePlace);
   window.addEventListener('beforeunload', (ev) => { if (dirtyFiles().length) { ev.preventDefault(); ev.returnValue = ''; } });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && S.project) refreshReview().catch(() => {}); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && S.project) { refreshReview().catch(() => {}); pollBuild(); } });   // the build state too: only /live's stamp brings it otherwise
   wireComments();
   // what held a refresh back ended (busyTyping): the refresh skipped meanwhile (catchUp)
   $('detail').addEventListener('compositionstart', () => { composing = true; });

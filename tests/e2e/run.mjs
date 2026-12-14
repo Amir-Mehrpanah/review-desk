@@ -2701,10 +2701,10 @@ section('compile', 'Compile and the compile levels, the LaTeX engine', async () 
     await page.click('#build-close');
     // a part compile that runs as a full one (compile.py reads the reason from the publish log):
     // the last build shown as such a running build; the next poll brings the real state back
-    await page.route('**/api/p/*/status', async (route) => {
+    await page.route('**/api/p/*/compile', async (route) => {
       const res = await route.fetch(), body = await res.json();
-      const b = body.compile.build;
-      body.compile.build = Object.assign({}, b, { state: 'running', level: 'part', elapsed: 3, started_at: Date.now() / 1000,
+      const b = body.build;
+      body.build = Object.assign({}, b, { state: 'running', level: 'part', elapsed: 3, started_at: Date.now() / 1000,
         full_build: 'sections/intro.tex is in no top-level part' });
       await route.fulfill({ response: res, json: body });
     });
