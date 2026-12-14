@@ -214,10 +214,9 @@ class App:
             if cached and cached[0] is data:
                 return cached[1]
         plan = json.loads(data.decode("utf-8"))
-        for node in (plan.get("nodes") or {}).values():
-            node.pop("body", None)
-            node.pop("goal", None)
-        light = json.dumps(plan).encode()
+        keep = ("id", "title", "status", "note", "source")   # what the marks draw; the rest comes with the node's detail
+        plan["nodes"] = {key: {k: node[k] for k in keep if k in node} for key, node in (plan.get("nodes") or {}).items()}
+        light = json.dumps(plan, separators=(",", ":")).encode()
         with self.plan_lock:
             self.plan_light_cache[project] = (data, light)
         return light
