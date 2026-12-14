@@ -1193,13 +1193,16 @@ function ago(iso) {
 // The build's status, a plan node's or an item's detail (its angles, a 304 when unchanged) and
 // (comments, unless false: htmx polls the list itself) the comments list; a change of the
 // threads is shown by onThreads (desk:threads).
-async function refreshReview(force, comments = true, detail = true) {
+// (status: false on the periodic round: /live's stamps tell when the repo or the build changed)
+async function refreshReview(force, comments = true, detail = true, withStatus = true) {
   if (!S.project) return;
-  const [status] = await Promise.all([embedded(S.project, 'status', `/api/p/${S.project}/status`), comments ? reloadComments() : null, detail ? refreshDetail() : null]);
+  const fresh = S.repoFresh; S.repoFresh = false;   // the manifest just fetched carries the repo state
+  const [status] = await Promise.all([withStatus ? (fresh ? { bundle: S.manifest.bundle_id, repo: S.repo } : api(`/api/p/${S.project}/status`)) : null, comments ? reloadComments() : null, detail ? refreshDetail() : null]);
+  if (!status) return;
   S.repo = status.repo;
+  if (!B.info) pollBuild();         // the build state: its own request, then /live's build stamp
   const watched = B.watch;          // a build this page saw running reloads the page itself (buildDone)
-  if (!B.reloading) showBuild(status.compile);
-  const fromBuild = status.compile && status.compile.build && status.compile.build.bundle === status.bundle;
+  const compile = B.info, fromBuild = compile && compile.build && compile.build.bundle === status.bundle;
   if (status.bundle !== S.manifest.bundle_id && !(fromBuild && watched)) newBundle(status.bundle);
   updateStale();
   if (statusMarks) statusMarks.update();   // status marks: a new plan after a republish
@@ -1210,7 +1213,7 @@ async function loadProject(id) {
   S.project = id; placed = false;
   // the server renders this project's comments in the page next time (server.py index)
   document.cookie = `rd_project=${encodeURIComponent(id)}; path=/; max-age=31536000; SameSite=Strict`;
-  S.docs.clear(); S.selected = null; S.planCheck = null; S.planExtra = null; S.planStamp = undefined; S.planFiles = undefined; S.planSync = undefined;
+  S.docs.clear(); S.selected = null; S.planCheck = null; S.planExtra = null; S.planStamp = undefined; S.planFiles = undefined; S.planSync = undefined; S.repoStamp = S.buildStamp = undefined;
   clearEditor();
   const loading = say('Loading…');   // cleared at the end unless the reviewer was told something meanwhile (a save)
   await Promise.all([fetchBundle(id), loadSettings(id), reloadLists(['plan-list', 'hitl-list'])]);
@@ -1263,7 +1266,7 @@ async function loadLabels({ keys, file }) {
 async function fetchBundle(id) {
   const [info, plan] = await Promise.all([
     embedded(id, 'manifest', `/api/p/${id}/manifest`), embedded(id, 'plan', `/api/p/${id}/plan`)]);
-  S.manifest = info.manifest; S.repo = info.repo; S.plan = plan; S.hitl = { sections: [], items: [] };   // (items: those fetched, hitlpane.js)
+  S.manifest = info.manifest; S.repo = info.repo; S.repoFresh = true; S.plan = plan; S.hitl = { sections: [], items: [] };   // (items: those fetched, hitlpane.js)
   S.sync = new SyncIndex(`/api/p/${id}/synctex/lines`, api, () => {   // the forward lookups (sync.js) come after the first paint
     if (S.project !== id) return;
     drawFiles(); updatePins(); if (statusMarks) statusMarks.update();
@@ -1397,6 +1400,11 @@ async function pollLive() {
     $('bundle-info').textContent = 'The desk was updated. Reload the page to use the new version.';
     $('bundle-info').classList.add('warn-text');
   }
+  // the repo (a source file changed on disk) or the build (one started, finished) changed: the details come
+  const repoStamp = JSON.stringify([live.bundle, live.files_digest]), buildStamp = JSON.stringify(live.build);
+  if (S.repoStamp !== undefined && repoStamp !== S.repoStamp) refreshReview(false, false, false).catch(() => {});
+  if (S.buildStamp !== undefined && buildStamp !== S.buildStamp && !B.poll) pollBuild();
+  S.repoStamp = repoStamp; S.buildStamp = buildStamp;
   if (live.bundle !== S.manifest.bundle_id) newBundle(live.bundle);
   else if (groundingMarks && live.grounding !== groundingMarks.stamp) await groundingMarks.load(S.project);
   // HEAD moved (a commit made outside the desk): the change bars are against the new HEAD
@@ -1653,11 +1661,25 @@ function markFile() {
 // "Ask Claude" button and any request without a mention ask it (store.py).
 const modelName = (m) => (m ? m[0].toUpperCase() + m.slice(1) : 'Claude\'s default model');
 
+// the page's start has the engine only (the compile levels); the model and its list come once, when the
+// gear opens or the ask button first shows (ensureSettings)
 async function loadSettings(id) {
   const out = await embedded(id, 'settings', `/api/p/${id}/settings`);
-  S.defaultModel = out.default_model; S.models = out.models;
   S.engine = out.engine; S.engines = out.engines || [];   // the project's LaTeX engine; null: no build
+  if (out.models) { S.defaultModel = out.default_model; S.models = out.models; S.settingsLoaded = id; }
+  else S.settingsLoaded = null;
   drawSettings();
+}
+async function ensureSettings() {
+  if (S.settingsLoaded === S.project) return;
+  const id = S.project; S.settingsLoaded = id;
+  try {
+    const out = await api(`/api/p/${id}/settings`);
+    if (S.project !== id) return;
+    S.defaultModel = out.default_model; S.models = out.models; S.engine = out.engine; S.engines = out.engines || [];
+    drawSettings();
+    if (window.reviewDesk.selComment) window.reviewDesk.selComment.place();
+  } catch (e) { S.settingsLoaded = null; }
 }
 
 const ENGINE_NAMES = { pdflatex: 'pdfLaTeX', xelatex: 'XeLaTeX', lualatex: 'LuaLaTeX' };
@@ -1687,6 +1709,7 @@ function wireSettings() {
   panel.addEventListener('beforetoggle', (ev) => {
     gear.setAttribute('aria-expanded', String(ev.newState === 'open'));
     if (ev.newState !== 'open') return;
+    ensureSettings();
     const r = gear.getBoundingClientRect();
     panel.style.top = `${r.bottom + 4}px`;
     panel.style.right = `${Math.max(4, document.documentElement.clientWidth - r.right)}px`;
@@ -1978,7 +2001,7 @@ function wire() {
     const pending = (S.threads || []).some((t) => t.request);
     if (!pending && Date.now() - lastRefresh < 5 * TIMING.poll) { live.then(() => { polls++; }); return; }
     lastRefresh = Date.now();
-    Promise.all([live, refreshReview(false, false).catch(() => {})]).then(() => { polls++; });
+    Promise.all([live, refreshReview(false, false, true, false).catch(() => {})]).then(() => { polls++; });
   }, TIMING.poll);
 
   // the age of each step shown (a request chip, render.py) goes on between the polls
@@ -2052,7 +2075,7 @@ async function boot() {
   wire();
   // hitlBase(path): the selected hitl item's base revision when `path` is one of its places, else null
   S.fresh = new Set(LISTS.map((l) => l[0]));   // the lists rendered in the page: used as they are when their project is loaded (reloadLists)
-  window.reviewDesk = { S, pdf, cm, layout, openFile, save, refreshPlanCheck, hitlBase: hitl.baseFor,          // for the browser tests and for debugging
+  window.reviewDesk = { ensureSettings, S, pdf, cm, layout, openFile, save, refreshPlanCheck, hitlBase: hitl.baseFor,          // for the browser tests and for debugging
                         timing: TIMING, get polls() { return polls; },
                         get detailState() { return { posting, detailBehind, detailGen, key: detailKey(), sel: S.selected }; } };
   // diff gutter: changes against the hitl item's base or HEAD, in the editor and the PDF (diff.js)

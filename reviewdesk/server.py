@@ -612,7 +612,9 @@ class Handler(BaseHTTPRequestHandler):
                 digest = repo.blob_sha(json.dumps(files, sort_keys=True).encode())
                 opened = {p for p in (query.get("open") or [""])[0].split(",") if p}
                 files = {p: files[p] for p in opened if p in files}
+                running = self.app.builds.status(project)   # build: what the page's build poll needs to see change
                 return self.send_json({"bundle": manifest["bundle_id"],
+                                       "build": [(running[k] or {}).get("id") and [running[k]["id"], running[k].get("state")] for k in ("build", "other")],
                                        "grounding": self.app.grounding(project, directory, manifest)[0],
                                        "head": source.resolve("HEAD") if source else None,
                                        "files": files, "files_digest": digest, "plan": self.plan_stamp(project),   # plan: the plan files on disk
@@ -735,8 +737,7 @@ class Handler(BaseHTTPRequestHandler):
         return {"manifest": dict(manifest, source=source), "repo": self.app.disk_status(project, manifest)}
 
     def status_data(self, project, manifest):
-        return {"bundle": manifest["bundle_id"], "repo": self.app.disk_status(project, manifest),
-                "compile": self.app.builds.status(project)}
+        return {"bundle": manifest["bundle_id"], "repo": self.app.disk_status(project, manifest)}
 
     # what only a citation's card reads: it comes with ui/grounding?id= when the card opens
     CARD_FIELDS = ("claim", "quote", "explanation", "checked", "anchor", "claim_sha256", "paper_status",
@@ -827,14 +828,12 @@ class Handler(BaseHTTPRequestHandler):
         return util.read_json(os.path.join(directory, "hitl.json"), default={"sections": [], "items": []})
 
     def boot_script(self, project, directory, manifest, user):
-        """What the page's start would fetch (manifest, plan, hitl, labels, settings, plancheck, grounding,
-        status), as the endpoints answer it, in one <script type="application/json" id="boot">."""
+        """What the page's start would fetch (manifest, plan, hitl, labels, settings, plancheck, grounding), as the endpoints answer it, in one <script type="application/json" id="boot">."""
         boot = {"project": project, "manifest": self.manifest_data(project, manifest),
                 "plan": json.loads(self.app.plan_light(project, directory, manifest)),
-                "settings": self.settings_data(project, user),
+                "settings": self.engine_info(project),   # the engine only (the compile levels); the model and its list come when the gear opens or the ask button shows
                 "plancheck": self.plan_check_data(project, directory, manifest, []),
-                "grounding": self.grounding_data(project, directory, manifest),
-                "status": self.status_data(project, manifest)}
+                "grounding": self.grounding_data(project, directory, manifest)}
         text = json.dumps(boot, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
         return '<script type="application/json" id="boot">' + text + "</script>"
 

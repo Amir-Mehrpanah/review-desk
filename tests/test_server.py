@@ -62,11 +62,16 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(got)
         boot = json.loads(got.group(1))
         self.assertNotIn("labels", boot)   # the label places come per plan node key and open file (labels?keys=&file=)
+        self.assertNotIn("status", boot)   # the repo state is in the manifest; the build comes by its own request
+        self.assertNotIn("compile", client.call("/api/p/demo/status")[1])
+        self.assertIn("build", client.call("/api/p/demo/live")[1])
         self.assertNotIn("hitl", boot)   # an item comes with its places when selected (hitl/item?id=)
         for key, path in (("manifest", "manifest"), ("plan", "plan"),
-                          ("settings", "settings"), ("plancheck", "plancheck?file="), ("grounding", "grounding"),
-                          ("status", "status")):
+                          ("plancheck", "plancheck?file="), ("grounding", "grounding")):
             self.assertEqual(boot[key], client.call("/api/p/demo/" + path)[1], key)
+        eng = client.call("/api/p/demo/settings")[1]
+        self.assertEqual(boot["settings"], {k: eng[k] for k in ("engine", "engines")})   # the model and its list come when the gear opens
+        self.assertNotIn("models", boot["settings"])
         self.assertNotIn('id="boot"', Client(self.base).call("/")[1].decode())
 
     def test_bound_to_loopback_only(self):

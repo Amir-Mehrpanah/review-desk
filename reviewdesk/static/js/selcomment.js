@@ -97,6 +97,7 @@ export class SelComment {
     this.btn.style.left = left + 'px';
     this.btn.style.top = top + 'px';
     this.ask.hidden = false;
+    if (window.reviewDesk.ensureSettings) window.reviewDesk.ensureSettings();   // the default model comes once, by ajax
     const m = this.app.S.defaultModel;
     this.ask.title = `Ask Claude (Ctrl+Alt+A): ${m ? m[0].toUpperCase() + m.slice(1) : "Claude's default model"}`;
     this.ask.style.left = left + SIZE + GAP + 'px';
