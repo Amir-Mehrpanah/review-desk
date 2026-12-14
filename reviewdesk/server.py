@@ -620,10 +620,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({})
                 return self.send_file(path, "application/json", {"Cache-Control": "no-cache"})
             if get and what == "labels" and not rest:   # the labels' exact places (bundle.label_marks_read); none in an older bundle
-                path = os.path.join(directory, "labels.json")
-                if not os.path.isfile(path):
-                    return self.send_json(self.labels_data(directory))
-                return self.send_file(path, "application/json", {"Cache-Control": "no-cache"})
+                keys = {k for k in (query.get("keys") or [""])[0].split(",") if k}
+                files = set(query.get("file") or [])
+                data = self.labels_data(directory)   # only the asked labels: by key, or all of a file's
+                data["labels"] = [e for e in data["labels"] if e.get("key") in keys or e.get("file") in files]
+                etag = '"labels-{}-{:x}"'.format(manifest["bundle_id"], zlib.crc32(json.dumps(data["labels"], sort_keys=True).encode()))
+                return self.send_json(data, extra={"ETag": etag, "Cache-Control": "private, no-cache"})
             if get and what == "plan" and not rest:   # the plan on disk now (App.plan)
                 light = self.app.plan_light(project, directory, manifest)
                 return self.send_body(light, "application/json; charset=utf-8", headers={
@@ -790,7 +792,7 @@ class Handler(BaseHTTPRequestHandler):
             hitl = json.load(handle)
         boot = {"project": project, "manifest": self.manifest_data(project, manifest),
                 "plan": json.loads(self.app.plan_light(project, directory, manifest)), "hitl": hitl,
-                "labels": self.labels_data(directory), "settings": self.settings_data(project, user),
+                "settings": self.settings_data(project, user),
                 "plancheck": self.plan_check_data(project, directory, manifest),
                 "grounding": self.grounding_data(project, directory, manifest),
                 "status": self.status_data(project, manifest)}

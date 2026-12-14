@@ -61,7 +61,8 @@ class ServerTest(unittest.TestCase):
         got = re.search(r'<script type="application/json" id="boot">(.*?)</script>', body, re.S)
         self.assertTrue(got)
         boot = json.loads(got.group(1))
-        for key, path in (("manifest", "manifest"), ("plan", "plan"), ("hitl", "hitl"), ("labels", "labels"),
+        self.assertNotIn("labels", boot)   # the label places come per plan node key and open file (labels?keys=&file=)
+        for key, path in (("manifest", "manifest"), ("plan", "plan"), ("hitl", "hitl"),
                           ("settings", "settings"), ("plancheck", "plancheck"), ("grounding", "grounding"),
                           ("status", "status")):
             self.assertEqual(boot[key], client.call("/api/p/demo/" + path)[1], key)

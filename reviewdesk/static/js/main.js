@@ -390,6 +390,7 @@ async function openFile(path, at = {}) {
     $('file').textContent = path;
     drawCommentMarks();
     markFile();
+    loadLabels({ file: path });   // that file's label places (for a line that holds only labels)
   }
   updateFileState();
   let line = at.line, endLine = at.end;
@@ -746,6 +747,7 @@ function refreshPlan() {
   return api(`/api/p/${project}/plan`).then((plan) => {
     if (project !== S.project || JSON.stringify(plan) === JSON.stringify(S.plan)) return;
     S.plan = plan;
+    loadLabels({ keys: planLabelKeys(plan).join(',') });
     if (statusMarks) statusMarks.update();
   }).catch(() => {});
 }
@@ -1217,14 +1219,39 @@ async function loadPdf(place) {
   updatePins();
 }
 
+// The \label places the page needs come per plan node key and per open file (GET labels?keys=&file=),
+// not all with the page; a new index replaces S.labels so the status marks redraw.
+function planLabelKeys(plan) {
+  const keys = new Set();
+  for (const n of Object.values((plan && plan.nodes) || {})) {
+    const s = n.source;
+    if (s && s.how === 'label' && s.label) keys.add(s.label);
+  }
+  return [...keys].sort();
+}
+const labelsAsked = new Set();
+async function loadLabels({ keys, file }) {
+  const id = S.project, bundle = S.manifest && S.manifest.bundle_id;
+  const q = new URLSearchParams(); if (keys) q.set('keys', keys); if (file) q.set('file', file);
+  const asked = `${bundle}?${q}`;
+  if ((!keys && !file) || labelsAsked.has(asked)) return;
+  labelsAsked.add(asked);
+  try {
+    const data = await api(`/api/p/${id}/labels?${q}`);
+    if (S.project !== id || !S.manifest || S.manifest.bundle_id !== bundle) return;
+    S.labels = S.labels.with(data);
+    if (statusMarks) statusMarks.update();
+  } catch (e) { labelsAsked.delete(asked); }   // a server without labels: no label has a place
+}
+
 // The bundle's manifest, plan, hitl and SyncTeX index.
 async function fetchBundle(id) {
-  const [info, plan, hitl, sync, syncLines, labels] = await Promise.all([
+  const [info, plan, hitl, sync, syncLines] = await Promise.all([
     embedded(id, 'manifest', `/api/p/${id}/manifest`), embedded(id, 'plan', `/api/p/${id}/plan`), embedded(id, 'hitl', `/api/p/${id}/hitl`),
-    api(`/api/p/${id}/synctex`), api(`/api/p/${id}/synctex/lines`),   // the server's forward lookups (sync.js)
-    embedded(id, 'labels', `/api/p/${id}/labels`).catch(() => null)]);   // a server without labels: no label has a place
+    api(`/api/p/${id}/synctex`), api(`/api/p/${id}/synctex/lines`)]);   // the server's forward lookups (sync.js)
   S.manifest = info.manifest; S.repo = info.repo; S.plan = plan; S.hitl = hitl; S.sync = new SyncIndex(sync, syncLines);
-  S.labels = new LabelIndex(labels);
+  S.labels = new LabelIndex(null);
+  loadLabels({ keys: planLabelKeys(plan).join(',') });   // the places of the plan nodes' labels only
   S.files = new Set(S.manifest.source.files.map((f) => f.path));
   if (groundingMarks) groundingMarks.load(id, embedded(id, 'grounding', `/api/p/${id}/grounding`)).catch((e) => say(e.message, true));   // grounding
   refreshPlanCheck(false);          // plan markers (the plan tree: the page's own, or fetched again by reloadBundle)

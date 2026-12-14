@@ -29,15 +29,19 @@ export class SyncIndex {
 // that holds only labels has no SyncTeX box; its place is its first label's place.
 // data = {labels: [{key, file, line, col, page, x, y} | {key, file, line, col, why}]}
 export class LabelIndex {
-  constructor(data) {
+  constructor(data, more) {
     this.byLine = new Map();
-    for (const e of (data && data.labels) || []) {
+    this.entries = [...((more && more.entries) || []), ...((data && data.labels) || [])];
+    for (const e of this.entries) {
       const k = `${e.file}:${e.line}`;
       if (!this.byLine.has(k)) this.byLine.set(k, []);
       this.byLine.get(k).push(e);
     }
     for (const list of this.byLine.values()) list.sort((a, b) => a.col - b.col);
   }
+
+  // a new index of these and the data's labels: the labels come per plan node key / open file
+  with(data) { return new LabelIndex(data, this); }
 
   // the label `key` on line `line` of `file`, or (no key) the line's first label; null when none
   at(file, line, key) {
