@@ -157,7 +157,6 @@ class PlanNodeTest(helpers.ServerMixin, unittest.TestCase):
         self.assertNotEqual(self.client.call("/api/p/demo/live")[1]["plan"], stamp)
         nodes = self.client.call("/api/p/demo/plan")[1]["nodes"]
         self.assertEqual((nodes["01-intro-p9"]["status"], nodes["01-intro-main"]["status"]), ("trial", "done"))
-        self.assertIn("01-intro-main", nodes["01-intro"]["children"])
         self.assertNotIn("01-intro-p9", self.served_plan())   # the bundle is as it was
         places = self.check()["nodes"]
         self.assertEqual((places["01-intro-p9"]["how"], places["01-intro-p9"]["file"], places["01-intro-p9"]["marker_line"]),

@@ -68,7 +68,7 @@ class CompileServerTest(helpers.ServerMixin, unittest.TestCase):
         before = snapshot(self.top)
         old = client.call("/api/p/demo/status")[1]
         self.assertEqual(old["repo"]["changed"], ["sec/intro.tex"])
-        self.assertTrue(old["compile"]["can_build"])
+        self.assertTrue(client.call("/api/p/demo/compile")[1]["can_build"])
         t0 = time.time()
         status, out, _ = client.call("/api/p/demo/compile", {})
         started = time.time()
@@ -102,7 +102,7 @@ class CompileServerTest(helpers.ServerMixin, unittest.TestCase):
             self.assertIn("Edited in the page.", re.sub(r"\\rdw\{\d+\}", "", handle.read()))
         new = client.call("/api/p/demo/status")[1]
         self.assertEqual((new["bundle"], new["repo"]["changed"]), (done["bundle"], []))
-        self.assertEqual(new["compile"]["build"]["id"], done["id"])
+        self.assertEqual(client.call("/api/p/demo/compile")[1]["build"]["id"], done["id"])
         self.assertEqual(snapshot(self.top), before, "the project itself was written")
         log = os.path.join(self.data, "builds", "demo", done["log"])
         self.assertTrue(os.path.isfile(log))
@@ -167,7 +167,7 @@ class CompileServerTest(helpers.ServerMixin, unittest.TestCase):
             other.login("Ann Lee")
             status, out, _ = other.call("/api/p/demo/compile", {})
             self.assertEqual(status, 400)
-            self.assertFalse(other.call("/api/p/demo/status")[1]["compile"]["can_build"])
+            self.assertFalse(other.call("/api/p/demo/compile")[1]["can_build"])
         finally:
             bare.shutdown()
             bare.server_close()
