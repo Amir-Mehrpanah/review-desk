@@ -748,6 +748,17 @@ function drawList() {
   markRows();
 }
 
+// the selected rows scrolled into view; when the comments row is not there yet (the list arrives by ajax),
+// it stays pending and the next markRows (after the list is swapped in) does it
+let rowScrollPending = false;
+function scrollSelectedRows(ask) {
+  if (ask) rowScrollPending = !!S.selected;
+  if (!rowScrollPending) return;
+  const rows = document.querySelectorAll('#list .row.selected, #side-list .row.selected, #comments-list .row.selected');
+  for (const row of rows) row.scrollIntoView({ block: 'nearest' });
+  if (rows.length) rowScrollPending = false;
+}
+
 // the selected row of each list marked (the server marks it too, from the field pick or sel)
 function markRows() {
   const sel = S.selected || {};
@@ -755,6 +766,7 @@ function markRows() {
     const el = $(list);
     if (el) for (const row of el.querySelectorAll('.row[data-id]')) row.classList.toggle('selected', sel.kind === kind && row.dataset.id === sel.id);
   }
+  scrollSelectedRows(false);
 }
 
 // a fold of the plan tree: the nodes whose fold differs from the default (panes.py Plan.default_collapsed),
@@ -896,7 +908,7 @@ async function select(sel, opts = {}) {
   }
   render();   // a plan node's or an item's detail fetched (drawDetail), unless the panel shows it already
   // selected from the source or the PDF: its row in the lists is scrolled into view
-  for (const row of document.querySelectorAll('#list .row.selected, #side-list .row.selected, #comments-list .row.selected')) row.scrollIntoView({ block: 'nearest' });
+  scrollSelectedRows(true);
   if (opts.stay) return;
   if (sel.kind === 'thread') await loadThreadMark(sel.id);
   const t = sel.kind === 'thread' ? S.threads.find((x) => x.id === sel.id)
