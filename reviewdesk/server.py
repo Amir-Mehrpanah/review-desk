@@ -66,6 +66,9 @@ mimetypes.add_type("application/octet-stream", ".bcmap")
 mimetypes.add_type("application/octet-stream", ".pfb")
 
 
+PLACE_KEYS = ("file", "line", "end_line", "how", "label", "missing")   # a plan node's place the page reads
+
+
 class HttpError(Exception):
     def __init__(self, status, message):
         Exception.__init__(self, message)
@@ -216,6 +219,10 @@ class App:
         plan = json.loads(data.decode("utf-8"))
         keep = ("id", "title", "status", "note", "source")   # what the marks draw; the rest comes with the node's detail
         plan["nodes"] = {key: {k: node[k] for k in keep if k in node} for key, node in (plan.get("nodes") or {}).items()}
+        for node in plan["nodes"].values():   # a place keeps what the marks and the jump read; no reason text
+            src = node.get("source")
+            if isinstance(src, dict):
+                node["source"] = {k: src[k] for k in PLACE_KEYS if k in src}
         light = json.dumps(plan, separators=(",", ":")).encode()
         with self.plan_lock:
             self.plan_light_cache[project] = (data, light)
