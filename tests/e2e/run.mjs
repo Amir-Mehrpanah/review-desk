@@ -384,6 +384,80 @@ section('navigate', 'login, plan nodes and hitl items to their source and PDF pl
   await shot('3-hitl-item');
 });
 
+section('redraws', 'one paint per pane after a reload: the editor, the PDF and the header drawn once, the lists and detail not at all, no layout shift', async () => {
+  await login();
+  await openFile('sections/intro.tex');   // the place a reload restores
+  await idle();
+  // recorded in every load of the page from the start (an init script): DOM mutation batches by pane,
+  // the editor's document swaps, the PDF's page renders, layout shifts
+  await page.addInitScript(() => {
+    const R = window.__redraws = { batches: [], swaps: 0, renders: {}, shift: 0, t0: performance.now() };
+    const paneOf = (n) => {
+      const el = n.nodeType === 1 ? n : n.parentElement;
+      if (!el || !el.closest) return null;
+      if (el.closest('#list')) return 'plan list';
+      if (el.closest('#side-list, #comments-pane')) return 'comments list';
+      if (el.closest('#detail')) return 'detail';
+      if (el.closest('#editor')) return 'editor';
+      if (el.closest('#pdf')) return 'pdf';
+      if (el.closest('#top, #settings, [role=tablist], .count')) return 'header';
+      return null;
+    };
+    const idOf = (n) => { const el = n.nodeType === 1 ? n : n.parentElement; const h = el && el.closest('[id]'); return h ? h.id : ''; };
+    new MutationObserver((recs) => {
+      const seen = new Map();
+      if (document.readyState === 'loading') return;   // the server's page being parsed is not a redraw
+      // the value an attribute record wrote: the next record's old value for it, else the current one
+      const wrote = (r, i) => { const nx = recs.slice(i + 1).find((q) => q.type === 'attributes' && q.target === r.target && q.attributeName === r.attributeName);
+        return nx ? nx.oldValue : r.target.getAttribute(r.attributeName); };
+      for (const [ri, r] of recs.entries()) { const pane = paneOf(r.target); if (!pane) continue;
+        // the lists and the detail: their text and nodes (htmx's request classes on the poll are not a redraw)
+        if (r.type === 'attributes' && /list$|detail/.test(pane)) continue;
+        if (pane === 'header') {   // a write that leaves the text or the attribute as it was
+          const tx = (l) => [...l].map((n) => n.textContent).join('');
+          const same = r.type === 'childList' ? (r.removedNodes.length && tx(r.removedNodes) === tx(r.addedNodes) && r.target.children.length === 0)
+            : r.type === 'attributes' ? r.oldValue === wrote(r, ri) : r.oldValue === r.target.data;
+          if (same) (R.same = R.same || []).push(idOf(r.target) + (r.attributeName ? '@' + r.attributeName : ''));
+        } if (!R.sample) R.sample = {};
+        (R.sample[pane] = R.sample[pane] || []).length < 6 && R.sample[pane].push(r.type + ' ' + (r.attributeName || '') + ' ' + (r.target.id || r.target.className || r.target.nodeName) + ' ' + (r.target.textContent || '').slice(0, 30)); const k = pane + '|' + (pane === 'header' ? idOf(r.target) : '');
+        seen.set(k, (seen.get(k) || 0) + 1); }
+      for (const [k, n] of seen) { const [pane, id] = k.split('|'); R.batches.push({ pane, id, n, t: Math.round(performance.now() - R.t0) }); }
+    }).observe(document, { subtree: true, childList: true, characterData: true, attributes: true, attributeOldValue: true, characterDataOldValue: true });
+    new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecentInput) R.shift += e.value; }).observe({ type: 'layout-shift', buffered: true });
+    let cmLib;   // CodeMirror, as the vendor script sets it: count each document swap
+    Object.defineProperty(window, 'CodeMirror', { configurable: true, get: () => cmLib, set: (v) => {
+      cmLib = v; const swap = v.prototype.swapDoc; v.prototype.swapDoc = function (d) { R.swaps++; return swap.call(this, d); };
+    } });
+    let rd;   // the page's test handle, once it is set: hook the editor and the PDF
+    Object.defineProperty(window, 'reviewDesk', { configurable: true, get: () => rd, set: (v) => {
+      rd = v;
+      v.pdf.bus.on('pagerendered', (e) => { R.renders[e.pageNumber] = (R.renders[e.pageNumber] || 0) + 1; });
+    } });
+  });
+  await page.reload();
+  await page.waitForSelector('.plan-row');
+  await page.waitForSelector('.page[data-loaded]', { timeout: 60000 });
+  await page.waitForTimeout(10000);
+  const R = await page.evaluate(() => window.__redraws);
+  const count = (pane) => R.batches.filter((b) => b.pane === pane).length;
+  const headerIds = {};
+  for (const b of R.batches.filter((x) => x.pane === 'header')) headerIds[b.id] = (headerIds[b.id] || 0) + 1;
+  const same = R.same || [];
+  const renders = Object.values(R.renders), maxRender = Math.max(0, ...renders);
+  const when = (pane) => R.batches.filter((b) => b.pane === pane).map((b) => b.t + 'ms').join(' ');
+  console.error('redraws after reload: ' + JSON.stringify({ planList: count('plan list'), commentsList: count('comments list'), detail: count('detail'),
+    editorSwaps: R.swaps, editorBatches: count('editor'), pdfPages: renders.length, pdfMaxRendersPerPage: maxRender, pdfRenders: R.renders,
+    headerBatchesById: headerIds, identicalHeaderWrites: same, layoutShift: R.shift, sample: R.sample }));
+  check('redraws: the plan list is not redrawn after a reload', count('plan list') === 0, `${count('plan list')} batches ${when('plan list')}`);
+  check('redraws: the comments list is not redrawn after a reload', count('comments list') === 0, `${count('comments list')} batches ${when('comments list')}`);
+  check('redraws: the detail is not redrawn after a reload', count('detail') === 0, `${count('detail')} batches ${when('detail')}`);
+  check('redraws: the editor swaps its document once after a reload', R.swaps === 1, `${R.swaps} swaps`);
+  check('redraws: each PDF page is rendered once after a reload', renders.length > 0 && maxRender === 1, `renders per page ${JSON.stringify(R.renders)}`);
+  check('redraws: no header, tab count, status bar or build status text or attribute is rewritten with what it already had', same.length === 0,
+        JSON.stringify(same));
+  check('redraws: no layout shift after a reload', R.shift === 0, `shift ${R.shift}`);
+});
+
 section('defaults', 'the page without the test timings: its real live poll and hover delays', async () => {
   await login({ timing: false });
   const t = await page.evaluate(() => { const r = window.reviewDesk;
