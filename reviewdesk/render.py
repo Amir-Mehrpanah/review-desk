@@ -178,8 +178,35 @@ def mine(thread, user):
 
 
 # ---- the comments list -----------------------------------------------------------
+BRIEF = 120   # characters of a thread's first message in its row and in the marks' data
+
+
+def brief(text):
+    text = " ".join((text or "").split())
+    return text[:BRIEF] + "…" if len(text) > BRIEF else text
+
+
+MARK_ANCHOR = ("type", "file", "line", "end_line", "ch", "end_ch", "page", "x", "y", "node", "item")   # what marks and pins use
+
+
+def mark_data(t):
+    """What the editor marks, PDF pins and the page's own code need of a thread: no messages
+    (its detail is fetched when it is opened: ui/thread/ID), only its first author and a
+    brief of its first message (a pin's label), and how many messages it has."""
+    first = t["messages"][0] if t["messages"] else {"author": "", "text": ""}
+    out = {"id": t["id"], "status": t["status"], "updated": t.get("updated") or t.get("created"), "n": len(t["messages"]),
+           "author": first["author"], "brief": brief(first["text"]),
+           "anchor": {k: v for k, v in t["anchor"].items() if k in MARK_ANCHOR}}
+    for key in ("at", "mark", "claude_chat", "grounding", "loop"):
+        if t.get(key):
+            out[key] = t[key]
+    if t.get("request"):
+        out["request"] = {"state": t["request"]["state"]}
+    return out
+
+
 def comment_row(t, ctx, selected):
-    first, draft = t["messages"][0], t["status"] == "draft"
+    first, draft = (t["messages"] or [{"author": "", "text": ""}])[0], t["status"] == "draft"
     n = len(t["messages"])
     cls = "row thread-row" + (" resolved" if t["status"] == "resolved" else "") + (" draft" if draft else "") + \
         (" selected" if selected == t["id"] else "")
@@ -188,7 +215,7 @@ def comment_row(t, ctx, selected):
     out = ['<div{}><span class="row-main"><span class="row-note">{}{}{}</span>'.format(
         attrs(class_=cls, data_id=t["id"]), draft_icon() if draft else "", badge() if t.get("claude_chat") else "",
         esc(anchor_label(t["anchor"], ctx))),
-        '<span class="row-title clamp">{}</span><span class="row-note">{}</span></span>'.format(esc(first["text"]), esc(note))]
+        '<span class="row-title clamp">{}</span><span class="row-note">{}</span></span>'.format(esc(brief(first["text"])), esc(note))]
     r = t.get("request")
     if r:
         out.append('<span{}>{}</span>'.format(attrs(class_="chip request " + r["state"], title=request_label(r)),
@@ -222,7 +249,7 @@ def comments_list(threads, ctx, q="", open_only=True, selected=None, oob=False):
     first, matching the filter `q`; each row opens its thread (main.js), Resolve or Reopen
     and Delete on the row. Polled by htmx (every poll ms while a request is queued or
     worked on, else every 5 polls) with its ETag; the threads, all of them, as JSON
-    (#threads-json) for the marks, pins and the panes still drawn by the page's code.
+    (#threads-json) for the marks and pins, without their messages (mark_data).
     -> (html, etag)"""
     needle = (q or "").strip().lower()
 
@@ -239,7 +266,7 @@ def comments_list(threads, ctx, q="", open_only=True, selected=None, oob=False):
     text = '<div{}>{}{}</div>'.format(
         attrs(id="comments-list", data_project=ctx.project, data_etag=ETAG_TOKEN, hx_get=ctx.url("comments"),
               hx_trigger="every {}ms, desk-refresh".format(every), hx_swap="outerHTML", data_poll="1"),
-        body, json_script("threads-json", threads, ETAG_TOKEN))
+        body, json_script("threads-json", [mark_data(t) for t in threads], ETAG_TOKEN))
     text, etag = stamped(text)   # the same ETag in and out of band: the next poll after an action is a 304
     return (text.replace("<div", '<div hx-swap-oob="true"', 1) if oob else text), etag
 
@@ -303,12 +330,14 @@ def request_chip(t, ctx, steps=None):
     return "".join(out)
 
 
-def thread_view(t, ctx, steps=None):
+def thread_view(t, ctx, steps=None, ident="thread-view"):
     """The part of a thread's detail that changes while Claude works: its messages and
-    request chip; polled (with its ETag) only while a request is pending. -> (html, etag)"""
+    request chip; polled (with its ETag) only while a request is pending. `ident`: its id
+    (a thread under a plan node or an item has its own). -> (html, etag)"""
     pending = bool(t.get("request"))
     text = '<div{}>{}{}</div>'.format(
-        attrs(id="thread-view", class_="thread-view", data_etag=ETAG_TOKEN, hx_get=ctx.url("thread", t["id"], "view"),
+        attrs(id=ident, class_="thread-view", data_etag=ETAG_TOKEN,
+              hx_get=ctx.url("thread", t["id"], "view") + ("" if ident == "thread-view" else "?ident=" + ident),
               hx_trigger="every {}ms, desk-refresh".format(ctx.poll) if pending else "desk-refresh", hx_swap="outerHTML",
               data_poll="1" if pending else None),
         "".join(message(t, m, ctx) for m in t["messages"]), request_chip(t, ctx, steps) if pending else "")
@@ -333,27 +362,34 @@ def thread_detail(t, ctx, steps=None):
         head.append('<p class="meta muted">The text moved; now at line {}.</p>'.format(esc(at.get("line"))))
     if a.get("type") == "pdf" and a.get("bundle") and a["bundle"] != ctx.bundle_id:
         head.append('<p class="meta muted">Placed on an earlier PDF; the spot may have shifted.</p>')
+    return '<div{}>{}{}{}</div>'.format(attrs(class_="thread thread-detail" + (" resolved" if resolved else ""),
+                                              data_thread=t["id"], data_status=t["status"]),
+                                        "".join(head), thread_view(t, ctx, steps)[0], reply_form(t, ctx))
+
+
+def reply_form(t, ctx):
+    """A thread's reply box, Reply and Resolve (Reopen once resolved: no reply box then)."""
+    resolved = t["status"] == "resolved"
     # its id: htmx gives the focus back to the new box after a reply (Ctrl+Enter leaves the caret there)
     reply = "" if resolved else '<textarea{}></textarea>'.format(attrs(
         id="reply-" + t["id"], name="text", rows="2", required=True, aria_label="Reply", data_reply_for=t["id"],
+        data_keep="reply:" + t["id"],
         placeholder="Reply to Claude" if t.get("claude_chat") else "Reply (@claude, @opus or @fable asks Claude)"))
     buttons = ("" if resolved else '<button type="submit">Reply</button>') + '<button type="button" class="quiet"{}>{}</button>'.format(
         post(ctx, "thread", t["id"], "status", vals={"status": "open" if resolved else "resolved"}), "Reopen" if resolved else "Resolve")
     if resolved and t.get("status_by"):
         buttons += '<span class="muted small">resolved by {}</span>'.format(esc(t["status_by"]))
-    form = '<form{}>{}<div class="buttons">{}</div></form>'.format(attrs(
+    return '<form{}>{}<div class="buttons">{}</div></form>'.format(attrs(
         class_="composer reply", hx_post=ctx.url("thread", t["id"], "reply"), hx_swap="none",
         hx_disabled_elt="find button", hx_sync="this:drop"), reply, buttons)
-    return '<div{}>{}{}{}</div>'.format(attrs(class_="thread thread-detail" + (" resolved" if resolved else ""),
-                                              data_thread=t["id"], data_status=t["status"]),
-                                        "".join(head), thread_view(t, ctx, steps)[0], form)
 
 
-def composer(ctx, anchor, label, ask=False, draft=None):
-    """The box of a new comment on source text, or of one's draft: posted with htmx
-    (ui/comments); what is typed is kept as a draft (ui/drafts) 800 ms after the last key
-    and when the box loses the focus; its draft id and Delete draft come back in
-    #composer-draft (draft_box)."""
+def composer(ctx, anchor, label, ask=False, draft=None, cls="composer new-comment", angle=None):
+    """The box of a new comment on source text, a plan node or an item to decide, or of
+    one's draft: posted with htmx (ui/comments); what is typed is kept as a draft
+    (ui/drafts) 800 ms after the last key and when the box loses the focus; its draft id
+    and Delete draft come back in #composer-draft (draft_box). `angle`: a plan node's
+    unit, whose "Add as angle" posts the text as an angle of it instead (ui/angle/UNIT/propose)."""
     model = model_name(ctx.default_model)
     placeholder = ("Ask Claude about this… ({}; @claude, @opus or @fable picks another)".format(model) if ask
                    else "Write a comment. Mention @claude, @opus or @fable to ask Claude.")
@@ -361,14 +397,19 @@ def composer(ctx, anchor, label, ask=False, draft=None):
     text = draft["messages"][0]["text"] if draft else ""
     area = '<textarea{}>{}</textarea>'.format(attrs(
         name="text", rows="3", required=True, aria_label=label, placeholder=placeholder, data_draft=draft["id"] if draft else None,
+        data_keep="compose:" + json_attr(anchor) if anchor.get("type") != "source" else None,
         hx_post=ctx.url("drafts"), hx_trigger="input changed delay:800ms, blur", hx_swap="none",
         hx_sync="closest form:queue last", hx_disabled_elt="unset"), esc(text))   # (never disabled while typing)
+    add = '<button type="button" class="add-as-angle"{}>Add as angle</button>'.format(attrs(
+        title="Add this text as an angle of the node (not a comment)", hx_post=ctx.url("angle", angle, "propose"),
+        hx_vals=json_attr({"node": anchor.get("node")}), hx_swap="none", hx_disabled_elt="this",
+        hx_sync="closest form:queue last")) if angle else ""
     return ('<form{}>{}<input type="hidden" name="anchor"{}>{}{}<div class="buttons"><button type="submit">{}</button>'
-            '{}</div></form>').format(
-        attrs(class_="composer new-comment" + (" ask-claude" if ask else ""), hx_post=ctx.url("comments"), hx_swap="none",
+            '{}{}</div></form>').format(
+        attrs(class_=cls + (" ask-claude" if ask else ""), hx_post=ctx.url("comments"), hx_swap="none",
               hx_disabled_elt="find button", hx_sync="this:queue last"),
         head, attrs(value=json_attr(anchor)), '<input type="hidden" name="ask" value="1">' if ask else "", area, esc(label),
-        draft_box(ctx, draft["id"] if draft else None))
+        add, draft_box(ctx, draft["id"] if draft else None))
 
 
 def draft_box(ctx, draft_id, oob=False):

@@ -117,6 +117,15 @@ back.
 `serve` options: `--no-agent` (no Claude sessions), `--quiet` (no request
 log), `--secure-cookies` (behind HTTPS).
 
+The page arrives with its panes in place, rendered by the server
+([render.py](reviewdesk/render.py), [panes.py](reviewdesk/panes.py)): the
+plan tree (folded as you left it: a cookie), the items to decide, the comments
+list (one line per thread) and the thread, plan node or item named in the URL.
+A click loads a thread's, node's or item's panel; every button and form posts
+with [htmx](reviewdesk/static/vendor/htmx) and the answer swaps in what
+changed. The lists poll with their ETags (a 304 when nothing changed). The
+page's own code keeps the editor, the PDF, their marks and pins.
+
 ### Users and access
 
 The server listens on 127.0.0.1 only and refuses non-loopback `Host`
@@ -178,7 +187,8 @@ on the service's `PATH` (`~/.local/bin` is added).
 
 - **Comments** on a source selection, on words selected (or Alt+clicked) in the
   PDF, on a plan node or an item. They follow the text through edits. Each row
-  of the comments list has Resolve/Reopen and Delete.
+  of the comments list (the anchor, the first message's start, author, time,
+  replies) has Resolve/Reopen and Delete; a click opens the whole thread.
 - **Drafts**: text typed in a new comment is kept on the server as your
   draft (outline icon, Draft row) until you post or delete it. An unsent
   reply stays in its thread's box (in this browser) until sent or resolved; a
@@ -225,7 +235,8 @@ on the service's `PATH` (`~/.local/bin` is added).
 
 - **Plan tree** from `plan_dir`, with each node's status (live, trial, done,
   stale, draft, backlog, redo) beside its heading in the editor and the PDF.
-  Changing a status (right-click) runs the bundled `plans` tool
+  Changing a status (right-click a mark, or click the status icon in the tree
+  or the node's panel) runs the bundled `plans` tool
   (`reviewdesk/vendor/plans.py`; `$REVIEW_DESK_PLANS` names another one).
 - **Paragraph markers**: a line `% plan: <id>` directly above a paragraph
   places that node there. The plan pane offers **Add node**, **Create node**

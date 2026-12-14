@@ -73,19 +73,24 @@ export class PdfView {
     return true;
   }
 
-  async load(url) {
+  // `place` (see place()): its zoom is applied in the pagesinit handler, before the first render
+  async load(url, place) {
     const old = this.doc;
     this.doc = await window.pdfjsLib.getDocument({
       url, cMapUrl: V + 'cmaps/', cMapPacked: true, standardFontDataUrl: V + 'standard_fonts/',
       isEvalSupported: false, disableAutoFetch: true, disableStream: true,
       rangeChunkSize: 262144, withCredentials: true,
     }).promise;
-    const ready = new Promise((resolve) => this.bus.on('pagesinit', resolve, { once: true }));
+    // the final scale is set synchronously on pagesinit, before PDF.js queues its first render
+    const ready = new Promise((resolve) => this.bus.on('pagesinit', () => {
+      if (place && place.fitWidth === false && place.zoom) this.setScale(place.zoom);
+      else if (this.fitWidth) this.fit(); else this.setScale(this.userScale);
+      resolve();
+    }, { once: true }));
     this.viewer.setDocument(this.doc);
     this.links.setDocument(this.doc, null);
     if (old) old.destroy().catch(() => { /* closing */ });
     await ready;
-    if (this.fitWidth) this.fit(); else this.setScale(this.userScale);
     return this.doc.numPages;
   }
 

@@ -1,17 +1,18 @@
 // Review desk: the page. Plain ES modules: the server bundles them with esbuild when it is
 // installed (reviewdesk/assets.py) and serves them one by one when it is not. The comments
-// list and a thread's detail are rendered by the server (reviewdesk/render.py) and swapped in
-// by htmx; this code draws the rest (see "the comments pane" below).
+// list, the plan tree, the items to decide and the detail panel are rendered by the server
+// (reviewdesk/render.py, panes.py) and swapped in by htmx (see "the panes" below); this code
+// keeps the editor, the PDF, their marks and pins, and small glue.
 import { CiteHover } from './citehover.js';
 import { SyncIndex, LabelIndex } from './sync.js';
 import { PdfView } from './pdfview.js';
 import { Layout } from './layout.js';
-import { h, sendOnCtrlEnter } from './dom.js';
+import { h, setText, setHidden, setAttr } from './dom.js';
 import { hitlPane } from './hitlpane.js';
 import { DiffDesk } from './diff.js';         // diff gutter
 import { StatusMarks } from './statusmarks.js';   // status marks
 import { statusMenu } from './statusmarks.js';   // status edit
-import { SelComment, SPARKLES } from './selcomment.js';   // selection comment; the sparkles of a Claude chat
+import { SelComment } from './selcomment.js';   // selection comment
 import { Grounding } from './grounding.js';   // grounding
 import { CommentMarks } from './commentmarks.js';   // comment highlights
 import { findBar } from './findbar.js';   // editor search box
@@ -60,6 +61,18 @@ async function api(path, body) {
   if (response.status === 409 && data && data.gone) refreshReview(true).catch(() => {});
   if (!response.ok) throw new ApiError(response.status, (data && data.error) || response.statusText);
   return data;
+}
+
+// The data the server embedded in the page (<script id="boot">: what the endpoints answer, server.py
+// boot_script): used once for the project the page opened with, so the start fetches none of it.
+let BOOT = null;
+try { BOOT = JSON.parse(document.getElementById('boot').textContent); } catch (e) { /* none: fetched */ }
+function embedded(project, key, path) {
+  if (BOOT && BOOT.project === project && BOOT[key] !== undefined) {
+    const data = BOOT[key]; delete BOOT[key];
+    return Promise.resolve(data);
+  }
+  return api(path);
 }
 
 // The message line. -> the message's number, for unsay
@@ -117,7 +130,7 @@ $('login-form').addEventListener('submit', async (ev) => {
     S.user = data.user;
     $('login').hidden = true;
     // logged in again after the session ended: keep the open project and its unsaved edits
-    if (S.project) { $('user-name').textContent = S.user.name; await refreshReview(true); } else await start();
+    if (S.project) { setText($('user-name'), S.user.name); await refreshReview(true); } else await start();
   } catch (e) {
     $('login-error').textContent = e.message;
   }
@@ -359,15 +372,18 @@ async function openFile(path, at = {}) {
   let entry = S.docs.get(path);
   if (!entry) {
     const data = await api(`/api/p/${S.project}/file?path=${encodeURIComponent(path)}`);
-    const doc = CM.Doc(data.text, 'stex');
+    // the same text is already shown (a reload of the bundle, a second start-up pass): keep its doc, no swap
+    const shown = S.current === path && cm.getDoc();
+    const same = shown && shown.getValue() === data.text;
+    const doc = same ? shown : CM.Doc(data.text, 'stex');
     entry = { doc, sha: data.sha, saved: data.text, dirty: false };
     trackChanges(entry);
     setPubLines(doc, data.line_map);
-    doc.clearHistory();
+    if (!same) doc.clearHistory();
     S.docs.set(path, entry);
-    refreshPlanCheck();               // plan markers: every file load
+    refreshPlanCheck(false);          // plan markers: every file load (the editor marks only)
   }
-  if (S.current !== path) {
+  if (S.current !== path || cm.getDoc() !== entry.doc) {
     S.current = path;
     cm.swapDoc(entry.doc);
     cm.setOption('readOnly', false);
@@ -411,6 +427,7 @@ async function goSource(path, pubLine, opts = {}) {
 // no file open: an empty, read-only editor
 function clearEditor() {
   S.current = null;
+  if (cm.getOption('readOnly') && cm.getValue() === '' && !$('file').textContent) return;   // already empty
   cm.swapDoc(CM.Doc('', 'stex'));
   cm.setOption('readOnly', true);
   $('file').textContent = '';
@@ -639,165 +656,98 @@ async function inverse(where) {
 }
 
 // ---- navigator -------------------------------------------------------------
+// The plan tree and the items to decide are rendered by the server (panes.py plan_list,
+// hitl_list) and swapped in by htmx, as the comments list is: the page's code shows the
+// tab chosen, marks the selected row, folds the tree (the folds in a cookie the server reads)
+// and opens the status menu of a status icon.
 const STATUS_MARK = { done: '✓', live: '●', trial: '◐', stale: '✗', draft: '○', backlog: '◇', redo: '↻' };
 
-// the threads whose anchor has all the fields of `anchor`, e.g. {type: 'plan', node}; not
-// one's drafts (their composer shows them: myDraft)
-function threadsOn(anchor) {
-  return S.threads.filter((t) => t.status !== 'draft' && Object.entries(anchor).every(([k, v]) => t.anchor[k] === v));
-}
-
-// a thread shown in the lists, the gutter and the pins: open (or one's draft), or all with "open only" off
-function listed(t) { return t.status === 'open' || t.status === 'draft' || !$('open-only').checked; }
-
 function openCount(list) { return list.filter((t) => t.status === 'open').length; }
-function commentChip(list) {
-  const n = openCount(list);
-  return n ? h('span', { class: 'chip note', title: 'Open comments' }, n) : null;
-}
-const isSelected = (sel) => !!S.selected && ['kind', 'id'].every((k) => S.selected[k] === sel[k]);
 
-// The plan pane (the plan tree) and the side panel (items to decide and comments).
+// The tabs, the lists shown, their counts (the server's lists carry theirs: data-count) and the selected rows.
 function drawList() {
   for (const b of document.querySelectorAll('.tabs button[data-tab]')) {
     const on = b.dataset.tab === 'plan' || b.dataset.tab === S.sideTab;
     b.classList.toggle('active', on);
-    b.setAttribute('aria-selected', String(on));
+    setAttr(b, 'aria-selected', String(on));
   }
-  $('open-only-wrap').hidden = S.sideTab !== 'comments';
-  $('settled-wrap').hidden = S.sideTab !== 'hitl';
-  const draw = (list, filterBox, fn) => {
-    const scroll = list.scrollTop;
-    list.textContent = '';
-    fn(list, filterBox.value.trim().toLowerCase());
-    list.scrollTop = scroll;
-  };
-  draw($('list'), $('filter'), drawPlan);
-  // the comments list is the server's (render.py, swapped in by htmx): only shown or hidden here
-  $('side-list').hidden = S.sideTab !== 'hitl';
-  $('comments-pane').hidden = S.sideTab !== 'comments';
-  if (S.sideTab === 'hitl') draw($('side-list'), $('side-filter'), hitl.drawList);
-  $('count-plan').textContent = Object.keys(S.plan.nodes).length || '';
-  $('count-hitl').textContent = hitl.openCount() || '';
-  $('count-comments').textContent = openCount(S.threads) || '';
+  setHidden($('open-only-wrap'), S.sideTab !== 'comments');
+  setHidden($('settled-wrap'), S.sideTab !== 'hitl');
+  setHidden($('side-list'), S.sideTab !== 'hitl');
+  setHidden($('comments-pane'), S.sideTab !== 'comments');
+  const count = (id) => { const el = $(id); return el && el.dataset.project === S.project ? el.dataset.count || '' : ''; };
+  setText($('count-plan'), count('plan-list'));
+  setText($('count-hitl'), count('hitl-list'));
+  setText($('count-comments'), String(openCount(S.threads) || ''));
+  markRows();
 }
 
-// The plan tree: the nodes that match the filter and their ancestors, indented by
-// depth and foldable (the folds are kept per project). False when the filter leaves none of it.
-// t: {nodes, roots, kind, cls, head, text(n), cells(n), key(id), unit(id), anchor(id),
-//     extra(id, depth): rows shown after the node's children, kids(n): the children in the order shown (optional)}
-function drawTree(list, filter, t) {
-  const keep = new Set();
-  if (filter) {
-    for (const n of Object.values(t.nodes)) {
-      if (!t.text(n).toLowerCase().includes(filter)) continue;
-      for (let cur = n; cur; cur = t.nodes[cur.parent]) keep.add(cur.id);
-    }
-    if (!keep.size) return false;
+// the selected row of each list marked (the server marks it too, from the field pick or sel)
+function markRows() {
+  const sel = S.selected || {};
+  for (const [list, kind] of [['plan-list', 'plan'], ['hitl-list', 'hitl'], ['comments-list', 'thread']]) {
+    const el = $(list);
+    if (el) for (const row of el.querySelectorAll('.row[data-id]')) row.classList.toggle('selected', sel.kind === kind && row.dataset.id === sel.id);
   }
-  if (t.head) list.append(t.head);
-  const walk = (id, depth) => {
-    const n = t.nodes[id];
-    if (!n || (filter && !keep.has(id))) return;
-    const key = t.key(id), kids = t.kids ? t.kids(n) : n.children || [];
-    const sel = { kind: t.kind, id };
-    const closed = !filter && S.collapsed.has(key);
-    list.append(h('div', {
-      class: `row ${t.cls}` + (isSelected(sel) ? ' selected' : ''),
-      style: `padding-left:${6 + depth * 14}px`, dataset: { id }, title: key,
-      onclick: () => select(sel),
-    },
-      h('span', { class: 'twist' + (kids.length ? '' : ' none'), onclick: (ev) => { ev.stopPropagation(); toggleFold(key); } },
-        kids.length ? (closed ? '▸' : '▾') : ''),
-      t.cells(n), anglesChip(t.unit(id)), commentChip(threadsOn(t.anchor(id)))));
-    if (!closed) for (const kid of kids) walk(kid, depth + 1);
-    if (!closed && t.extra) list.append(...t.extra(id, depth + 1));
-  };
-  for (const root of t.roots) walk(root, 0);
-  return true;
 }
 
-function toggleFold(key) {
-  if (S.collapsed.has(key)) S.collapsed.delete(key); else S.collapsed.add(key);
-  try { localStorage.setItem('rd-collapsed-' + S.project, JSON.stringify([...S.collapsed])); } catch (e) { /* private mode */ }
-  drawList();
+// a fold of the plan tree: the nodes whose fold differs from the default (panes.py Plan.default_collapsed),
+// kept per project in a cookie the server reads when it renders the tree
+const foldCookie = () => 'rd_fold_' + String(S.project).replace(/[^A-Za-z0-9_-]/g, '_');
+function toggleFold(id) {
+  const got = document.cookie.match(new RegExp('(?:^|;\\s*)' + foldCookie() + '=([^;]*)'));
+  const ids = new Set(got ? decodeURIComponent(got[1]).split(',').filter(Boolean) : []);
+  if (ids.has(id)) ids.delete(id); else ids.add(id);
+  document.cookie = `${foldCookie()}=${encodeURIComponent([...ids].join(','))}; path=/; max-age=31536000; SameSite=Strict`;
+  refreshPane('plan-list');
 }
 
-function drawPlan(list, filter) {
-  const check = S.planCheck || EMPTY_CHECK;
-  const match = (u) => !filter || (u.words + ' ' + u.file).toLowerCase().includes(filter);
-  // plan markers: unplanned paragraphs with no node to go under, markers naming no node
-  const loose = check.unplanned.filter((u) => !(u.parent && S.plan.nodes[u.parent]) && match(u));
-  const strays = check.conflicts.filter((c) => c.nodes.every((id) => !S.plan.nodes[id]));
-  if (loose.length || strays.length) {
-    list.append(h('div', { class: 'section-head' }, 'Paragraph changes outside the plan tree'));
-    for (const u of loose) list.append(unplannedRow(u, 0));
-    for (const c of strays) {
-      list.append(h('div', { class: 'row para-row conflict-row', title: `${c.file}:${c.line}`,
-        dataset: { file: c.file, line: c.line, marker: c.nodes[0] }, onclick: () => goLines(c.file, c.line, c.line, { stay: true }) },
-        h('span', { class: 'twist none' }), h('span', { class: 'status st-stale' }, '!'),
-        h('span', { class: 'row-main' }, h('span', { class: 'row-title' }, c.nodes.join(', ')),
-          h('span', { class: 'row-note' }, `${c.reason} · ${c.file}:${c.line}` + (c.why ? ` · ${c.why}` : ''))),
-        c.parent ? h('button', { type: 'button', class: 'create-node', title: `Create the plan node ${c.nodes[0]} under ${c.parent} (backlog)`,
-          onclick: (ev) => { ev.stopPropagation(); createNode(c); } }, `Create node ${c.nodes[0]}`) : null));
-    }
-  }
-  drawTree(list, filter, {
-    nodes: S.plan.nodes, roots: S.plan.roots, kind: 'plan', cls: 'plan-row',
-    text: (n) => n.title + ' ' + n.id + ' ' + n.note + ' ' + n.status + (goalOf(n) ? ' ' + goalText(goalOf(n).goal) + ' ' + (goalOf(n).goal.status || '') : ''),
-    cells: (n) => [statusEditButton({ kind: 'plan', id: n.id },   // status edit
-        h('span', { class: 'status st-' + (n.status || 'none'), title: n.status }, STATUS_MARK[n.status] || '?')),
-      h('span', { class: 'row-main' }, h('span', { class: 'row-title' }, n.title),
-        h('span', { class: 'row-note' }, n.note ? `${n.status} · ${n.note}` : n.status)), placeChip(n), goalChip(n)],
-    key: (id) => id, unit: (id) => 'plan:' + id, anchor: (id) => ({ type: 'plan', node: id }),
-    extra: (id, depth) => check.unplanned.filter((u) => u.parent === id && match(u)).map((u) => unplannedRow(u, depth)),
-    kids: (n) => planKids(n, check),
-  });
-  if (!list.children.length) list.append(h('p', { class: 'muted pad' }, filter ? 'No plan node matches.' : 'This project has no plan tree.'));
+// a server-rendered list (or a thread view) fetched again: a 304, and nothing swapped, when it did not change
+function refreshPane(id) {
+  const el = $(id);
+  if (el && el.getAttribute('hx-get') && el.dataset.project === S.project) htmx.trigger(el, 'desk-refresh');
 }
 
 // ---- plan markers: paragraph changes (planmarks.py) ---------------------------------
-// A paragraph's plan node is placed by the line `% plan: <node id>` above it. On every
-// file load and save the server checks the files on disk (GET plancheck): paragraphs
-// with no marker (listed under the node whose section holds them, with "Add node"),
-// nodes whose marker was removed ("Remove node"), and two nodes on one paragraph
-// (shown, no fix), and markers naming no plan node ("Create node <id>", here and on the
-// marker's gutter mark). Every node's place in the editor comes from this check: lines
-// of the files on disk now (labels, headings, markers); the PDF keeps the build's. The
-// /live poll's stamp of the source and plan files runs it again when they change.
-// Nothing is written without a click.
+// A paragraph's plan node is placed by the line `% plan: <node id>` above it. The server
+// checks the files on disk (planmarks.check) when it renders the plan tree: paragraphs with
+// no marker (listed under the node whose section holds them, with "Add node"), nodes whose
+// marker was removed ("Remove node"), two nodes on one paragraph (shown, no fix), and markers
+// naming no plan node ("Create node <id>", there and on the marker's gutter mark). The page
+// fetches the same check (GET plancheck) for the editor marks: every node's place in lines
+// of the files on disk now. The /live poll's stamp of the source and plan files runs both
+// again when they change. Nothing is written without a click.
 const EMPTY_CHECK = { unplanned: [], conflicts: [], removed: [], files: [], nodes: {}, shas: {}, order: {} };
 // one check at a time: calls while one runs make one more run after it (the promise of that run)
 let planCheckRun = null, planCheckAgain = null;
-function refreshPlanCheck() {
+// list false: only the check (the plan tree is the page's own, or the files on disk did not change)
+function refreshPlanCheck(list = true) {
   if (!S.project) return Promise.resolve();
-  if (planCheckRun) return (planCheckAgain = planCheckAgain || planCheckRun.then(() => { planCheckAgain = null; return refreshPlanCheck(); }));
+  if (planCheckRun) return (planCheckAgain = planCheckAgain || planCheckRun.then(() => { planCheckAgain = null; return refreshPlanCheck(list); }));
   const project = S.project;
-  planCheckRun = api(`/api/p/${project}/plancheck`).then((check) => {
-    if (project !== S.project || JSON.stringify(check) === JSON.stringify(S.planCheck)) return;
-    S.planCheck = check;
-    drawList();
-    if (S.selected && S.selected.kind === 'plan') drawDetail();
-    if (statusMarks) statusMarks.update();   // the editor's plan marks: the places on disk now
+  // the check first, then the tree: the editor marks are in place once the tree shows a change
+  planCheckRun = embedded(project, 'plancheck', `/api/p/${project}/plancheck`).then((check) => {
+    if (project !== S.project) return null;
+    if (JSON.stringify(check) !== JSON.stringify(S.planCheck)) {
+      S.planCheck = check;
+      if (statusMarks) statusMarks.update();   // the editor's plan marks: the places on disk now
+    }
+    return list && $('plan-list') && $('plan-list').dataset.project === project
+      ? htmx.ajax('GET', ui('plan'), { source: '#plan-list', target: '#plan-list', swap: 'outerHTML' }) : null;
   }).catch(() => {}).finally(() => { planCheckRun = null; });
   return planCheckRun;
 }
-// the plan read again (GET plan: the plan files on disk now), after the /live poll's plan stamp changed
+// the plan read again (GET plan: the plan files on disk now) for the marks, after the /live poll's plan
+// stamp changed or a change made here; the plan tree and a plan node's detail fetched again
 function refreshPlan() {
   const project = S.project;
+  refreshPane('plan-list');
+  if (S.selected && S.selected.kind === 'plan') refreshDetail();
   return api(`/api/p/${project}/plan`).then((plan) => {
     if (project !== S.project || JSON.stringify(plan) === JSON.stringify(S.plan)) return;
     S.plan = plan;
-    render(false);   // the plan pane, the detail panel and the status marks
+    if (statusMarks) statusMarks.update();
   }).catch(() => {});
-}
-// a plan node's children as shown: paragraph nodes in their markers' order in the file on disk now (the
-// check's order), the bundle's children not in it after them
-function planKids(n, check) {
-  const order = (check.order || {})[n.id];
-  if (!order) return n.children || [];
-  const kids = order.filter((k) => S.plan.nodes[k] && (n.children || []).includes(k));
-  return kids.concat((n.children || []).filter((k) => !kids.includes(k)));
 }
 // a plan node's place: the check's (label, heading, marker or inherited: lines of the files on disk now, live)
 // once the check is in, else the bundle's
@@ -808,144 +758,53 @@ function planPlace(n) {
 }
 // a marker naming no plan node: "Create node <id>" (the check's parent; none: why not)
 const strayMarkers = () => ((S.planCheck || EMPTY_CHECK).conflicts).filter((c) => c.reason === 'a marker naming no plan node');
-// (only the plan file is written: a bare marker stays bare, the place of a paragraph not written yet)
-async function createNode(c) {
-  const id = c.nodes[0];
+// Create node from a marker's gutter mark (statusmarks.js): posted as the plan tree's button is (ui/plannode)
+function createNode(c) {
   const entry = S.docs.get(c.file);
   if (entry && entry.dirty) { say(`${c.file} has unsaved edits: save them first, then create the node`, true); return; }
-  try {
-    const r = await api(`/api/p/${S.project}/plannode`, { action: 'create', file: c.file, line: c.line, node: id });
-    await afterPlanNode(r);
-    say(`Created plan node ${id} under ${c.parent} (backlog), placed by its marker at ${c.file}:${c.line}` +
-        (r.bundle ? '' : ' (the plan pane updates when the running build ends)'));
-  } catch (e) {
-    say(e.message, true);
-    refreshPlanCheck();
-  }
+  htmx.ajax('POST', ui('plannode'), { source: '#sel-pick', swap: 'none',
+    values: { action: 'create', file: c.file, line: c.line, node: c.nodes[0] } }).catch(() => {});
 }
-// a node with goal data: its writing-loop status
-function goalChip(n) {
-  if (n.goal && n.goal.error) return h('span', { class: 'chip warn', title: n.goal.error }, 'goal data unreadable');
-  const g = goalOf(n);
-  return g ? h('span', { class: 'chip goal-chip', title: 'Writing-loop status (its goal data)' }, g.goal.status || 'goal') : null;
-}
-function placeChip(n) {
-  const src = planPlace(n);
-  if (src && src.live && src.unwritten) return h('span', { class: 'chip', title: `Its marker at ${src.file}:${src.marker_line} is bare` }, 'not written yet');
-  if (!src || !src.live || !(src.removed || src.conflict)) return null;
-  return h('span', { class: 'chip warn', title: src.reason }, src.removed ? 'marker removed' : 'two nodes, one paragraph');
-}
-function unplannedRow(u, depth) {
-  return h('div', { class: 'row para-row', style: `padding-left:${6 + depth * 14}px`, title: `${u.file}:${u.line}-${u.end_line}`,
-    dataset: { file: u.file, line: u.line }, onclick: () => goLines(u.file, u.line, u.end_line, { stay: true }) },
-    h('span', { class: 'twist none' }), h('span', { class: 'status st-none', title: 'Unplanned paragraph' }, '¶'),
-    h('span', { class: 'row-main' }, h('span', { class: 'row-title' }, u.words + ' …'),
-      h('span', { class: 'row-note' }, `Unplanned paragraph · ${u.file}:${u.line}` + (u.parent ? '' : ` · ${u.reason}`))),
-    u.parent ? h('button', { type: 'button', class: 'add-node', title: `Add a plan node under ${u.parent} and its marker above the paragraph`,
-      onclick: (ev) => { ev.stopPropagation(); addNode(u); } }, 'Add node') : null);
-}
-async function addNode(u) {
-  const entry = S.docs.get(u.file);
-  if (entry && entry.dirty) { say(`${u.file} has unsaved edits: save them first, then add the node`, true); return; }
-  try {
-    const r = await api(`/api/p/${S.project}/plannode`, { action: 'add', file: u.file, line: u.line, sha: S.planCheck.shas[u.file] });
-    await afterPlanNode(r);
-    say(`Added plan node ${r.node} and its marker above ${u.file}:${u.line}` + (r.bundle ? '' : ' (the plan pane updates when the running build ends)'));
-  } catch (e) {
-    say(e.message, true);
-    refreshPlanCheck();
-  }
-}
-async function removeNode(id) {
-  if (!confirm(`Remove plan node ${id}? Its marker is gone from the source; its plan file (and its goal data) is deleted.`)) return;
-  try {
-    const r = await api(`/api/p/${S.project}/plannode`, { action: 'remove', node: id });
-    if (S.selected && S.selected.kind === 'plan' && S.selected.id === id) S.selected = null;
-    await afterPlanNode(r);
-    say(`Removed plan node ${id}` + (r.bundle ? '' : ' (the plan pane updates when the running build ends)'));
-  } catch (e) {
-    say(e.message, true);
-  }
-}
-// after Add node / Remove node: the plan read again, the file with its new marker, the check
-async function afterPlanNode(r) {
+// after a change of the plan made here (desk-plan: a status, Add, Remove or Create node, a goal, an angle chosen):
+// the manifest (a plan reread makes a new bundle) and the plan for the marks, the file with its new marker, the check
+async function onPlanChanged(r) {
   const [info, plan] = await Promise.all([api(`/api/p/${S.project}/manifest`), api(`/api/p/${S.project}/plan`)]);
   S.manifest = info.manifest; S.repo = info.repo; S.plan = plan;
-  if (r.file && r.sha) await syncFromDisk(r.file, r.sha);
+  if (r && r.file && r.sha) await syncFromDisk(r.file, r.sha);
+  if (statusMarks) statusMarks.update();
   await refreshPlanCheck();
-  render();
 }
 
-// ---- goal data: a plan node's writing-loop goal, rounds and sentences (goaldata.py) ----
-// the writing-loop statuses (goaldata.STATUSES), each with its mark and colour
+// ---- status edit: change a node's status from the page --------------------------------
+// The plan tree's status icons, the detail panel's status chips and a right-click on a
+// status mark (statusmarks.js) open a menu of statuses; the pick is posted (ui/status: the
+// plans tool, with its roll-up, for a plan status {kind: 'plan'}; the node's goal data for
+// its writing-loop status {kind: 'goal'}), whose answer is the plan tree and the detail as
+// they now are. The server's lists: statusedit.PLAN_STATUSES, goaldata.STATUSES (panes.py GOAL_STATUS).
+const PLAN_STATUSES = ['live', 'trial', 'done', 'stale', 'draft', 'backlog', 'redo'];
 const GOAL_STATUS = {
   'goal-set': ['○', 'st-draft'], 'angles-proposed': ['?', 'st-trial'], 'variants-requested': ['?', 'st-trial'],
   'angle-chosen': ['◐', 'st-live'], 'plan-checked': ['◐', 'st-live'], decomposed: ['◐', 'st-live'],
   scaffolded: ['◐', 'st-live'], written: ['●', 'st-live'], done: ['✓', 'st-done'],
   cap: ['!', 'st-trial'], replan: ['↻', 'st-trial'], 'scaffold-failed': ['✗', 'st-stale'],
-  'critic-failed': ['✗', 'st-stale'], 'check-failed': ['✗', 'st-stale'],   // status edit
+  'critic-failed': ['✗', 'st-stale'], 'check-failed': ['✗', 'st-stale'],
 };
-// a plan node's goal data (its <id>.goal.json, read at publish), or null; {error} when the file is not format v1
 const goalOf = (n) => (n && n.goal && !n.goal.error ? n.goal : null);
-function goalText(g) { return (g.takeaway && g.takeaway.text) || g.goal || ''; }
-
-// ---- status edit: change a node's status from the page --------------------------------
-// The plan pane's status icons, the detail panel's status chips and a right-click on a
-// status mark (statusmarks.js) open a menu of statuses; the pick goes to the server (the
-// plans tool, with its roll-up, for a plan status {kind: 'plan'}; the node's goal data for
-// its writing-loop status {kind: 'goal'}), then the plan is fetched again. The server's
-// lists: statusedit.PLAN_STATUSES, goaldata.STATUSES.
-const PLAN_STATUSES = ['live', 'trial', 'done', 'stale', 'draft', 'backlog', 'redo'];
-const GOAL_STATUSES = ['goal-set', 'angles-proposed', 'variants-requested', 'angle-chosen', 'plan-checked', 'decomposed',
-  'scaffolded', 'written', 'done', 'cap', 'replan', 'scaffold-failed', 'critic-failed', 'check-failed'];
 const editNode = (sel) => (sel.kind === 'plan' ? S.plan.nodes[sel.id] : (goalOf(S.plan.nodes[sel.id]) || {}).goal);
 function openStatusMenu(sel, anchor) {
   const n = editNode(sel);
-  if (!n) return;
+  const current = anchor.dataset.statusEdit ? anchor.dataset.status : n && n.status;
+  if (!n && !anchor.dataset.statusEdit) return;
   const items = sel.kind === 'plan' ? PLAN_STATUSES.map((v) => ({ value: v, mark: STATUS_MARK[v], cls: 'st-' + v }))
-    : GOAL_STATUSES.map((v) => ({ value: v, mark: GOAL_STATUS[v][0], cls: GOAL_STATUS[v][1] }));
+    : Object.entries(GOAL_STATUS).map(([v, [mark, cls]]) => ({ value: v, mark, cls }));
   const title = (S.plan.nodes[sel.id] || {}).title || sel.id;
-  statusMenu(anchor, { label: sel.kind === 'plan' ? `Status of ${title}` : `Writing-loop status of ${title}`, items, current: n.status,
-                       pick: (status) => setStatus(sel, status) });
-}
-// a status icon that opens the menu (a click on it does not select the row)
-function statusEditButton(sel, inner, cls = '') {
-  return h('button', { type: 'button', class: 'status-edit ' + cls, 'aria-haspopup': 'menu', title: 'Change the status',
-    'aria-label': `Change the status (${(editNode(sel) || {}).status || 'none'})`, dataset: { statusEdit: sel.id, statusKind: sel.kind },
-    onclick: (ev) => { ev.stopPropagation(); openStatusMenu(sel, ev.currentTarget); } }, inner);
-}
-async function setStatus(sel, status) {
-  try {
-    const r = await api(`/api/p/${S.project}/status`, { kind: sel.kind, node: sel.id, status });
-    const [info, plan] = await Promise.all([api(`/api/p/${S.project}/manifest`), api(`/api/p/${S.project}/plan`)]);
-    S.manifest = info.manifest; S.repo = info.repo; S.plan = plan;
-    render();
-    say(r.changed.map((c) => `${c.id}: ${c.was || 'none'} → ${c.status}`).join(' · ') +
-        (r.bundle ? '' : ' (the plan pane updates when the running build ends)'));
-  } catch (e) {
-    say(e.message, true);
-  }
+  statusMenu(anchor, { label: sel.kind === 'plan' ? `Status of ${title}` : `Writing-loop status of ${title}`, items, current,
+                       pick: (status) => htmx.ajax('POST', ui('status'), { source: '#sel-pick', swap: 'none',
+                         values: { kind: sel.kind, node: sel.id, status } }).catch(() => {}) });
 }
 
-function statusMark(g) {   // a writing-loop status's mark
-  const [mark, cls] = GOAL_STATUS[g.status] || ['?', 'st-none'];
-  return h('span', { class: 'status ' + cls, title: g.status }, mark);
-}
-
-function anglesChip(unit) {
-  const angles = S.angles[unit];
-  if (!angles || !angles.proposals.length) return null;
-  return h('span', { class: 'chip' + (angles.choice ? ' ok' : ''), title: angles.choice ? 'An angle is chosen' : 'Angles proposed, none chosen' },
-    (angles.choice ? '✓ ' : '') + angles.proposals.length + ' angle' + (angles.proposals.length > 1 ? 's' : ''));
-}
-
-// The hitl items: list, detail panel with verdicts, going to a place (hitlpane.js).
-const hitl = hitlPane({
-  S, select: (sel) => select(sel), isSelected, threadsOn, commentChip, openFile, goRange, say, when,
-  threadView: (t) => threadView(t), composer: (label, anchor) => composer(label, anchor),
-  act: (path, body, done) => act(path, body, done), showPage: (page, go) => showPage(page, 0, go),
-  redraw: () => drawDetail(true),
-});
+// The items to decide: going to a place, the diff base (hitlpane.js); their list and detail are the server's.
+const hitl = hitlPane({ S, openFile, goRange, say, showPage: (page, go) => showPage(page, 0, go) });
 
 // ---- selection --------------------------------------------------------------
 // Selecting never changes the layout: a hidden pane stays hidden, a shown one shows the selection.
@@ -960,7 +819,7 @@ async function select(sel, opts = {}) {
   if (sel.kind === 'thread' && !d.querySelector(`:scope > .thread-detail[data-thread="${sel.id}"], textarea[data-draft="${sel.id}"]`)) {
     loadDetail('thread:' + sel.id, `thread/${sel.id}`).catch((e) => say(e.message, true));
   }
-  render();
+  render();   // a plan node's or an item's detail fetched (drawDetail), unless the panel shows it already
   // selected from the source or the PDF: its row in the lists is scrolled into view
   for (const row of document.querySelectorAll('#list .row.selected, #side-list .row.selected, #comments-list .row.selected')) row.scrollIntoView({ block: 'nearest' });
   if (opts.stay) return;
@@ -1039,7 +898,7 @@ function updatePins() {
   pdf.setPins(S.threads.filter(() => !S.commentsHidden).map((t) => [t, spot(t)]).filter(([, at]) => at).map(([t, at]) => ({
     id: t.id, ...at, resolved: t.status === 'resolved', draft: t.status === 'draft',
     active: !S.pinIdle && S.selected && S.selected.kind === 'thread' && S.selected.id === t.id,
-    label: t.status === 'draft' ? `Draft comment: ${t.messages[0].text.slice(0, 120)}` : `${t.messages[0].author}: ${t.messages[0].text.slice(0, 120)}`,
+    label: t.status === 'draft' ? `Draft comment: ${t.brief}` : `${t.author}: ${t.brief}`,
   })));
 }
 
@@ -1055,9 +914,8 @@ async function pdfWords(a, b, opts = {}) {
   } catch (e) { say(e.message, true); }
 }
 
-// Redraw what shows the selection: the lists, the detail panel and the PDF pins.
-// force false (a poll): the detail panel waits while a confirmation or a composition holds it (busyTyping).
-function render(force = true) { drawList(); syncSelection(); drawDetail(force); updatePins(); if (diffDesk) diffDesk.update(); /* diff gutter */
+// Show the selection: the lists' rows, the detail panel and the PDF pins.
+function render() { drawList(); syncSelection(); drawDetail(); updatePins(); if (diffDesk) diffDesk.update(); /* diff gutter */
   if (statusMarks) statusMarks.update(); /* status marks */ }
 
 // A new comment on source text (selected in the editor or in the PDF): its composer (the
@@ -1072,15 +930,22 @@ function compose(sel) {
   }).catch((e) => say(e.message, true));
 }
 
-// ---- the comments pane: rendered on the server (render.py), swapped in by htmx ----------
-// The comments list and a thread's detail are the server's HTML: each action is a form or
-// button posted by htmx, whose answer puts the list and the detail as they now are in place.
-// The page's code only shows or hides them, tells the server what is selected (#sel-thread),
-// reads the threads the list carries (#threads-json) for the marks, pins and the panes it
-// still draws, and keeps what htmx does not: Ctrl+Enter, the confirmations' Esc and Cancel,
-// a chip's Details, the reply boxes' unsent text across threads.
+// ---- the panes: rendered on the server (render.py, panes.py), swapped in by htmx ---------
+// The comments list, the plan tree, the items to decide and the detail panel (a thread, a
+// plan node with its Goal tab and angles, an item with its verdicts) are the server's HTML:
+// each action is a form or button posted by htmx, whose answer puts what it changed in place.
+// The page's code only shows or hides them, tells the server what is selected (#sel-thread,
+// #sel-pick), reads the threads the comments list carries (#threads-json, without their
+// messages) for the marks and pins, and keeps what htmx does not: Ctrl+Enter, the
+// confirmations' Esc and Cancel, a chip's Details, the text typed in the detail panel's
+// boxes across a swap, the reply boxes' unsent text across threads.
 const ui = (path) => `/api/p/${S.project}/ui/${path}`;
-let urlThread = new URLSearchParams(location.search).get('thread');   // the thread the page was loaded with (loadProject)
+const urlSel = (() => {   // what the page was loaded with (loadProject): ?thread=, ?node= or ?item=
+  const q = new URLSearchParams(location.search);
+  return q.get('thread') ? { kind: 'thread', id: q.get('thread') } : q.get('node') ? { kind: 'plan', id: q.get('node') }
+    : q.get('item') ? { kind: 'hitl', id: q.get('item') } : null;
+})();
+let urlPick = urlSel;
 const detailLoad = { key: null, promise: null };
 // load fragment `path` into the detail panel, once per `key` at a time
 function loadDetail(key, path) {
@@ -1091,14 +956,30 @@ function loadDetail(key, path) {
   return detailLoad.promise;
 }
 // what the detail panel shows of the server's: 'thread:ID' (a thread, or a draft's composer),
-// 'source:...' (a new comment's composer), or null (the page's own drawing, or nothing)
+// 'plan:ID', 'hitl:ID', 'source:...' (a new comment's composer), or null (nothing)
 function detailKey() {
   const d = $('detail');
   const t = d.querySelector(':scope > .thread-detail');
   if (t) return 'thread:' + t.dataset.thread;
+  const stamp = $('detail-stamp');
+  if (stamp && d.contains(stamp)) return stamp.dataset.src.replace('/', ':');
   const draft = d.querySelector('#composer-draft input[name=draft]');
   if (draft && draft.value) return 'thread:' + draft.value;
   return d.querySelector('form.new-comment') ? d.dataset.compose || 'source:?' : null;
+}
+// a plan node's or an item's detail fetched again (a 304 when it did not change); not while a
+// confirmation or an input method holds it (busyTyping), nor while a post is out (its answer brings
+// what it changed): then once that ends (catchUp). Its answer is dropped when a post went out after
+// it (detailGen): that post's answer is newer.
+let detailGen = 0, posting = 0, postAt = 0;
+function refreshDetail() {
+  if (posting && Date.now() - postAt > 30000) posting = 0;   // (an answer whose end was never seen)
+  const stamp = $('detail-stamp');
+  if (!stamp || !$('detail').contains(stamp)) return Promise.resolve();
+  if (busyTyping() || posting) { detailBehind = true; return Promise.resolve(); }
+  detailBehind = false;
+  return htmx.ajax('GET', ui(stamp.dataset.src), { source: '#detail-stamp', target: '#detail', swap: 'innerHTML',
+    headers: { 'X-Desk-Gen': String(detailGen) } }).catch(() => {});
 }
 function composeAnchor(sel) {
   return { type: 'source', file: sel.file, line: sel.line, ch: sel.ch, end_line: sel.end_line, quote: sel.quote,
@@ -1111,48 +992,57 @@ function loadCompose(sel) {
   $('detail').dataset.compose = key;
   return loadDetail(key, `compose?anchor=${encodeURIComponent(JSON.stringify(anchor))}${sel.ask ? '&ask=1' : ''}`);
 }
-// the selected thread as the server should know it (sent with every htmx request), its row
-// marked, and in the URL (?thread=), so a reload renders it in the page
+// the selection as the server should know it (sent with every htmx request), its row marked,
+// and in the URL (?thread=, ?node=, ?item=), so a reload renders it in the page
 function syncSelection() {
-  const id = S.selected && S.selected.kind === 'thread' ? S.selected.id : '';
+  const sel = S.selected || {};
+  const id = sel.kind === 'thread' ? sel.id : '';
   $('sel-thread').value = id;
-  for (const row of document.querySelectorAll('#comments-list .thread-row')) row.classList.toggle('selected', row.dataset.id === id);
-  if (!placed) return;   // the URL's thread is still to be selected (loadProject)
+  $('sel-pick').value = sel.kind === 'plan' || sel.kind === 'hitl' ? `${sel.kind}:${sel.id}` : '';
+  markRows();
+  if (!placed) return;   // the URL's selection is still to be made (loadProject)
   const url = new URL(location.href);
   if (S.project) url.searchParams.set('project', S.project);
-  if (id) url.searchParams.set('thread', id); else url.searchParams.delete('thread');
+  for (const [k, kind] of [['thread', 'thread'], ['node', 'plan'], ['item', 'hitl']]) {
+    if (sel.kind === kind) url.searchParams.set(k, sel.id); else url.searchParams.delete(k);
+  }
   if (url.href !== location.href) history.replaceState(history.state, '', url);
 }
-// the comments list fetched again (htmx; a 304 when it did not change); the first time, the
-// one rendered in the page is used as it is
-function reloadComments() {
+// the server's lists fetched again (htmx; a 304 when one did not change); the first time, the
+// ones rendered in the page are used as they are
+const LISTS = [['comments-list', 'comments'], ['plan-list', 'plan'], ['hitl-list', 'hitl']];
+function reloadLists(which = LISTS.map((l) => l[0])) {
   if (!S.project) return Promise.resolve();
-  const list = $('comments-list');
-  if (S.listFresh && list && list.dataset.project === S.project) { S.listFresh = false; readThreads(); return Promise.resolve(); }
-  S.listFresh = false;
-  return htmx.ajax('GET', ui('comments'), { source: '#comments-list', target: '#comments-list', swap: 'outerHTML' })
-    .then(() => { readThreads(); });
+  return Promise.all(LISTS.filter(([id]) => which.includes(id)).map(([id, path]) => {
+    const el = $(id);
+    const fresh = S.fresh.delete(id);
+    if (fresh && el && el.dataset.project === S.project) return null;
+    return htmx.ajax('GET', ui(path), { source: '#' + id, target: '#' + id, swap: 'outerHTML' });
+  })).then(() => { readThreads(); drawList(); });
 }
+const reloadComments = () => reloadLists(['comments-list']);
 // the threads the comments list carries (#threads-json), when new: S.threads, and what shows them updated
 let threadsStamp = null;
 function readThreads() {
   const el = document.getElementById('threads-json'), list = $('comments-list');
   if (!el || !S.project || !list || list.dataset.project !== S.project || el.dataset.stamp === threadsStamp) return;
+  const first = threadsStamp === null;   // the page's own list: the panes were rendered with these threads
   threadsStamp = el.dataset.stamp;
   const was = S.threads;
   S.threads = JSON.parse(el.textContent);
-  document.dispatchEvent(new CustomEvent('desk:threads', { detail: { was } }));
+  document.dispatchEvent(new CustomEvent('desk:threads', { detail: { was, first } }));
 }
-// desk:threads: the marks, pins, plan tree and counts; the detail panel when it shows a thread that changed
-function onThreads(was) {
+// desk:threads: the marks, pins and counts; the plan tree and the items to decide (their comment
+// chips and verdicts) and the detail panel fetched again when what it shows may have changed
+function onThreads(was, first) {
   drawList(); syncSelection(); drawCommentMarks(); updatePins();
   if (groundingMarks) groundingMarks.refreshPop();
   if (statusMarks) statusMarks.update();
+  if (first) return;
+  refreshPane('plan-list'); refreshPane('hitl-list');
   const sel = S.selected;
-  if (sel && (sel.kind === 'plan' || sel.kind === 'hitl')) {   // the panes the page still draws
-    if (JSON.stringify(withoutSteps(was)) !== JSON.stringify(withoutSteps(S.threads))) drawDetail(false);
-    else for (const t of S.threads) if (t.request) updateChips(t);   // only a step: the chips in place
-  } else if (sel && sel.kind === 'thread' && detailKey() === 'thread:' + sel.id) {
+  if (sel && (sel.kind === 'plan' || sel.kind === 'hitl')) refreshDetail();
+  else if (sel && sel.kind === 'thread' && detailKey() === 'thread:' + sel.id) {
     const now = S.threads.find((t) => t.id === sel.id), before = (was || []).find((t) => t.id === sel.id);
     const root = $('detail').querySelector(':scope > .thread-detail'), shown = root ? root.dataset.status : 'draft';
     if (!now || now.status !== shown) loadDetail('thread:' + sel.id + ':' + (now ? now.status : 'gone'), `thread/${sel.id}`);
@@ -1162,351 +1052,98 @@ function onThreads(was) {
 
 // ---- detail panel -----------------------------------------------------------
 // A delete or Stop waiting for its confirmation, or an input method composing in a text box
-// of the detail panel: a redraw now would disturb it. A box merely in use does not hold the
-// redraw back: the redraw keeps its text, focus, caret, selection and scroll (drawDetail), so
-// Claude's answer shows while the caret rests in the reply box (where Ctrl+Enter leaves it).
+// of the detail panel: a refresh now would disturb it. A box merely in use does not hold the
+// refresh back: the swap keeps what was typed in each box, its focus, caret and scroll (keepTyped).
 let composing = false;   // compositionstart .. compositionend in the detail panel (wire)
 function busyTyping() {
-  return composing || !!$('detail').querySelector('.msg-confirm');
+  return composing || !!$('detail').querySelector('details.confirm[open]');
 }
-let detailBehind = false;   // a redraw of the detail panel skipped (busyTyping): done when that ends
-let redrawing = false;      // drawDetail taking the old boxes away: their blur is not the reviewer leaving
-// what held a redraw back ended (a confirmation answered or cancelled, a composition ended, the
-// focus gone): the redraw skipped meanwhile happens now, not at the next poll
-function catchUp() { setTimeout(() => { if (detailBehind && !busyTyping()) drawDetail(); }, 0); }
+let detailBehind = false;   // a refresh of the detail panel skipped (busyTyping): done when that ends
+// what held a refresh back ended (a confirmation answered or cancelled, a composition ended, the
+// focus gone): the refresh skipped meanwhile happens now, not at the next poll
+function catchUp() { setTimeout(() => { if (detailBehind && !busyTyping()) refreshDetail(); }, 0); }
 
-// a text box of the detail panel, by the selection drawn, label and thread: what is
-// typed in it survives a redraw of the same selection (another box posted, a refresh)
-function draftKey(el) {
-  const thread = el.closest('[data-thread]');
-  return JSON.stringify([$('detail').dataset.sel, el.getAttribute('aria-label'), thread && thread.dataset.thread]);
-}
-
-// force: redraw even while held back (busyTyping; the user's own action). The scroll position
-// is kept when the selection drawn is the same one (a refresh), and starts at the top
-// only for another selection.
-function drawDetail(force) {
-  const sel0 = S.selected;
-  if (sel0 && sel0.kind === 'thread') {   // the server's (render.py thread_detail)
-    if (detailKey() !== 'thread:' + sel0.id) loadDetail('thread:' + sel0.id, `thread/${sel0.id}`).catch((e) => say(e.message, true));
-    return;
-  }
-  if (sel0 && sel0.kind === 'source') { loadCompose(sel0).catch((e) => say(e.message, true)); return; }   // render.py new_comment
-  if (!force && busyTyping()) { detailBehind = true; return; }
-  detailBehind = false;
-  const box = $('detail');
-  delete box.dataset.compose;
-  const scroll = box.dataset.sel === JSON.stringify(S.selected) ? box.scrollTop : 0;
-  const boxes = () => box.querySelectorAll('textarea, input[type=text]');
-  const drafts = new Map([...boxes()].filter((el) => el.value).map((el) => [draftKey(el), el.value]));
-  const active = box.contains(document.activeElement) ? document.activeElement : null;
-  const focused = active && draftKey(active);
-  const caret = active && active.matches('textarea, input[type=text]')
-    ? [active.selectionStart, active.selectionEnd, active.selectionDirection, active.scrollTop] : null;
-  redrawing = true;
-  try { box.textContent = ''; } finally { redrawing = false; }
-  box.dataset.sel = JSON.stringify(S.selected);
+// Show the selection in the detail panel: the server's detail of a thread, a plan node or an item,
+// or a new comment's composer; nothing selected: the placeholder.
+function drawDetail() {
   const sel = S.selected;
-  if (!sel) {
-    box.append(h('p', { class: 'muted' }, 'Select a plan node, an item to decide, or a comment.'));
-  } else if (sel.kind === 'plan') {
-    detailPlan(box, S.plan.nodes[sel.id]);
-  } else if (sel.kind === 'hitl') {
-    hitl.detail(box, S.hitl.items.find((i) => i.id === sel.id));
-  }
-  for (const el of boxes()) {
-    const key = draftKey(el);
-    // a draft's box (data-draft) shows the server's text, which may be behind what was typed
-    if ((!el.value || el.dataset.draft) && drafts.has(key)) el.value = drafts.get(key);
-    if (key !== focused) continue;
-    el.focus({ preventScroll: true });   // the box in use: as it was, its caret and selection too
-    if (caret && caret[1] <= el.value.length) { el.setSelectionRange(caret[0], caret[1], caret[2] || 'none'); el.scrollTop = caret[3]; }
-  }
-  box.scrollTop = scroll;
-}
-
-function detailPlan(box, n) {
-  if (!n) { box.append(h('p', { class: 'muted' }, 'This plan node is not in the published plan tree.')); return; }
-  box.append(h('h2', {}, n.title));
-  box.append(h('p', { class: 'meta' }, statusEditButton({ kind: 'plan', id: n.id },   // status edit: the chip opens the menu
-      h('span', { class: 'status st-' + n.status }, (STATUS_MARK[n.status] || '?') + ' ' + n.status), 'status-chip'),
-    n.note ? ' · ' + n.note : ''));
-  // plan places (plantree.py resolve_sources): exact, inherited from the parent, or no place;
-  // a marker node's from the check of the files on disk (planPlace)
-  const src = planPlace(n);
-  box.append(h('p', { class: 'meta muted' }, n.id,
-    src && !src.missing ? [' · ',
-      h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); select({ kind: 'plan', id: n.id }); } },
-        `${src.file}:${src.line}${src.end_line > src.line ? '-' + src.end_line : ''}`)]
-      : src && src.file ? ` · ${src.file}` : ''));
-  if (src && (src.missing || src.how === 'inherited')) box.append(placeNotice(src));
-  if (src && src.live && src.removed) {
-    box.append(h('p', {}, h('button', { type: 'button', class: 'remove-node', onclick: () => removeNode(n.id) }, 'Remove node')));
-  }
-  box.append(h('h3', {}, 'Comments'));
-  for (const t of threadsOn({ type: 'plan', node: n.id })) box.append(threadView(t));
-  // "Add as angle": the text in the node's comment box becomes an angle of the unit plan:<id>, not a comment
-  box.append(composer('Comment on this node', { type: 'plan', node: n.id }, { angle: 'plan:' + n.id }));
-  box.append(goalTab(n, src));
-  if (n.body) box.append(h('details', { class: 'body' }, h('summary', {}, 'Plan text'), h('pre', {}, n.body)));
-}
-
-// ---- Goal tab: under a plan node's comments -----------------------------------------
-// The goal (the takeaway, one sentence), saved to the node's goal data
-// (POST goal/<id>; goaldata.set_goal, which makes the file when missing); the goal data
-// (goalView); the angles (anglesView: choosing one writes it into the goal data too);
-// "Ask Claude for angles" and "Write paragraph": each a Claude chat on the node with the
-// desk's fixed request (POST goal/<id>/angles or /write), shown with the node's comments.
-// Write paragraph needs a goal and the node's marker above a paragraph or bare (its place on disk now).
-function goalTab(n, src) {
-  const g = goalOf(n);
-  const goal = (g && g.goal) || {};
-  const box = h('section', { class: 'goal-tab', dataset: { node: n.id } });
-  if (n.goal && n.goal.error) box.append(h('p', { class: 'notice', role: 'note' }, `Goal data: ${n.goal.error}.`));
-  if (g) goalView(box, n, g); else box.append(h('h3', {}, 'Goal'));
-  const text = h('textarea', { rows: 2, 'aria-label': 'Goal', placeholder: 'The takeaway: one sentence the reader comes away with' }, goal.goal || '');
-  box.append(h('form', { class: 'goal-form', onsubmit: async (ev) => {
-    ev.preventDefault();
-    if (!text.value.trim()) { say('Write the goal first: the takeaway, one sentence', true); return; }
-    try {
-      const r = await api(`/api/p/${S.project}/goal/${encodeURIComponent(n.id)}`, { goal: text.value });
-      await reloadPlan();
-      render();
-      say(`Goal of ${n.id} saved in its goal data (${r.goal.status})` + (r.bundle ? '' : ' (the plan pane updates when the running build ends)'));
-    } catch (e) { say(e.message, true); }
-  } }, h('label', { class: 'meta' }, 'Goal'), text,
-    h('div', { class: 'buttons' }, h('button', { type: 'submit', class: 'save-goal' }, g && goal.goal ? 'Save goal' : 'Set goal'))));
-  box.append(anglesView('plan:' + n.id, g));
-  const placed = !!src && src.how === 'marker' && !src.missing;
-  const ask = (action, what) => async () => {
-    const out = await act(`goal/${encodeURIComponent(n.id)}/${action}`, {});
-    if (out) say(out.created ? `Asked Claude: ${what}` : `Already asked Claude: ${what}`);
+  const load = (key, path) => {   // (shown already: fetched again, a 304 when it did not change)
+    if (detailKey() !== key) loadDetail(key, path).catch((e) => say(e.message, true));
+    else if (sel.kind !== 'thread' && !placing) refreshDetail();
   };
-  const why = !goal.goal ? 'Set the goal first' : !placed ? 'The node\'s marker must be above a paragraph, or followed by a blank line for a paragraph not written yet' : '';
-  box.append(h('div', { class: 'buttons goal-actions' },
-    h('button', { type: 'button', class: 'ask-angles', disabled: !goal.goal, title: goal.goal ? 'A Claude chat on this node: propose angles for its goal' : 'Set the goal first',
-      onclick: ask('angles', `angles for ${n.id}`) }, 'Ask Claude for angles'),
-    h('button', { type: 'button', class: 'write-paragraph', disabled: !!why,
-      title: why || 'A Claude chat on this node: run the write-paragraph loop for it (plan status trial once written)',
-      onclick: ask('write', `write the paragraph of ${n.id}`) }, 'Write paragraph')));
-  return box;
-}
-// the plan (statuses and goal data) and the manifest read again after a change to them
-async function reloadPlan() {
-  const [info, plan] = await Promise.all([api(`/api/p/${S.project}/manifest`), api(`/api/p/${S.project}/plan`)]);
-  S.manifest = info.manifest; S.repo = info.repo; S.plan = plan;
+  if (!sel) {
+    delete $('detail').dataset.compose;
+    if (detailKey()) $('detail').innerHTML = '<p class="muted">Select a plan node, an item to decide, or a comment.</p>';
+  } else if (sel.kind === 'thread') load('thread:' + sel.id, `thread/${sel.id}`);
+  else if (sel.kind === 'source') loadCompose(sel).catch((e) => say(e.message, true));
+  else if (sel.kind === 'plan' || sel.kind === 'hitl') load(`${sel.kind}:${sel.id}`, `${sel.kind}/${encodeURIComponent(sel.id)}`);
 }
 
-// plan places: a node that names no place and is no heading shows its parent's
-// place (source.how "inherited", a rule); a node with no place says why (plantree.py).
-function placeNotice(src) {
-  const parent = src.from && S.plan.nodes[src.from];
-  const text = src.how === 'inherited'
-    ? `Inherited from ${parent ? parent.title : src.from}: ${src.reason}.`
-    : `No place: ${src.reason}.`;
-  return h('p', { class: 'notice place-notice', role: 'note' }, text);
+// What was typed in the detail panel's boxes (data-keep: a reply, a comment box, the goal, an angle
+// being edited, revise feedback) outlives a swap of the panel: a box the swap brings empty, or with
+// a draft's text (which may be behind what was typed), gets it back, and the box in use keeps its
+// focus, caret and scroll; the boxes of the form just posted do not (they were sent). An open revise
+// box stays open.
+const typed = { boxes: null, focus: null, sent: new Set(), revise: null };
+function keepTyped(root) {
+  if (!root || root.id !== 'detail') return;
+  const boxes = new Map();
+  for (const el of root.querySelectorAll('[data-keep]')) if (el.value && !typed.sent.has(el.dataset.keep)) boxes.set(el.dataset.keep, el.value);
+  const a = document.activeElement;
+  typed.focus = a && root.contains(a) && a.dataset && a.dataset.keep
+    ? [a.dataset.keep, a.selectionStart, a.selectionEnd, a.selectionDirection, a.scrollTop] : null;
+  const revise = root.querySelector('.revise-form');
+  typed.revise = revise && !typed.sent.has((revise.querySelector('[data-keep]') || {}).dataset?.keep) ? true : null;
+  typed.boxes = boxes;
+  typed.scroll = root.scrollTop;
+  typed.src = detailKey();
 }
-
-// A plan node's goal data (goaldata.py): its writing-loop status (the chip opens the
-// status menu), the unit's facts, takeaway and links, the angle chosen in the
-// goal data, its sentence goals, and the document context on the node that holds it.
-function goalView(box, n, gd) {
-  const g = gd.goal;
-  box.append(h('h3', {}, 'Goal'));
-  box.append(h('p', { class: 'meta goal-meta' }, statusEditButton({ kind: 'goal', id: n.id }, [statusMark(g), ' ', g.status || 'no status'], 'status-chip'),   // status edit
-    [...new Set([g.unit, g.role, g.shape, g.function].filter(Boolean))].map((x) => ' · ' + x)));
-  box.append(h('p', { class: 'takeaway' }, goalText(g) || '(none yet)'));
-  if (g.takeaway && g.takeaway.motivation) box.append(h('p', { class: 'meta muted' }, 'Motivation: ' + g.takeaway.motivation));
-  if (g.goal && g.takeaway && g.takeaway.text && g.goal !== g.takeaway.text) box.append(h('p', { class: 'meta' }, 'Goal: ' + g.goal));
-  const links = [['Builds on', g.builds_on], ['Prepares', g.prepares], ['Narrative', g.narrative]].filter((x) => x[1]);
-  if (links.length) box.append(h('ul', { class: 'meta' }, links.map(([k, v]) => h('li', {}, `${k}: ${v}`))));
-  if (g.angle && g.angle.chosen) {
-    const a = gd.rounds.flatMap((r) => r.angles).find((x) => x.id === g.angle.chosen);
-    box.append(h('p', { class: 'meta ok-text' }, 'In the goal data: angle ', g.angle.chosen,
-      a ? ` (${a.label})` : '', g.angle.text ? `: ${g.angle.text}` : '', g.angle.chosen_by ? `, chosen by ${g.angle.chosen_by}` : ''));
+function putTyped(root) {
+  if (!root || root.id !== 'detail' || !typed.boxes) return;
+  if (typed.revise) openRevise(root.querySelector('.verdict-box button.revise'), false);
+  for (const el of root.querySelectorAll('[data-keep]')) {
+    const k = el.dataset.keep;
+    if (typed.boxes.has(k) && (!el.value || el.dataset.draft || (typed.focus && typed.focus[0] === k))) el.value = typed.boxes.get(k);
+    if (typed.focus && typed.focus[0] === k) {
+      el.focus({ preventScroll: true });
+      if (typed.focus[2] <= el.value.length) { el.setSelectionRange(typed.focus[1], typed.focus[2], typed.focus[3] || 'none'); el.scrollTop = typed.focus[4]; }
+    }
   }
-  if (gd.sentences.length) {
-    box.append(h('h3', {}, 'Sentences'), h('ol', { class: 'sentences' }, gd.sentences.map((x) => h('li', { dataset: { id: x.id || '' } },
-      statusMark(x), ' ', goalText(x) || '(no goal yet)', x.role ? h('span', { class: 'muted small' }, ' · ' + x.role) : null))));
-  }
-  const ctx = gd.context;
-  if (ctx && Object.keys(ctx).length) {
-    box.append(h('details', { class: 'goal-context' }, h('summary', {}, 'Document context'),
-      h('ul', { class: 'meta' }, Object.entries(ctx).filter(([, v]) => typeof v === 'string').map(([k, v]) => h('li', {}, `${k}: ${v}`)))));
-  }
+  if (typed.src && detailKey() === typed.src) root.scrollTop = typed.scroll;
+  typed.boxes = null; typed.focus = null;
+}
+// an item's Revise: its feedback box (from the item's template), focused; Esc or Cancel closes it
+function openRevise(button, focus = true) {
+  const box = button && button.closest('.verdict-box');
+  if (!box || box.querySelector('.revise-form')) return;
+  const slot = box.querySelector('.revise-slot');
+  slot.append(box.querySelector('template.revise-template').content.cloneNode(true));
+  htmx.process(slot);
+  button.setAttribute('aria-expanded', 'true');
+  if (focus) slot.querySelector('textarea').focus();
+}
+function closeRevise(form) {
+  const box = form.closest('.verdict-box');
+  form.remove();
+  const b = box && box.querySelector('button.revise');
+  if (b) { b.setAttribute('aria-expanded', 'false'); b.focus(); }
 }
 
-// A review action: post, then fetch the comments and angles again and redraw.
-// `done(result)` runs before the refresh (to clear a box or change the selection).
-async function act(path, body, done) {
-  try {
-    const out = await api(`/api/p/${S.project}/${path}`, body);
-    if (done) await done(out);
-    await refreshReview(true);
-    return out;
-  } catch (e) { say(e.message, true); return null; }
-}
-
-// The sparkles badge of a chat with Claude (a thread opened with "Ask Claude").
-function claudeBadge() {
-  const b = h('span', { class: 'claude-badge', title: 'Chat with Claude', role: 'img', 'aria-label': 'Chat with Claude' });
-  b.innerHTML = SPARKLES;
-  return b;
-}
-
-// ---- drafts: a comment being written, kept on the server (store.py Drafts) ------------
-// What is typed in a new comment's box is saved as its author's draft DRAFT_WAIT ms after the
-// last key and at once when the box loses the focus (leaving it: a selection elsewhere, a click
-// in the PDF): a thread with status "draft", which only its author is sent, never queued for
-// Claude. An empty box makes no draft, and a draft whose box is left empty is deleted. The
-// draft shows as an outline comment glyph in the editor and the PDF and as a Draft row in the
-// comments list; opening it (draftView) gives the same box with its text, to post (submit:
-// an ordinary comment, queued for Claude as any) or delete. A selection's box whose draft is
-// made becomes that draft's view (the selection is the draft's thread), so a redraw keeps it.
-// All the draft requests go one after another (draftOp), the writer of a box (its anchor's, or
-// once made its draft's) outlives a redraw of the box, so one box makes one draft.
-const DRAFT_WAIT = 800;
-let draftChain = Promise.resolve();
-const writers = new Map();   // JSON([anchor, ask]) or 'draft:<id>' -> {id, last, timer}
-function draftOp(fn) {
-  const next = draftChain.then(fn).catch((e) => say(e.message, true));
-  draftChain = next;
-  return next;
-}
-// a draft posted or deleted: its writers go (a box still showing keeps its writer, which now
-// saves nothing of that draft: no timer, no id), and it leaves the list, the editor and the PDF at once
-function forgetDraft(id) {
-  for (const [key, w] of writers) if (w.id === id) { writers.delete(key); clearTimeout(w.timer); w.timer = 0; w.id = null; w.last = ''; }
-  if (!S.threads.some((t) => t.id === id && t.status === 'draft')) return;
-  S.threads = S.threads.filter((t) => t.id !== id);
-  drawList(); drawCommentMarks(); updatePins();
-  reloadComments().catch(() => {});
-}
-// one's draft on a plan node or hitl item (their composers show it): its anchor and kind
-function myDraft(anchor, ask) {
-  if (anchor.type !== 'plan' && anchor.type !== 'hitl') return null;
-  return S.threads.find((t) => t.status === 'draft' && t.anchor.type === anchor.type && !!t.claude_chat === !!ask &&
-    (anchor.type === 'plan' ? t.anchor.node === anchor.node : t.anchor.item === anchor.item)) || null;
-}
 // a source anchor as sent: its place was taken from the editor's copy of the file; edited since? (sha, dirty)
 // (from the PDF's words: the range of the text the build compiled, `base`; the server checks it)
 function sentAnchor(anchor) {
   const doc = anchor.type === 'source' && S.docs.get(anchor.file);
   return anchor.type === 'source' && !anchor.base ? { ...anchor, dirty: anchor.dirty || !doc || doc.dirty || doc.sha !== anchor.sha } : anchor;
 }
-// save box `text` of a composer (anchor, opts) into its writer's draft now; `leaving`: the box lost the focus
-async function writeDraft(w, anchor, opts, text, leaving) {
-  const value = text.value;
-  if (w.failed || w.posting || value === w.last) return;   // posting: the post sends the text, no save of it after
-  if (!value.trim()) {   // empty: no draft; one made already goes once the box is left
-    if (!leaving || !w.id) return;
-    await api(`/api/p/${S.project}/comments/${w.id}/discard`, {});
-    forgetDraft(w.id);
-    w.id = null; w.last = '';
-  } else if (w.id) {
-    let t;
-    try {
-      t = await api(`/api/p/${S.project}/comments/${w.id}/draft`, { text: value });
-    } catch (e) {   // 409: posted or deleted already (another tab): nothing to save into
-      if (e.status !== 409) throw e;
-      forgetDraft(w.id);
-      return;
-    }
-    w.last = value;
-    S.threads = S.threads.map((x) => x.id === t.id ? { ...x, messages: t.messages, updated: t.updated } : x);
-    reloadComments().catch(() => {});   // only its text changed: its row
-    return;
-  } else {
-    let t;
-    try {
-      t = await api(`/api/p/${S.project}/comments/drafts`, { anchor: sentAnchor(anchor), text: value, ...(opts.ask ? { ask_claude: true } : {}) });
-    } catch (e) {   // e.g. the file has unsaved edits: the box keeps the text, posting says the same
-      w.failed = true;
-      say(`Not kept as a draft: ${e.message}`, true);
-      return;
-    }
-    w.id = t.id; w.last = value;
-    writers.set('draft:' + t.id, w);
-    S.threads = [...S.threads, t];
-  }
-  await refreshReview(false);   // made or gone: its place (at), marks, pins and row
-}
 
-// opts.ask: a chat with Claude (sparkles): the thread's messages go to Claude without @claude
-// opts.angle: a plan node's angle unit: "Add as angle" posts the box's text as an angle of it (angles/<unit>/propose)
-// (a plan node's or hitl item's box: one's draft there shows in it, myDraft; a new comment on source
-// text and a draft opened are the server's: render.py composer)
-function composer(label, anchor, opts = {}) {
-  const draft = myDraft(anchor, opts.ask);
-  const key = draft ? 'draft:' + draft.id : JSON.stringify([anchor, !!opts.ask]);
-  if (!writers.has(key)) writers.set(key, { id: draft ? draft.id : null, last: draft ? draft.messages[0].text : '', timer: 0 });
-  const w = writers.get(key);
-  const save = (leaving) => { clearTimeout(w.timer); w.timer = 0; return draftOp(() => writeDraft(w, anchor, opts, text, leaving)); };
-  const text = h('textarea', { rows: 3, 'aria-label': label, onkeydown: sendOnCtrlEnter,
-    dataset: draft ? { draft: draft.id } : {},
-    oninput: () => { clearTimeout(w.timer); w.timer = setTimeout(() => save(false), DRAFT_WAIT); },
-    // left for a button of its own form (post, delete, add as angle): that button's action deals with the text
-    onblur: (ev) => { if (!redrawing && !text.form.contains(ev.relatedTarget) && (w.timer || (w.id && !text.value.trim()))) save(true); },
-    placeholder: opts.ask ? `Ask Claude about this… (${modelName(S.defaultModel)}; @claude, @opus or @fable picks another)` : 'Write a comment. Mention @claude, @opus or @fable to ask Claude.' },
-    draft ? draft.messages[0].text : '');
-  const form = h('form', { class: 'composer' + (opts.ask ? ' ask-claude' : '') + (opts.angle ? ' node-comment' : ''), onsubmit: async (ev) => {
-    ev.preventDefault();
-    const form = ev.currentTarget;
-    if (form.dataset.busy || !text.value.trim()) return;
-    form.dataset.busy = '1';   // sending: the button and Ctrl+Enter wait for it
-    clearTimeout(w.timer); w.timer = 0;
-    w.posting = true;   // no draft save from now on (writeDraft): one arriving after the post would find no draft
-    try {
-      await draftChain;   // a draft being saved: posted once it is
-      const done = (t) => {
-        text.value = '';
-        forgetDraft(t.id);
-      };
-      // a draft: posted as it is now (store.submit_draft); else a new comment
-      const t = w.id ? await act(`comments/${w.id}/submit`, { text: text.value }, done)
-        : await act('comments', { anchor: sentAnchor(anchor), text: text.value, ...(opts.ask ? { ask_claude: true } : {}) }, done);
-      if (t) say(opts.ask ? 'Asked Claude' : 'Comment added');
-    } finally { delete form.dataset.busy; w.posting = false; }
-  } }, opts.ask ? h('div', { class: 'ask-head' }, claudeBadge(), 'Ask Claude', h('span', { class: 'muted ask-model' }, ' · ' + modelName(S.defaultModel))) : null, text);
-  const discard = w.id || draft ? h('button', { type: 'button', class: 'quiet discard-draft', title: 'Delete this draft', onclick: () => {
-    clearTimeout(w.timer); w.timer = 0;
-    draftOp(async () => {
-      const id = w.id || (draft && draft.id);
-      if (w.id) {   // (left empty, it went already as the box lost the focus)
-        await api(`/api/p/${S.project}/comments/${w.id}/discard`, {});
-        forgetDraft(w.id);
-      }
-      w.id = null; w.last = '';
-      text.value = '';
-      if (S.selected && S.selected.kind === 'thread' && S.selected.id === id) S.selected = null;
-      say('Draft deleted');
-      await refreshReview(true);
-    });
-  } }, 'Delete draft') : null;
-  form.append(opts.angle ? h('div', { class: 'buttons' }, h('button', { type: 'submit' }, label),
-    h('button', { type: 'button', class: 'add-as-angle', title: 'Add this text as an angle of the node (not a comment)', onclick: async () => {
-      if (!text.value.trim()) return;
-      clearTimeout(w.timer); w.timer = 0;
-      await draftChain;
-      // the draft of this text (if saved) is deleted by the same request that adds the angle (store.propose_angle):
-      // no refresh in between can show the angle added and the box filled again from the draft
-      const out = await act(`angles/${encodeURIComponent(opts.angle)}/propose`,
-        { statement: text.value, outline: '', ...(w.id ? { draft: w.id } : {}) }, async () => {
-          text.value = '';
-          if (w.id) { forgetDraft(w.id); w.id = null; w.last = ''; }
-        });
-      if (out) say('Angle added');
-    } }, 'Add as angle'), discard)
-    : h('div', { class: 'buttons' }, h('button', { type: 'submit' }, label), discard));
-  return form;
+// A review action posted as JSON (grounding's redo), then the comments fetched again.
+async function act(path, body) {
+  try {
+    const out = await api(`/api/p/${S.project}/${path}`, body);
+    await refreshReview(true);
+    return out;
+  } catch (e) { say(e.message, true); return null; }
 }
-
-// Claude's answers name the model that answered (the request's mention: @opus -> "Claude · Opus").
-function authorName(m) {
-  return m.author === 'Claude' && m.model ? `Claude · ${m.model[0].toUpperCase()}${m.model.slice(1)}` : m.author;
-}
-
-const VERDICT_LABEL = { approve: 'Approved', revise: 'Revise requested', withdraw: 'Verdict withdrawn' };
 
 // The unsent text of a thread's reply box, by thread id: shown again when the thread is
 // opened again, kept per project in localStorage across a reload; gone once the reply is
@@ -1527,178 +1164,6 @@ function setReplyDraft(id, text) {
   try { localStorage.setItem('rd-replies-' + S.project, JSON.stringify(texts)); } catch (e) { /* private mode */ }
 }
 
-// a thread under a plan node or an item to decide (the comments pane's own threads are the server's: render.py)
-function threadView(t) {
-  const box = h('div', { class: 'thread' + (t.status === 'resolved' ? ' resolved' : ''), dataset: { thread: t.id } });
-  for (const m of t.messages) {
-    const msg = h('div', { class: 'msg' + (m.author === 'Claude' ? ' claude' : ''), dataset: { msg: m.id } });
-    msg.append(h('div', { class: 'msg-head' }, h('b', {}, authorName(m)), ' ', h('span', { class: 'muted' }, when(m.time)),
-        m.verdict ? h('span', { class: 'chip verdict ' + m.verdict }, VERDICT_LABEL[m.verdict] || m.verdict) : null,
-        S.user && m.author === S.user.name && m.author !== 'Claude' ? trashButton(t, m, msg) : null),
-      h('div', { class: 'msg-text' }, m.text));
-    box.append(msg);
-  }
-  if (t.request) box.append(requestChip(t.request, t));
-  if (t.claude_chat) box.prepend(h('div', { class: 'ask-head' }, claudeBadge(), 'Chat with Claude'));
-  // a resolved thread: no reply box, no Reply button and no reply draft; Reopen brings them back
-  const resolved = t.status === 'resolved';
-  if (resolved) setReplyDraft(t.id, '');
-  const reply = resolved ? null : h('textarea', { rows: 2, placeholder: t.claude_chat ? 'Reply to Claude' : 'Reply (@claude, @opus or @fable asks Claude)', 'aria-label': 'Reply', onkeydown: sendOnCtrlEnter,
-    oninput: () => setReplyDraft(t.id, reply.value) }, replyStore()[t.id] || '');
-  box.append(h('form', { class: 'composer', onsubmit: async (ev) => {
-    ev.preventDefault();
-    const form = ev.currentTarget;
-    if (form.dataset.busy || !reply || !reply.value.trim()) return;
-    form.dataset.busy = '1';   // sending: Reply and Ctrl+Enter wait for it
-    try { await act(`comments/${t.id}/reply`, { text: reply.value }, () => { reply.value = ''; setReplyDraft(t.id, ''); }); } finally { delete form.dataset.busy; }
-  } }, reply, h('div', { class: 'buttons' },
-    resolved ? null : h('button', { type: 'submit' }, 'Reply'),
-    h('button', { type: 'button', class: 'quiet',
-      onclick: () => act(`comments/${t.id}/status`, { status: resolved ? 'open' : 'resolved' },
-        () => { if (!resolved) { reply.value = ''; setReplyDraft(t.id, ''); } }) }, resolved ? 'Reopen' : 'Resolve'),
-    t.status === 'resolved' && t.status_by ? h('span', { class: 'muted small' }, `resolved by ${t.status_by}`) : null)));
-  return box;
-}
-
-// Delete a message of one's own: the trash icon asks first, in the thread (Esc or Cancel keeps it).
-const TRASH = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false">' +
-  '<path fill="currentColor" d="M9 3h6l1 2h4v2H4V5h4zM6 9h12l-1 12H7zm4 2v8h1.5v-8zm2.5 0v8H14v-8z"/></svg>';
-// Claude's answers that go with a message (store.answers_to): those answering it and no other message left.
-function answersTo(t, id) {
-  const there = new Set(t.messages.map((m) => m.id).filter((x) => x !== id));
-  return t.messages.filter((a) => a.author === 'Claude' && (a.answers || []).includes(id) && !a.answers.some((x) => there.has(x)));
-}
-function trashButton(t, m, msg) {
-  const btn = h('button', { type: 'button', class: 'msg-delete', 'aria-label': 'Delete message', title: 'Delete message' });
-  btn.innerHTML = TRASH;
-  btn.addEventListener('click', () => {
-    if (msg.querySelector('.msg-confirm')) return;
-    const cancel = () => { row.remove(); btn.focus(); catchUp(); };
-    const yes = h('button', { type: 'button', class: 'danger', onclick: () => act(`comments/${t.id}/delete`, { message: m.id },
-      () => say(answersTo(t, m.id).length ? "Message and Claude's answer deleted" : 'Message deleted')) }, 'Delete');
-    const question = answersTo(t, m.id).length ? "Delete this message and Claude's answer?" : 'Delete this message?';
-    const row = h('div', { class: 'msg-confirm', role: 'group', 'aria-label': question,
-      onkeydown: (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancel(); } } },
-      h('span', {}, question), yes, h('button', { type: 'button', class: 'quiet', onclick: cancel }, 'Cancel'));
-    msg.append(row);
-    yes.focus();
-  });
-  return btn;
-}
-
-// A pending @claude request: queued until Claude claims it (`queue claim`), then working.
-// While Claude works, the session's latest step (store.step: a tool call's description,
-// "Reading FILE", its latest text) shows under the line, with how long ago it started.
-// Stop (thread t's request): asks first, in the chip (Esc or Cancel keeps it running); then
-// POST comments/ID/stop ends the session (or takes the queued request back) and the thread
-// says "Stopped by NAME."; a request that finished meanwhile is a 409, and the page refreshes.
-function requestChip(r, t) {
-  // the first line, Details and Stop at its end; below it the step on one line (cut with …), or,
-  // while Details is open, the activity list instead, whose newest step is that one in full
-  const working = r.state === 'working', open = working && activity.open.has(t.id);
-  const chip = h('div', { class: 'request-chip ' + r.state, role: 'status' }, h('div', { class: 'request-line' },
-    working ? h('span', { class: 'spinner', 'aria-hidden': 'true' }) : null,
-    h('span', {}, working ? 'Claude is working…' : 'queued — waiting for Claude'),
-    working && r.note ? h('span', { class: 'request-note' }, r.note) : null,
-    r.time ? h('span', { class: 'request-since muted small' }, ' since ' + when(r.time)) : null,
-    working ? h('button', { type: 'button', class: 'request-details quiet', 'aria-expanded': String(open),
-      onclick: () => toggleActivity(t), title: 'What this Claude session did lately' }, open ? 'Hide details' : 'Details') : null,
-    h('button', { type: 'button', class: 'request-stop', onclick: () => askStop(chip, r, t),
-      title: working ? 'Stop this Claude session' : 'Cancel this request before Claude starts' }, 'Stop')),
-    working && r.step && !open ? h('div', { class: 'request-step' }, h('span', { class: 'request-step-text' }, r.step),
-      r.step_time ? h('span', { class: 'request-step-ago muted small', dataset: { since: r.step_time } }, ago(r.step_time)) : null)
-      : null,
-    open ? activityList(t.id) : null);
-  return chip;
-}
-// Details: a working request's activity, its session's last steps (store.activity: tool calls,
-// its text, subagents, its workflows' progress), newest first, each with its time. Fetched
-// (comments/ID/activity) only while open: on opening and on each poll (refreshActivity).
-const activity = { open: new Set(), lists: new Map() };   // thread ids open; thread id -> its steps
-function activityList(id) {
-  const got = activity.lists.get(id);
-  if (!got) return h('div', { class: 'request-activity muted small' }, 'Loading…');
-  // only steps as store.activity sends them ({time: ISO string, text}); anything else is not drawn
-  const steps = (Array.isArray(got) ? got : []).filter((s) => s && typeof s.text === 'string' && s.text);
-  if (!steps.length) return h('div', { class: 'request-activity muted small' }, 'No steps yet.');
-  return h('ol', { class: 'request-activity', 'aria-label': 'Recent steps of this Claude session' },
-    ...steps.slice().reverse().map((s) => {
-      const at = typeof s.time === 'string' ? new Date(s.time) : null;   // a time it cannot read: none shown
-      return h('li', {}, at && !isNaN(at) ? h('time', { class: 'muted small', datetime: s.time }, at.toLocaleTimeString()) : null,
-        h('span', {}, s.text));
-    }));
-}
-async function toggleActivity(t) {
-  if (activity.open.has(t.id)) { activity.open.delete(t.id); activity.lists.delete(t.id); }
-  else activity.open.add(t.id);
-  updateChips(t);
-  const toggle = document.querySelector(`.thread[data-thread="${t.id}"] > .request-chip .request-details`);
-  if (toggle) toggle.focus();      // the button was redrawn: the focus stays on it
-  if (activity.open.has(t.id)) await refreshActivity();
-}
-// each open Details list fetched again; a changed one replaced in place in its chips (no redraw)
-async function refreshActivity() {
-  for (const id of [...activity.open]) {
-    const t = (S.threads || []).find((x) => x.id === id);
-    if (!t || !t.request || t.request.state !== 'working') { activity.open.delete(id); activity.lists.delete(id); continue; }
-    let steps;
-    try { steps = await api(`/api/p/${S.project}/comments/${id}/activity`); } catch (e) { continue; }
-    if (!activity.open.has(id) || JSON.stringify(steps) === JSON.stringify(activity.lists.get(id))) continue;
-    activity.lists.set(id, steps);
-    for (const old of document.querySelectorAll(`.thread[data-thread="${id}"] > .request-chip > .request-activity`)) {
-      swapKeepingScroll(old, activityList(id), (el) => old.replaceWith(el));
-    }
-  }
-}
-// `put(fresh)` puts fresh where old is; the Details list in old (old itself or inside it) keeps
-// its scroll in fresh's list: the steps the reader looks at stay in place as newer ones come on top
-function swapKeepingScroll(old, fresh, put) {
-  const list = (el) => el && (el.matches('.request-activity') ? el : el.querySelector('.request-activity'));
-  const from = list(old), top = from ? from.scrollTop : 0, height = from ? from.scrollHeight : 0;
-  put(fresh);
-  const to = list(fresh);
-  if (top && to) to.scrollTop = top + to.scrollHeight - height;
-}
-function askStop(chip, r, t) {
-  if (chip.querySelector('.msg-confirm')) return;
-  const stopBtn = chip.querySelector('.request-stop');
-  const cancel = () => { row.remove(); stopBtn.hidden = false; stopBtn.focus(); catchUp(); };
-  const question = r.state === 'working' ? 'Stop Claude? Changes it already made stay.' : 'Cancel this request?';
-  const yes = h('button', { type: 'button', class: 'danger', onclick: async () => {
-    try { await api(`/api/p/${S.project}/comments/${t.id}/stop`, {}); say(r.state === 'working' ? 'Claude stopped' : 'Request cancelled'); }
-    catch (e) { say(e.message, true); }   // finished meanwhile (409): the refresh shows how
-    await refreshReview(true);
-  } }, 'Stop');
-  // msg-confirm: the detail panel waits with its redraws while it is open (busyTyping)
-  const row = h('div', { class: 'msg-confirm request-confirm', role: 'group', 'aria-label': question,
-    onkeydown: (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancel(); } } },
-    h('span', {}, question), yes, h('button', { type: 'button', class: 'quiet', onclick: cancel }, 'Cancel'));
-  stopBtn.hidden = true;
-  chip.append(row);
-  yes.focus();
-}
-// the threads without their requests' steps: equal when a poll brought only new steps
-function withoutSteps(threads) {
-  return (threads || []).map((t) => {
-    if (!t.request) return t;
-    const { step, step_time, ...request } = t.request;
-    return { ...t, request };
-  });
-}
-// thread t's request chips drawn again in place
-function updateChips(t) {
-  for (const chip of document.querySelectorAll(`.thread[data-thread="${t.id}"] > .request-chip`)) {
-    const fresh = requestChip(t.request, t), asking = chip.querySelector('.request-confirm');
-    if (!asking) { swapKeepingScroll(chip, fresh, (el) => chip.replaceWith(el)); continue; }
-    // Stop being confirmed: only Details, the step and the activity change, the question stays (and its focus)
-    const details = chip.querySelector('.request-details'), toggle = fresh.querySelector('.request-details');
-    if (details && toggle) details.replaceWith(toggle);
-    for (const part of ['.request-step', '.request-activity']) {
-      const old = chip.querySelector(part), now = fresh.querySelector(part);
-      swapKeepingScroll(old, now, (el) => { if (old) old.remove(); if (el) chip.insertBefore(el, asking); });
-    }
-  }
-}
 // how long ago an ISO time was: "12 s ago", "3 min ago", "1 h 5 min ago"
 function ago(iso) {
   const s = Math.max(0, Math.round((Date.now() - new Date(iso)) / 1000));
@@ -1708,117 +1173,20 @@ function ago(iso) {
   return `${Math.floor(s / 3600)} h ${Math.floor(s / 60) % 60} min ago`;
 }
 
-// The angles of one unit. For a plan node with goal data `gnode`, each proposal is matched
-// to its angle in the goal data's rounds (by `ref` or desk id) for its round, rank and how it
-// serves the takeaway; the current round comes first, ranked, then angles the
-// reviewers added, then the earlier rounds.
-function anglesView(unit, gnode) {
-  const record = S.angles[unit] || { proposals: [], choice: null };
-  const box = h('div', { class: 'angles' }, h('h3', {}, 'Angles'));
-  // a choice (or an edit of the chosen angle) on a plan node goes into its goal data too: the plan is read again
-  const call = (action, body) => act(`angles/${encodeURIComponent(unit)}/${action}`, body,
-    unit.startsWith('plan:') && action !== 'propose' ? reloadPlan : null);
-  const rounds = (gnode && gnode.rounds) || [];
-  const treeAngles = rounds.flatMap((r) => r.angles);
-  const infoOf = (p) => treeAngles.find((a) => (p.ref && a.id === p.ref) || (a.desk_id && a.desk_id === p.id)) || {};
-  const items = record.proposals.map((p) => {
-    const info = infoOf(p);
-    return { p, info, round: p.round || info.round || null, rank: p.rank || info.rank || null };
-  });
-  const numbered = items.filter((x) => x.round);
-  const current = numbered.length ? Math.max(...numbered.map((x) => x.round))
-    : (rounds.length ? rounds[rounds.length - 1].round : null);
-  const byRank = (a, b) => (a.rank || 99) - (b.rank || 99);
-
-  const angleRow = (x) => {
-    const p = x.p;
-    const chosen = record.choice && record.choice.proposal === p.id;
-    const row = h('div', { class: 'angle' + (chosen ? ' chosen' : ''), dataset: { angle: p.id, ref: p.ref || '', rank: x.rank || '' } });
-    const show = () => {
-      row.textContent = '';
-      row.append(...[
-        h('label', { class: 'angle-pick' },
-          h('input', { type: 'radio', name: 'angle-' + unit, checked: chosen, onchange: () => call('choose', { id: p.id }) }),
-          x.rank ? h('span', { class: 'rank', title: `rank ${x.rank} in round ${x.round}` }, '#' + x.rank) : null,
-          h('span', { class: 'angle-statement' }, p.statement)),
-        p.outline ? h('pre', { class: 'outline' }, p.outline) : null,
-        x.info.serves_takeaway ? h('div', { class: 'meta small serves' }, 'Serves the takeaway: ' + x.info.serves_takeaway) : null,
-        h('div', { class: 'meta muted small' }, (p.ref ? p.ref + ' · ' : '') + `proposed by ${p.author} · ${when(p.created)}` +
-          (p.edited_by ? ` · edited by ${p.edited_by}` : ''),
-          ' ', h('button', { type: 'button', class: 'link', onclick: edit }, 'Edit')),
-        chosen ? h('div', { class: 'meta small ok-text' }, `Chosen by ${record.choice.author} · ${when(record.choice.time)}`) : null,
-      ].filter(Boolean));
-    };
-    const edit = () => {
-      const statement = h('input', { type: 'text', value: p.statement, 'aria-label': 'Angle statement' });
-      const outline = h('textarea', { rows: 3, 'aria-label': 'Outline' }, p.outline || '');
-      row.textContent = '';
-      row.append(h('form', { class: 'composer', onsubmit: (ev) => { ev.preventDefault(); call('edit', { id: p.id, statement: statement.value, outline: outline.value }); } },
-        statement, outline, h('div', { class: 'buttons' }, h('button', { type: 'submit' }, 'Save angle'),
-          h('button', { type: 'button', class: 'quiet', onclick: () => drawDetail(true) }, 'Cancel'))));
-      statement.focus();
-    };
-    show();
-    return row;
-  };
-
-  if (!record.proposals.length) {
-    const last = rounds[rounds.length - 1];
-    if (last && last.angles.length) {
-      box.append(h('p', { class: 'muted small' }, `Round ${last.round} is only in the goal data: it was not posted to the desk, so it cannot be chosen here.`));
-      for (const a of last.angles) {
-        box.append(h('div', { class: 'angle tree-only' }, h('div', {}, h('span', { class: 'rank' }, '#' + (a.rank || '?')), ' ',
-          h('span', { class: 'angle-statement' }, `${a.label}: ${a.summary}`)),
-          a.serves_takeaway ? h('div', { class: 'meta small serves' }, 'Serves the takeaway: ' + a.serves_takeaway) : null));
-      }
-    } else {
-      box.append(h('p', { class: 'muted small' }, 'No angle proposed yet. An angle is one line on how this unit will present its point.'));
-    }
-  }
-  if (current) {
-    const r = rounds.find((x) => x.round === current);
-    box.append(h('p', { class: 'meta round-head' }, `Round ${current}`,
-      r && r.kind ? ` · ${r.kind === 'variants' ? 'variants' + (r.base ? ' of ' + r.base : '') : 'explore'}` : '',
-      r && r.feedback ? h('span', { class: 'muted' }, ` · asked: “${r.feedback}”`) : null));
-  }
-  for (const x of items.filter((y) => y.round === current && current).sort(byRank)) box.append(angleRow(x));
-  for (const x of items.filter((y) => !y.round)) box.append(angleRow(x));
-  const earlier = items.filter((y) => y.round && y.round !== current);
-  if (earlier.length) {
-    const open = earlier.some((x) => record.choice && record.choice.proposal === x.p.id);
-    const det = h('details', { class: 'earlier', open }, h('summary', {}, `Earlier rounds (${earlier.length} angle${earlier.length > 1 ? 's' : ''})`));
-    for (const r of [...new Set(earlier.map((x) => x.round))].sort((a, b) => b - a)) {
-      det.append(h('p', { class: 'meta muted' }, `Round ${r}`));
-      for (const x of earlier.filter((y) => y.round === r).sort(byRank)) det.append(angleRow(x));
-    }
-    box.append(det);
-  }
-  if (record.choice) {
-    box.append(h('button', { type: 'button', class: 'link small', onclick: () => call('choose', { id: null }) }, 'Clear the choice'));
-  }
-  box.append(h('p', { class: 'muted small' }, 'To add an angle of your own, write it in the node\'s comment box and press Add as angle.'));
-  if (gnode) box.append(h('p', { class: 'muted small' }, 'To ask for variants or a new set, comment on this node (“like r1a but …”); the workflow reads choices and comments when it resumes.'));
-  return box;
-}
-
 // ---- data -------------------------------------------------------------------
-// The angles and the build's status, and (comments, unless false: htmx polls the list itself)
-// the comments list; a change of the threads is drawn by onThreads (desk:threads).
-async function refreshReview(force, comments = true) {
+// The build's status, a plan node's or an item's detail (its angles, a 304 when unchanged) and
+// (comments, unless false: htmx polls the list itself) the comments list; a change of the
+// threads is shown by onThreads (desk:threads).
+async function refreshReview(force, comments = true, detail = true) {
   if (!S.project) return;
-  const [angles, status] = await Promise.all([api(`/api/p/${S.project}/angles`), api(`/api/p/${S.project}/status`),
-    comments ? reloadComments() : null]);
-  const changed = JSON.stringify(angles) !== JSON.stringify(S.angles);
-  S.angles = angles; S.repo = status.repo;
+  const [status] = await Promise.all([embedded(S.project, 'status', `/api/p/${S.project}/status`), comments ? reloadComments() : null, detail ? refreshDetail() : null]);
+  S.repo = status.repo;
   const watched = B.watch;          // a build this page saw running reloads the page itself (buildDone)
   if (!B.reloading) showBuild(status.compile);
   const fromBuild = status.compile && status.compile.build && status.compile.build.bundle === status.bundle;
   if (status.bundle !== S.manifest.bundle_id && !(fromBuild && watched)) newBundle(status.bundle);
   updateStale();
-  if (changed || force) { drawList(); drawDetail(force); }
-  else if (detailBehind) drawDetail();   // a redraw skipped while typing, with angles that did not change since
   if (statusMarks) statusMarks.update();   // status marks: a new plan after a republish
-  if (activity.open.size) await refreshActivity();   // the Details open, each a fetch
 }
 
 async function loadProject(id) {
@@ -1826,26 +1194,24 @@ async function loadProject(id) {
   S.project = id; placed = false;
   // the server renders this project's comments in the page next time (server.py index)
   document.cookie = `rd_project=${encodeURIComponent(id)}; path=/; max-age=31536000; SameSite=Strict`;
-  S.docs.clear(); S.selected = null; S.planCheck = null; S.planStamp = undefined; S.planFiles = undefined;
+  S.docs.clear(); S.selected = null; S.planCheck = null; S.planStamp = undefined; S.planFiles = undefined; S.planSync = undefined;
   clearEditor();
   const loading = say('Loading…');   // cleared at the end unless the reviewer was told something meanwhile (a save)
-  await Promise.all([fetchBundle(id), loadSettings(id)]);
-  try { S.collapsed = new Set(JSON.parse(localStorage.getItem('rd-collapsed-' + id) || 'null') || defaultCollapsed()); }
-  catch (e) { S.collapsed = new Set(defaultCollapsed()); }
-  await refreshReview(true);
+  await Promise.all([fetchBundle(id), loadSettings(id), reloadLists(['plan-list', 'hitl-list'])]);
+  await refreshReview(true, true, false);   // (the detail: shown by putPlace)
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem('rd-place-' + id) || 'null'); } catch (e) { /* private mode */ }
-  // a thread named in the URL (?thread=, rendered in the page by the server) is the one selected
-  const named = urlThread;
-  urlThread = null;   // the page's first project only
-  if (named && S.threads.some((t) => t.id === named)) saved = { ...(saved || {}), sel: { kind: 'thread', id: named } };
+  // what the URL names (?thread=, ?node=, ?item=: rendered in the page by the server) is the one selected
+  const named = urlPick;
+  urlPick = null;   // the page's first project only
+  if (named) saved = { ...(saved || {}), sel: named };
   await putPlace(saved || {});
   unsay(loading);
 }
 
 async function loadPdf(place) {
   pdf.highlight([]);
-  const pages = await pdf.load(`/api/p/${S.project}/pdf?b=${encodeURIComponent(S.manifest.bundle_id)}`);
+  const pages = await pdf.load(`/api/p/${S.project}/pdf?b=${encodeURIComponent(S.manifest.bundle_id)}`, place);
   pdf.restore(place && place.page > pages ? { ...place, page: pages } : place);   // a shorter PDF: its last page
   $('page-count').textContent = pages;
   $('page').max = pages;
@@ -1855,29 +1221,34 @@ async function loadPdf(place) {
 // The bundle's manifest, plan, hitl and SyncTeX index.
 async function fetchBundle(id) {
   const [info, plan, hitl, sync, syncLines, labels] = await Promise.all([
-    api(`/api/p/${id}/manifest`), api(`/api/p/${id}/plan`), api(`/api/p/${id}/hitl`),
+    embedded(id, 'manifest', `/api/p/${id}/manifest`), embedded(id, 'plan', `/api/p/${id}/plan`), embedded(id, 'hitl', `/api/p/${id}/hitl`),
     api(`/api/p/${id}/synctex`), api(`/api/p/${id}/synctex/lines`),   // the server's forward lookups (sync.js)
-    api(`/api/p/${id}/labels`).catch(() => null)]);   // a server without labels: no label has a place
+    embedded(id, 'labels', `/api/p/${id}/labels`).catch(() => null)]);   // a server without labels: no label has a place
   S.manifest = info.manifest; S.repo = info.repo; S.plan = plan; S.hitl = hitl; S.sync = new SyncIndex(sync, syncLines);
   S.labels = new LabelIndex(labels);
   S.files = new Set(S.manifest.source.files.map((f) => f.path));
-  if (groundingMarks) groundingMarks.load(id).catch((e) => say(e.message, true));   // grounding
-  refreshPlanCheck();               // plan markers
+  if (groundingMarks) groundingMarks.load(id, embedded(id, 'grounding', `/api/p/${id}/grounding`)).catch((e) => say(e.message, true));   // grounding
+  refreshPlanCheck(false);          // plan markers (the plan tree: the page's own, or fetched again by reloadBundle)
   drawFiles();
   const src = S.manifest.source;
-  $('bundle-info').classList.remove('warn-text');
+  if ($('bundle-info').classList.contains('warn-text')) $('bundle-info').classList.remove('warn-text');
   // the build facts are in the settings panel (gear); the header keeps only the compile level
   const b = S.manifest.build;
   const level = b && b.level && b.level !== 'normal' ? b.level : null;   // compile level (bundle.LEVELS)
-  $('bundle-facts').replaceChildren(...[
+  const facts = [
     `PDF built ${when(S.manifest.created)}` +
       (src.commit ? ` from ${src.commit.slice(0, 8)}${src.dirty ? '+' : ''}` : ''),
     S.manifest.pdf.pages ? `${S.manifest.pdf.pages} pages` +
       (b ? `, compiled${b.engine ? ' with ' + (ENGINE_NAMES[b.engine] || b.engine) : ''} in ${b.seconds} s` : '') +
       (b && b.passes ? ` (${b.passes} LaTeX pass${b.passes > 1 ? 'es' : ''})` : '') : null,
     S.manifest.synctex.available ? null : 'No SyncTeX data: links use page numbers',
-    level ? `Compiled ${levelText(b)}; compile Full for the final PDF` : null].filter(Boolean).map((t) => h('span', { class: 'tip-line' }, t)));
-  $('bundle-info').textContent = level ? levelText(b, true) : '';
+    level ? `Compiled ${levelText(b)}; compile Full for the final PDF` : null].filter(Boolean);
+  const factsEl = $('bundle-facts'), key = JSON.stringify(facts);
+  if (factsEl.dataset.facts !== key) {
+    factsEl.dataset.facts = key;
+    factsEl.replaceChildren(...facts.map((t) => h('span', { class: 'tip-line' }, t)));
+  }
+  setText($('bundle-info'), level ? levelText(b, true) : '');
   document.title = `${S.manifest.title} · Review desk`;
 }
 
@@ -1932,7 +1303,8 @@ async function reloadBundle() {
   try {
     const keep = takePlace();
     await fetchBundle(S.project);
-    S.docs.clear(); S.current = null;
+    S.docs.clear();   // (S.current stays: openFile keeps the shown doc when the file is unchanged)
+    refreshPane('plan-list'); refreshPane('hitl-list');   // (the bundle's items to decide, its plan places)
     await refreshReview(true);
     await putPlace(keep);
   } finally {
@@ -1957,33 +1329,20 @@ function newBundle(id) {
 // (cited_papers/grounding.json, reread by the server when it changes), for a new
 // HEAD of the source repository (the change bars are against it) and for source
 // files changed on disk
-// the plan sync icon beside the build's info icon (plansync.status, the /live field plan_sync; none
-// without a plan_sync config): turning while a sync runs, a green tick when the last one went through,
-// a warning when it failed; on hover what the last sync changed, or its error
-function drawPlanSync(st) {
-  const el = $('plan-sync');
-  el.hidden = !st;
-  if (!st) return;
-  const lines = (label, list) => (list && list.length ? [`${label}:`, ...list.slice(0, 20).map((t) => '• ' + t)]
-    .concat(list.length > 20 ? [`… and ${list.length - 20} more`] : []) : []);
-  const last = st.finished ? `Last sync ${when(st.finished)}: ` + ((st.changes || []).length ? `${st.changes.length} change${st.changes.length > 1 ? 's' : ''}` : 'nothing to change') : '';
-  const head = { running: 'Syncing with plan tree', ok: 'Plan tree in sync', error: 'Plan tree sync failed', never: 'Plan tree not synced yet' }[st.state] || 'Plan tree';
-  const text = [head, st.state === 'error' && st.error ? st.error : '', last, ...lines('Changed', st.changes), ...lines('Skipped', st.skipped)]
-    .filter(Boolean).join('\n');
-  const key = st.state + text;
-  if (el.dataset.key === key) return;
-  el.dataset.key = key;
-  el.dataset.state = st.state;
-  el.className = 'status-icon ' + st.state;
-  el.innerHTML = st.state === 'ok' ? TICK : st.state === 'error' ? WARNING : SYNCING;
-  el.title = text;
-  el.setAttribute('aria-label', head);
+// the plan sync icon beside the build's info icon (panes.py plan_sync; the /live field plan_sync; none
+// without a plan_sync config): fetched again from the server when the sync's state changes
+function refreshPlanSync(st) {
+  const key = JSON.stringify(st || null);
+  if (S.planSync === undefined && $('plan-sync').dataset.project === S.project) { S.planSync = key; return; }   // rendered with the page
+  if (key === S.planSync) return;
+  S.planSync = key;
+  htmx.ajax('GET', ui('plansync'), { source: '#plan-sync', target: '#plan-sync', swap: 'outerHTML' }).catch(() => {});
 }
 
 async function pollLive() {
   if (!S.project || !S.manifest || B.reloading) return;
   const live = await api(`/api/p/${S.project}/live`);
-  drawPlanSync(live.plan_sync);
+  refreshPlanSync(live.plan_sync);
   // the desk was updated since this page loaded: its new code (icons, fixes) only comes with a page reload
   if (S.page === undefined) S.page = live.page;
   else if (live.page !== S.page) {
@@ -1999,9 +1358,13 @@ async function pollLive() {
   // again (the server's plan is the one on disk now), so its nodes and their marks show without a build
   if (S.planFiles !== undefined && live.plan !== S.planFiles && live.bundle === S.manifest.bundle_id) refreshPlan();
   S.planFiles = live.plan;
-  // plan markers: a source file or a plan file changed on disk (open in the editor or not): check again
+  // plan markers: a source file or a plan file changed on disk (open in the editor or not): check again (the
+  // editor marks and the plan tree)
   const planStamp = JSON.stringify([live.plan, live.files]);
-  if (S.planStamp !== undefined && planStamp !== S.planStamp) refreshPlanCheck();
+  if (S.planStamp !== undefined && planStamp !== S.planStamp) {
+    refreshPlanCheck();
+    if (S.selected && S.selected.kind === 'plan') refreshDetail();   // its place
+  }
   S.planStamp = planStamp;
   // a loaded file changed on disk: show the disk's text (syncFromDisk)
   if (!B.reloading) for (const path of [...S.docs.keys()]) await syncFromDisk(path, (live.files || {})[path]);
@@ -2043,33 +1406,33 @@ function insteadOf(b) { return LEVEL_NAMES[b.level] || 'edited part only'; }
 
 function drawBuild() {
   const info = B.info || {}, btn = $('compile'), st = $('build-status');
-  btn.hidden = !info.can_build;
+  setHidden(btn, !info.can_build);
   const run = runningBuild(), b = info.build;
-  $('compile-level-label').hidden = !info.can_build;
+  setHidden($('compile-level-label'), !info.can_build);
   if ($('compile-level').value !== compileLevel()) $('compile-level').value = compileLevel();
-  btn.textContent = run ? 'Compiling…' : 'Compile';
-  btn.setAttribute('aria-busy', run ? 'true' : 'false');
-  st.className = 'link small';
+  setText(btn, run ? 'Compiling…' : 'Compile');
+  setAttr(btn, 'aria-busy', run ? 'true' : 'false');
+  const cls = ['link', 'small'];
   let text = '';
   if (run && run.project !== S.project) {
     text = `Another build is running (${run.project}, started by ${run.user}, ${secondsSince(run)} s)`;
-    st.classList.add('running');
+    cls.push('running');
   } else if (run && run.full_build) {   // a part build that runs as a full one (the reason on hover)
     text = `Full compile instead · ${secondsSince(run)} s · started by ${run.user}`;
-    st.classList.add('running');
+    cls.push('running');
   } else if (run) {
     text = `Compiling${levelText(run) ? ' · ' + levelText(run) : ''} · ${secondsSince(run)} s · started by ${run.user}`;
-    st.classList.add('running');
+    cls.push('running');
   } else if (b && b.state === 'ok') {
     const n = (b.latex_errors || []).length;
     text = (b.full_build ? 'Compiled (full)' : `Compiled${levelText(b) ? ' · ' + levelText(b) : ''}`) +
       ` in ${b.seconds} s by ${b.user}` + (n ? ` · ${n} LaTeX error${n > 1 ? 's' : ''}` : '') +
       // the build with the desk's marks failed, so this PDF was built without them (bundle.run_build)
       (b.marks_dropped ? ` · built without marks: the build with marks failed (${b.marks_dropped})` : '');
-    if (n || b.marks_dropped) st.classList.add('failed');
+    if (n || b.marks_dropped) cls.push('failed');
   } else if (b && b.state === 'failed') {
     text = `Compile failed (started by ${b.user}) · show log`;
-    st.classList.add('failed');
+    cls.push('failed');
   } else if (b && b.state === 'interrupted') {
     text = 'Last build was interrupted';
   }
@@ -2079,17 +1442,27 @@ function drawBuild() {
   // a clean finished build: only an info icon, its text on hover (a click opens the log as before)
   const clean = !run && b && b.state === 'ok' && !(b.latex_errors || []).length && !b.marks_dropped;
   if (clean) {   // no text: the icon style of #stale, not a link; the hourglass beside it at the same height
-    st.className = 'status-icon info';
+    cls.splice(0, cls.length, 'status-icon', 'info');
     if (icon) icon.classList.add('status-icon');
   }
-  st.replaceChildren(...(icon ? [icon] : []), ...(clean ? [] : [text]));
-  if (clean) st.insertAdjacentHTML('beforeend', INFO);
-  st.setAttribute('aria-label', text);
   const partInstead = !full && (run ? run.project === S.project && run.part_build : b && b.state === 'ok' && b.part_build);
-  st.title = full ? `${clean ? text + '\n' : ''}Full compile instead of the ${insteadOf(run || b)}: ${full}. Click for the build log`
+  const title = full ? `${clean ? text + '\n' : ''}Full compile instead of the ${insteadOf(run || b)}: ${full}. Click for the build log`
     : partInstead ? `${clean ? text + '\n' : ''}Edited part only instead of the part alone: ${partInstead}. Click for the build log`
     : clean ? `${text}\nClick for the build log` : levelText(run || b || {}) ? `${text}\nShow the build log` : 'Show the build log';
-  st.hidden = !text;
+  // written only when something shown changed: the same build drawn again leaves the DOM alone
+  const key = JSON.stringify([cls, text, !!icon, clean, title, !text]);
+  if (st.dataset.key !== key) {
+    st.dataset.key = key;
+    setAttr(st, 'class', cls.join(' '));
+    const same = !icon && !clean && st.childNodes.length === (text ? 1 : 0) && st.textContent === text;   // the text already shown
+    if (!same) {
+      st.replaceChildren(...(icon ? [icon] : []), ...(clean ? [] : [text]));
+      if (clean) st.insertAdjacentHTML('beforeend', INFO);
+    }
+    setAttr(st, 'aria-label', text);
+    setAttr(st, 'title', title);
+    setHidden(st, !text);
+  }
   if (!$('build-dialog').open) return;
   drawBuildDialog();
 }
@@ -2164,19 +1537,6 @@ async function compile() {
   }
 }
 
-function defaultCollapsed() {
-  // Open the first two levels; deeper nodes start closed.
-  const out = [];
-  const walk = (id, depth) => {
-    const n = S.plan.nodes[id];
-    if (!n) return;
-    if (depth >= 2 && n.children.length) out.push(id);
-    n.children.forEach((kid) => walk(kid, depth + 1));
-  };
-  S.plan.roots.forEach((root) => walk(root, 0));
-  return out;
-}
-
 // ---- layout: panes, the detail panel, the file explorer -------------------------
 // The detail panel (selection, comments, angles) lives in the side panel; when
 // that is hidden it moves under the plan tree; when both are hidden, a selection
@@ -2246,7 +1606,7 @@ function markFile() {
 const modelName = (m) => (m ? m[0].toUpperCase() + m.slice(1) : 'Claude\'s default model');
 
 async function loadSettings(id) {
-  const out = await api(`/api/p/${id}/settings`);
+  const out = await embedded(id, 'settings', `/api/p/${id}/settings`);
   S.defaultModel = out.default_model; S.models = out.models;
   S.engine = out.engine; S.engines = out.engines || [];   // the project's LaTeX engine; null: no build
   drawSettings();
@@ -2267,7 +1627,7 @@ function drawSettings() {
   $('engine').value = S.engine || '';
   for (const o of $('compile-level').options) o.hidden = o.value !== 'normal' && S.engine !== 'lualatex';
   $('compile-level').value = compileLevel();
-  $('user-name').textContent = S.user ? S.user.name : '';
+  setText($('user-name'), S.user ? S.user.name : '');
 }
 
 // a popover dialog: opens under the gear, focus moves in; Esc or a click outside closes it
@@ -2306,7 +1666,7 @@ function wireSettings() {
 }
 
 // ---- wiring -----------------------------------------------------------------
-// The comments pane's htmx requests and answers (see "the comments pane" above).
+// The panes' htmx requests and answers (see "the panes" above).
 const kept = { open: new Set(), chips: new Set(), scroll: new Map(), focus: null };   // what a swap must not undo
 // after a swap, in the same task (before the page is drawn): the confirmations and Details open again, a
 // Details list scrolled as it was (the steps in view stay in place), the focus back in a confirmation
@@ -2325,7 +1685,7 @@ function restoreUi() {
   }
 }
 function wireComments() {
-  document.addEventListener('desk:threads', (ev) => onThreads(ev.detail.was));
+  document.addEventListener('desk:threads', (ev) => onThreads(ev.detail.was, ev.detail.first));
   document.addEventListener('htmx:configRequest', (ev) => {
     const elt = ev.detail.elt, p = ev.detail.parameters;
     // a fragment polled again: the server answers 304, and nothing is swapped, when it did not change
@@ -2335,19 +1695,42 @@ function wireComments() {
   });
   // the polls wait while the page is hidden; it refreshes when shown again (visibilitychange)
   document.addEventListener('htmx:beforeRequest', (ev) => {
-    if ((document.hidden || !S.user) && ev.detail.elt.dataset && ev.detail.elt.dataset.poll) ev.preventDefault();
+    const elt = ev.detail.elt;
+    if ((document.hidden || !S.user) && elt.dataset && elt.dataset.poll) { ev.preventDefault(); return; }
+    // Add node, Create node: not on a file with unsaved edits (the server writes the file on disk)
+    const doc = elt.dataset && elt.dataset.file && elt.matches('.add-node, .create-node') && S.docs.get(elt.dataset.file);
+    if (doc && doc.dirty) {
+      ev.preventDefault();
+      say(`${elt.dataset.file} has unsaved edits: save them first, then ${elt.matches('.add-node') ? 'add' : 'create'} the node`, true);
+      return;
+    }
+    // a form sent (or a button of one): its boxes' text is not kept across the swap of its answer (keepTyped)
+    const form = elt.tagName === 'FORM' ? elt : elt.tagName === 'BUTTON' ? elt.closest('form') : null;
+    if (form) ev.detail.xhr.deskSent = [...form.querySelectorAll('[data-keep]')].map((box) => box.dataset.keep);
+    // a post out (refreshDetail); answered or failed (loadend: after its answer is swapped in, wherever its element went), a
+    // refresh held back meanwhile happens now
+    if (ev.detail.requestConfig && ev.detail.requestConfig.verb !== 'get') {
+      detailGen++; posting++; postAt = Date.now();
+      ev.detail.xhr.addEventListener('loadend', () => { posting = Math.max(0, posting - 1); catchUp(); }, { once: true });
+    }
   });
+  // (its answer is swapped between these two, in one task)
+  document.addEventListener('htmx:beforeOnLoad', (ev) => { typed.sent = new Set(ev.detail.xhr.deskSent || []); });
+  document.addEventListener('htmx:afterOnLoad', () => { typed.sent = new Set(); });
   document.addEventListener('htmx:responseError', (ev) => {
     const xhr = ev.detail.xhr;
     let data = null;
     try { data = JSON.parse(xhr.responseText); } catch (e) { /* not JSON */ }
     if (xhr.status === 401) { showLogin(); return; }
     if (xhr.status === 409 && data && data.gone) refreshReview(true).catch(() => {});   // deleted elsewhere
+    if (ev.detail.elt && ev.detail.elt.matches && ev.detail.elt.matches('.add-node, .create-node, .remove-node')) refreshPlanCheck();
     say((data && data.error) || xhr.statusText || `Request failed (${xhr.status})`, true);
   });
   document.addEventListener('htmx:sendError', () => say('No answer from the server', true));
-  // the server's events (HX-Trigger, server.py ui): a thread selected (posted), a draft made, a reply sent, a message
+  // the server's events (HX-Trigger, server.py ui): a thread selected (posted), a draft made, a reply sent, a message,
+  // the plan changed here (desk-plan)
   const selected = (id) => { S.selected = id ? { kind: 'thread', id } : null; syncSelection(); updatePins(); keepPlace(); };
+  document.addEventListener('desk-plan', (ev) => { onPlanChanged(ev.detail).catch((e) => say(e.message, true)); });
   document.addEventListener('desk-select', (ev) => selected(ev.detail.id));
   document.addEventListener('desk-draft', (ev) => { if (ev.detail.id) selected(ev.detail.id); });
   document.addEventListener('desk-reply-sent', (ev) => setReplyDraft(ev.detail.thread, ''));
@@ -2362,10 +1745,22 @@ function wireComments() {
     const f = document.activeElement, box = f && root.contains(f) && f.closest('details.confirm[id]');
     if (box) kept.focus = [box.id, f.classList.contains('cancel') ? 'button.cancel' : 'button.danger'];
   };
-  document.addEventListener('htmx:beforeSwap', remember);
-  document.addEventListener('htmx:oobBeforeSwap', remember);
-  document.addEventListener('htmx:afterSwap', restoreUi);
-  document.addEventListener('htmx:oobAfterSwap', restoreUi);
+  document.addEventListener('htmx:beforeSwap', (ev) => {
+    const gen = ((ev.detail.requestConfig || {}).headers || {})['X-Desk-Gen'];
+    if (gen !== undefined && gen !== String(detailGen)) { ev.detail.shouldSwap = false; return; }   // a refresh older than a post
+    remember(ev); keepTyped(ev.detail.target);
+  });
+  document.addEventListener('htmx:oobBeforeSwap', (ev) => { remember(ev); keepTyped(ev.detail.target); });
+  // (oobAfterSwap comes once for each element swapped in: what follows a swap runs once, before the page is drawn)
+  let due = false;
+  const afterSwap = (ev) => {
+    putTyped(ev.detail.target);
+    if (due) return;
+    due = true;
+    queueMicrotask(() => { due = false; restoreUi(); drawList(); });
+  };
+  document.addEventListener('htmx:afterSwap', afterSwap);
+  document.addEventListener('htmx:oobAfterSwap', afterSwap);
   document.addEventListener('htmx:load', (ev) => {
     const root = ev.detail.elt;
     if (!root.querySelectorAll) return;
@@ -2404,13 +1799,41 @@ function wireComments() {
       return;
     }
     const row = t.closest('#comments-list .thread-row');
-    if (row && !t.closest('.row-actions')) select({ kind: 'thread', id: row.dataset.id });
+    if (row && !t.closest('.row-actions')) { select({ kind: 'thread', id: row.dataset.id }); return; }
+    // the plan tree: a status icon opens the status menu, a twist folds, a row selects its node; a paragraph
+    // change's row selects its lines (its Add node or Create node button is the server's)
+    const status = t.closest('button.status-edit[data-status-edit]');
+    if (status) { ev.stopPropagation(); openStatusMenu({ kind: status.dataset.statusKind, id: status.dataset.statusEdit }, status); return; }
+    const fold = t.closest('#plan-list .twist[data-fold]');
+    if (fold) { toggleFold(fold.dataset.fold); return; }
+    if (t.closest('#plan-list button, #hitl-list button')) return;
+    const node = t.closest('#plan-list .plan-row');
+    if (node) { select({ kind: 'plan', id: node.dataset.id }); return; }
+    const para = t.closest('#plan-list .para-row');
+    if (para) { goLines(para.dataset.file, +para.dataset.line, +para.dataset.end, { stay: true }).catch((e) => say(e.message, true)); return; }
+    const item = t.closest('#hitl-list .hitl-row');
+    if (item) { select({ kind: 'hitl', id: item.dataset.id }); return; }
+    // the detail panel: a plan node's place, an item's places, an item's Revise and its Cancel
+    const goPlan = t.closest('#detail a.go-plan');
+    if (goPlan) { ev.preventDefault(); select({ kind: 'plan', id: goPlan.dataset.node }); return; }
+    const goPlace = t.closest('#detail a.go-place');
+    if (goPlace) {
+      ev.preventDefault();
+      hitl.go(S.hitl.items.find((i) => i.id === goPlace.dataset.item), +goPlace.dataset.index).catch((e) => say(e.message, true));
+      return;
+    }
+    const revise = t.closest('#detail .verdict-box button.revise');
+    if (revise) { openRevise(revise); return; }
+    const reviseCancel = t.closest('#detail .revise-form .revise-cancel');
+    if (reviseCancel) closeRevise(reviseCancel.closest('form'));
   });
   document.addEventListener('keydown', (ev) => {
     const t = ev.target;
     if (ev.key === 'Escape' && t.closest) {
       const d = t.closest('details.confirm[open]');
       if (d) { ev.preventDefault(); ev.stopPropagation(); closeConfirm(d); }
+      const revise = t.closest('#detail .revise-form');
+      if (revise) { ev.preventDefault(); ev.stopPropagation(); closeRevise(revise); }
     }
     // Ctrl+Enter (Cmd+Enter) in a box of a server-rendered form sends it, as its button does; an empty box sends nothing
     if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey) && !ev.isComposing && t.matches('textarea') && t.form && t.form.hasAttribute('hx-post')) {
@@ -2438,13 +1861,15 @@ function wire() {
       drawList(); keepPlace();
     });
   }
-  $('filter').addEventListener('input', drawList);
-  // the comments list's filter and "open only" are the server's (sent with each htmx request)
-  let filtering = 0;
+  // the lists' filters, "open only" and "show settled" are the server's (sent with each htmx request)
+  let planFiltering = 0, filtering = 0;
+  $('filter').addEventListener('input', () => {
+    clearTimeout(planFiltering);
+    planFiltering = setTimeout(() => refreshPane('plan-list'), 120);
+  });
   $('side-filter').addEventListener('input', () => {
-    drawList();
     clearTimeout(filtering);
-    if (S.sideTab === 'comments') filtering = setTimeout(() => reloadComments().catch(() => {}), 200);
+    filtering = setTimeout(() => { refreshPane('hitl-list'); reloadComments().catch(() => {}); }, 200);
   });
   $('open-only').addEventListener('change', () => { drawCommentMarks(); updatePins(); reloadComments().catch(() => {}); });
   // the Comments toggle: comment marks in the editor and pins in the PDF (a new comment's pin stays)
@@ -2456,7 +1881,7 @@ function wire() {
     $('comments-toggle').setAttribute('aria-pressed', String(!S.commentsHidden));
     drawCommentMarks(); updatePins();
   });
-  $('show-settled').addEventListener('change', drawList);
+  $('show-settled').addEventListener('change', () => refreshPane('hitl-list'));
   $('project').addEventListener('change', () => {
     if (dirtyFiles().length && !confirm('There are unsaved edits. Switch project anyway?')) { $('project').value = S.project; return; }
     try { localStorage.setItem('rd-project', $('project').value); } catch (e) { /* private mode */ }
@@ -2487,16 +1912,17 @@ function wire() {
   window.addEventListener('beforeunload', (ev) => { if (dirtyFiles().length) { ev.preventDefault(); ev.returnValue = ''; } });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && S.project) refreshReview().catch(() => {}); });
   wireComments();
-  // what held a redraw back ended (busyTyping): the redraw skipped meanwhile (catchUp)
+  // what held a refresh back ended (busyTyping): the refresh skipped meanwhile (catchUp)
   $('detail').addEventListener('compositionstart', () => { composing = true; });
   $('detail').addEventListener('compositionend', () => { composing = false; catchUp(); });
+  $('detail').addEventListener('toggle', catchUp, true);   // a confirmation closed
   $('detail').addEventListener('focusout', (ev) => {
-    if (redrawing || $('detail').contains(ev.relatedTarget)) return;
+    if ($('detail').contains(ev.relatedTarget)) return;
     composing = false;
     catchUp();
   });
-  // the angles and the build's status every 20 s; every 4 s while an @claude request is queued or being
-  // worked on (TIMING); the comments list polls itself at the same pace (htmx, render.py comments_list)
+  // the build's status (and a plan node's or an item's detail, a 304 when unchanged) every 20 s; every 4 s while an
+  // @claude request is queued or being worked on (TIMING); the comments list polls itself at the same pace (htmx)
   let lastRefresh = Date.now();
   setInterval(() => {
     if (document.hidden || !S.project || !S.user) return;
@@ -2507,7 +1933,7 @@ function wire() {
     Promise.all([live, refreshReview(false, false).catch(() => {})]).then(() => { polls++; });
   }, TIMING.poll);
 
-  // the age of each step shown (requestChip) goes on between the polls
+  // the age of each step shown (a request chip, render.py) goes on between the polls
   setInterval(() => {
     for (const el of document.querySelectorAll('.request-step-ago[data-since]')) el.textContent = ago(el.dataset.since);
   }, 1000);
@@ -2527,7 +1953,7 @@ function wire() {
 }
 
 async function start() {
-  $('user-name').textContent = S.user.name;
+  setText($('user-name'), S.user.name);
   const projects = await api('/api/projects');
   $('project').replaceChildren(...projects.map((p) => h('option', { value: p.id }, p.title)));
   if (!projects.length) { say('No project is published yet. Run: review-desk publish PROJECT', true); return; }
@@ -2577,9 +2003,10 @@ async function boot() {
   placeDetail();
   wire();
   // hitlBase(path): the selected hitl item's base revision when `path` is one of its places, else null
-  S.listFresh = true;   // the comments list rendered in the page: used as it is when its project is loaded (reloadComments)
+  S.fresh = new Set(LISTS.map((l) => l[0]));   // the lists rendered in the page: used as they are when their project is loaded (reloadLists)
   window.reviewDesk = { S, pdf, cm, layout, openFile, save, refreshPlanCheck, hitlBase: hitl.baseFor,          // for the browser tests and for debugging
-                        timing: TIMING, get polls() { return polls; } };
+                        timing: TIMING, get polls() { return polls; },
+                        get detailState() { return { posting, detailBehind, detailGen, key: detailKey(), sel: S.selected }; } };
   // diff gutter: changes against the hitl item's base or HEAD, in the editor and the PDF (diff.js)
   // restored: a Discard rewrote the file on disk; the desk shows it as after a save (the
   // repo state, grounding) and a change on disk (the editor's text, comments, plan markers)

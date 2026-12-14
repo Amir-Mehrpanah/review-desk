@@ -19,9 +19,9 @@
 // marks; the choice is remembered per browser (`rd-status-marks`).
 // Status edit: a right-click on a mark (or, on a focused PDF mark, the context-menu key
 // or Shift+F10) opens `statusMenu`, the list of statuses; the plan pane's status icons
-// and the detail panel's status chip open the same menu (main.js). The pick goes to
-// app.editStatus(sel, status), which posts it (the server runs the plans tool) and
-// rereads the plan.
+// and the detail panel's status chip open the same menu (main.js openStatusMenu). The pick
+// is posted by htmx (ui/status: the server runs the plans tool), whose answer swaps in the
+// plan tree and the detail; the page then rereads the plan for these marks.
 import { h } from './dom.js';
 
 export const GUTTER = 'rd-status';

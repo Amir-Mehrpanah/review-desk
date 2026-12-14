@@ -2,8 +2,8 @@
 // light blue background (CodeMirror markText); a resolved one gets no highlight but a
 // small grey comment glyph (the selection-comment icon, selcomment.js) at the end of its
 // text (a bookmark); one's own draft (a comment not yet posted) the same glyph as an
-// outline only, at the same place. Holding the pointer on either for DELAY ms shows the thread's messages
-// in a small popover; a click opens the thread in the sidebar. A comment pin in the PDF
+// outline only, at the same place. Holding the pointer on either for DELAY ms shows the thread's first
+// message (its brief: the threads come without their messages, render.py mark_data) in a small popover; a click opens the thread in the sidebar. A comment pin in the PDF
 // shows its label in the same popover after the same hold, at once on keyboard focus.
 // The pointer can move into the popover without it closing.
 // The range is the one the server mapped the anchor to in the saved file (t.at: line, ch,
@@ -13,8 +13,6 @@
 import { h } from './dom.js';
 import { ICON, ICON_OUTLINE } from './selcomment.js';
 
-const BRIEF = 200;     // characters of a message in the popover
-const SHOWN = 3;       // messages in the popover
 const DELAY = 2000;    // ms of hover before the popover shows (as citehover.js, grounding.js)
 
 // Resolved threads keep their grey glyph whatever the comments tab's "open only" filter.
@@ -121,11 +119,10 @@ export class CommentMarks {
     const t = (this.app.S.threads || []).find((x) => x.id === el.dataset.thread);
     if (!t) return;
     if (this.pop.hidden || this.pop.dataset.thread !== t.id) {
-      const msgs = t.messages.slice(0, SHOWN);
       this.pop.dataset.thread = t.id;
       this.pop.replaceChildren(...[
-        ...msgs.map((m) => h('p', {}, h('b', {}, m.author + ': '), m.text.length > BRIEF ? m.text.slice(0, BRIEF) + '…' : m.text)),
-        t.messages.length > SHOWN ? h('p', { class: 'muted small' }, `+${t.messages.length - SHOWN} more`) : null,
+        h('p', {}, h('b', {}, t.author + ': '), t.brief),
+        t.n > 1 ? h('p', { class: 'muted small' }, `+${t.n - 1} more`) : null,
         h('p', { class: 'muted small' }, t.status === 'draft' ? 'Draft comment · click to finish it'
           : (t.status === 'resolved' ? 'Resolved · ' : '') + 'click to open the thread')].filter(Boolean));
       this.pop.hidden = false;

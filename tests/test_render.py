@@ -46,7 +46,7 @@ class ListTest(unittest.TestCase):
         self.assertNotIn("<script>alert", html)
         self.assertEqual(html.count("</script>"), 1)
         self.assertIn("&lt;/script&gt;&lt;script&gt;alert(1)", html)
-        self.assertEqual(threads_json(html)[0]["messages"][0]["text"], evil)
+        self.assertEqual(threads_json(html)[0]["brief"], evil)   # (the marks' data: no messages, a brief of the first)
 
     def test_the_etag_follows_the_content_and_is_the_same_out_of_band(self):
         ts = [thread("c-1", "a")]

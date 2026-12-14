@@ -17,12 +17,7 @@ export function h(tag, attrs, ...children) {
   return el;
 }
 
-// Ctrl+Enter (Cmd+Enter on a Mac) in a chat or comment box: send, as its submit button does
-// (the form's submit handler checks the text; a form marked busy is sending already).
-// Plain Enter keeps inserting a newline. Use as the box's onkeydown.
-export function sendOnCtrlEnter(ev) {
-  if (ev.key !== 'Enter' || !(ev.ctrlKey || ev.metaKey) || ev.isComposing) return;
-  ev.preventDefault();
-  const form = ev.target.form;
-  if (form && !form.dataset.busy) form.requestSubmit();
-}
+// Writes that skip an unchanged value, so a repeated draw touches the DOM (and the screen reader) not at all.
+export function setText(el, text) { if (el.textContent !== text) el.textContent = text; }
+export function setHidden(el, hidden) { if (el.hidden !== hidden) el.hidden = hidden; }
+export function setAttr(el, name, value) { if (el.getAttribute(name) !== value) el.setAttribute(name, value); }

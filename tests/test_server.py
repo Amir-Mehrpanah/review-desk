@@ -54,6 +54,19 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(client.call("/api/p/demo/verdict", {"item": item, "verdict": "revise", "text": ""})[0], 400)
         self.assertEqual(client.call("/api/p/demo/verdict", {"item": item, "verdict": "withdraw"})[0], 200)
 
+    def test_the_page_embeds_what_the_start_fetches_as_the_endpoints_answer_it(self):
+        import re
+        client = self.ann()
+        body = client.call("/")[1].decode()
+        got = re.search(r'<script type="application/json" id="boot">(.*?)</script>', body, re.S)
+        self.assertTrue(got)
+        boot = json.loads(got.group(1))
+        for key, path in (("manifest", "manifest"), ("plan", "plan"), ("hitl", "hitl"), ("labels", "labels"),
+                          ("settings", "settings"), ("plancheck", "plancheck"), ("grounding", "grounding"),
+                          ("status", "status")):
+            self.assertEqual(boot[key], client.call("/api/p/demo/" + path)[1], key)
+        self.assertNotIn('id="boot"', Client(self.base).call("/")[1].decode())
+
     def test_bound_to_loopback_only(self):
         self.assertEqual(self.server.server_address[0], "127.0.0.1")
 

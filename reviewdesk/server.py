@@ -29,6 +29,7 @@ from . import diffmarks   # exact word positions: the diff underline
 from . import synctex as synctex_mod   # the SyncTeX lookups the page asks for
 from . import agent as agent_mod   # the Goal tab's requests name the desk's command
 from . import render, assets as assets_mod   # the comments pane rendered here (htmx); the page's bundled assets
+from . import panes   # the plan tree, plan node detail, items to decide and plan sync icon rendered here (htmx)
 
 # The Goal tab's requests to Claude (a Claude chat on the plan node, store.ask_loop): fixed texts
 ANGLES_REQUEST = """Propose angles for plan node {node}; do not write the paragraph, and change no source file. Its goal \
@@ -97,23 +98,30 @@ class App:
         self.plan_sync_lock = threading.Lock()   # plan sync (plansync.py): per project, a run in this process and one more asked
         self.plan_sync_runs = {}
         self.assets = assets_mod.Assets()        # the page's assets (assets.py): one by one until make_server bundles them
-        self.labels_lock = threading.Lock()      # anchor labels (labels): the plan's titles and the hitl items, by their source
+        self.labels_lock = threading.Lock()      # the panes' data (parts): the live plan parsed and the hitl items, by their source
         self.labels_cache = {}
+        self.check_lock = threading.Lock()       # the plan check of the files on disk (Handler.plan_check_out): per project, its key and result
+        self.check_cache = {}
 
-    def labels(self, project, directory, manifest):
-        """What the comments pane's anchor labels need: plan node id -> title (the live plan,
-        App.plan) and the bundle's hitl items. -> (titles, items)"""
+    def parts(self, project, directory, manifest):
+        """The live plan (App.plan) parsed, plan node id -> title, and the bundle's hitl file,
+        read once per change; shared, never to be changed. -> (plan, titles, hitl)"""
         data = self.plan(project, directory, manifest)
         with self.labels_lock:
             cached = self.labels_cache.get(project)
             if cached and cached[0] is data and cached[1] == directory:
-                return cached[2], cached[3]
-        nodes = json.loads(data.decode("utf-8")).get("nodes") or {}
-        titles = {i: n.get("title") or i for i, n in nodes.items()}
-        items = util.read_json(os.path.join(directory, "hitl.json"), default={"items": []}).get("items") or []
+                return cached[2]
+        plan = json.loads(data.decode("utf-8"))
+        titles = {i: n.get("title") or i for i, n in (plan.get("nodes") or {}).items()}
+        hitl = util.read_json(os.path.join(directory, "hitl.json"), default={"sections": [], "items": []})
         with self.labels_lock:
-            self.labels_cache[project] = (data, directory, titles, items)
-        return titles, items
+            self.labels_cache[project] = (data, directory, (plan, titles, hitl))
+        return plan, titles, hitl
+
+    def labels(self, project, directory, manifest):
+        """What the anchor labels need: plan node id -> title and the hitl items. -> (titles, items)"""
+        _, titles, hitl = self.parts(project, directory, manifest)
+        return titles, hitl.get("items") or []
 
     def plan_sync_soon(self, project):
         """A plan sync of the project in a thread, when its config turns them on (plansync.auto): after a
@@ -550,11 +558,9 @@ class Handler(BaseHTTPRequestHandler):
             project, what, rest = parts[2], parts[3], parts[4:]
             directory, manifest = self.app.bundle(project)
             if get and what == "manifest" and not rest:
-                return self.send_json({"manifest": manifest, "repo": self.app.disk_status(project, manifest)})
+                return self.send_json(self.manifest_data(project, manifest))
             if get and what == "status" and not rest:
-                return self.send_json({"bundle": manifest["bundle_id"],
-                                       "repo": self.app.disk_status(project, manifest),
-                                       "compile": self.app.builds.status(project)})
+                return self.send_json(self.status_data(project, manifest))
             if what == "compile" and not rest:
                 if post:
                     body = self.read_json() or {}
@@ -564,8 +570,7 @@ class Handler(BaseHTTPRequestHandler):
                 if get:
                     return self.send_json(self.app.builds.status(project))
             if get and what == "grounding" and not rest:   # live grounding (App.grounding)
-                stamp, data = self.app.grounding(project, directory, manifest)
-                return self.send_json(dict(data, stamp=stamp))
+                return self.send_json(self.grounding_data(project, directory, manifest))
             if post and what == "grounding" and rest == ["redo"]:   # redo a grounding check
                 return self.redo_grounding(project, directory, manifest, user)
             if post and what == "grounding" and rest == ["unsaved"]:   # the editor's unsaved text: its icons
@@ -589,7 +594,7 @@ class Handler(BaseHTTPRequestHandler):
             if get and what == "labels" and not rest:   # the labels' exact places (bundle.label_marks_read); none in an older bundle
                 path = os.path.join(directory, "labels.json")
                 if not os.path.isfile(path):
-                    return self.send_json({"version": 1, "labels": []})
+                    return self.send_json(self.labels_data(directory))
                 return self.send_file(path, "application/json", {"Cache-Control": "no-cache"})
             if get and what == "plan" and not rest:   # the plan on disk now (App.plan)
                 return self.send_body(self.app.plan(project, directory, manifest), "application/json; charset=utf-8",
@@ -640,7 +645,7 @@ class Handler(BaseHTTPRequestHandler):
             if post and what == "status" and not rest:   # status edit
                 return self.set_status(project, user)
             if get and what == "plancheck" and not rest:   # plan markers: the paragraph changes on disk now
-                return self.send_json(self.plan_check(project, directory, manifest)["out"])
+                return self.send_json(self.plan_check_data(project, directory, manifest))
             if post and what == "plannode" and not rest:   # plan markers: Add node / Remove node
                 return self.plan_node(project, directory, manifest, user)
             if post and what == "pdfwords" and not rest:   # a PDF selection -> its source words
@@ -654,15 +659,54 @@ class Handler(BaseHTTPRequestHandler):
             if post and what == "goal" and len(rest) in (1, 2):   # the Goal tab of a plan node
                 return self.goal(project, directory, manifest, rest, user)
             if what == "settings" and not rest:   # default model: the reviewer's settings
-                st = self.app.store(project)
                 if post:
-                    st.set_default_model(user.name, (self.read_json() or {}).get("default_model"))
-                return self.send_json(dict({"default_model": st.default_model(user.name), "models": sorted(st.models)},
-                                           **self.engine_info(project)))
+                    self.app.store(project).set_default_model(user.name, (self.read_json() or {}).get("default_model"))
+                return self.send_json(self.settings_data(project, user))
             if post and what == "engine" and not rest:   # the project's LaTeX engine, for every viewer
                 self.app.builds.set_engine(project, str((self.read_json() or {}).get("engine") or ""))
                 return self.send_json(self.engine_info(project))
         raise HttpError(404 if get or post else 405, "not found")
+
+    # ---- the data of the endpoints the page's start needs, also embedded in the page (boot_script) ----
+    def manifest_data(self, project, manifest):
+        return {"manifest": manifest, "repo": self.app.disk_status(project, manifest)}
+
+    def status_data(self, project, manifest):
+        return {"bundle": manifest["bundle_id"], "repo": self.app.disk_status(project, manifest),
+                "compile": self.app.builds.status(project)}
+
+    def grounding_data(self, project, directory, manifest):
+        stamp, data = self.app.grounding(project, directory, manifest)
+        return dict(data, stamp=stamp)
+
+    def plan_check_data(self, project, directory, manifest):
+        return self.plan_check_out(project, directory, manifest) or self.plan_check(project, directory, manifest)["out"]
+
+    def settings_data(self, project, user):
+        st = self.app.store(project)
+        return dict({"default_model": st.default_model(user.name), "models": sorted(st.models)}, **self.engine_info(project))
+
+    @staticmethod
+    def labels_data(directory):
+        path = os.path.join(directory, "labels.json")
+        if not os.path.isfile(path):
+            return {"version": 1, "labels": []}
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def boot_script(self, project, directory, manifest, user):
+        """What the page's start would fetch (manifest, plan, hitl, labels, settings, plancheck, grounding,
+        status), as the endpoints answer it, in one <script type="application/json" id="boot">."""
+        with open(os.path.join(directory, "hitl.json"), encoding="utf-8") as handle:
+            hitl = json.load(handle)
+        boot = {"project": project, "manifest": self.manifest_data(project, manifest),
+                "plan": json.loads(self.app.plan(project, directory, manifest)), "hitl": hitl,
+                "labels": self.labels_data(directory), "settings": self.settings_data(project, user),
+                "plancheck": self.plan_check_data(project, directory, manifest),
+                "grounding": self.grounding_data(project, directory, manifest),
+                "status": self.status_data(project, manifest)}
+        text = json.dumps(boot, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+        return '<script type="application/json" id="boot">' + text + "</script>"
 
     def engine_info(self, project):
         """{"engine": the project's build engine, None without a build, "engines": the choices}"""
@@ -698,8 +742,11 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_file(path, ctype, headers)
 
     def index(self, query):
-        """The page, with the comments list and the selected thread (?thread=) rendered in
-        it for the project of ?project=, else the cookie rd_project, else the first one."""
+        """The page, with the panes rendered in it for the project of ?project=, else the
+        cookie rd_project, else the first one: the plan tree (its folds from the cookie
+        rd_fold_<project>), the items to decide, the comments list, the plan sync icon, and
+        in the detail panel the thread of ?thread=, the plan node of ?node= or the item of
+        ?item=."""
         user = self.app.auth.identify(self.headers.get("Cookie"))
         poll = poll_ms(query)
         projects = [m["project"] for m in bundle.list_projects(self.app.data_dir)]
@@ -707,28 +754,44 @@ class Handler(BaseHTTPRequestHandler):
         wanted = (query.get("project") or [None])[0] or (urllib.parse.unquote(cookie.group(1)) if cookie else None)
         project = wanted if wanted in projects else (projects[0] if projects else None)
         sel = (query.get("thread") or [""])[0]
-        comments = '<div id="comments-list" data-project=""></div>'
-        detail = render.placeholder()
+        pick = next((("plan" if k == "node" else "hitl", query[k][0]) for k in ("node", "item") if query.get(k)), None)
+        fill = {"ui:comments": '<div id="comments-list" data-project=""></div>', "ui:detail": render.placeholder(),
+                "ui:plan": '<div id="plan-list" data-project=""></div>', "ui:hitl": '<div id="hitl-list" data-project=""></div>',
+                "ui:plansync": panes.plan_sync(None), "ui:count-plan": "", "ui:count-hitl": "", "ui:count-comments": "", "ui:boot": ""}
         if user and project:
             directory, manifest = self.app.bundle(project)
             ctx = self.ui_ctx(project, directory, manifest, user, poll)
             threads = self.comment_threads(project, directory, manifest, user)
-            comments = render.comments_list(threads, ctx, "", True, sel)[0]
+            fill["ui:comments"] = render.comments_list(threads, ctx, "", True, sel)[0]
+            fill["ui:count-comments"] = str(sum(1 for t in threads if t["status"] == "open") or "")
+            data = PaneData(self, project, directory, manifest, user)
             thread = next((t for t in threads if t["id"] == sel), None)
             if thread:
-                detail = render.thread_detail(thread, ctx, self.steps(project, thread))
+                fill["ui:detail"] = render.thread_detail(thread, ctx, self.steps(project, thread))
+                pick = None
             else:
                 sel = ""
+            fill["ui:plan"] = self.ui_plan_list(project, data, ctx, {}, pick)[0]
+            fill["ui:hitl"] = self.ui_hitl_list(data, ctx, {}, pick)[0]
+            fill["ui:count-plan"] = str(len(data.plan.get("nodes") or {}) or "")
+            fill["ui:count-hitl"] = re.search(r'data-count="(\d*)"', fill["ui:hitl"]).group(1)
+            fill["ui:plansync"] = panes.plan_sync(self.app.plan_sync_status(project), project)
+            try:
+                fill["ui:boot"] = self.boot_script(project, directory, manifest, user)
+            except (OSError, ValueError):
+                pass   # the page then fetches each, as a later project switch does
+            if pick:
+                fill["ui:detail"] = self.ui_detail(data, ctx, pick)[0]
         with open(os.path.join(STATIC, "index.html"), encoding="utf-8") as handle:
             page = handle.read()
-        for key, value in (("assets:head", self.app.assets.head()), ("assets:body", self.app.assets.body()),
-                           ("ui:comments", comments), ("ui:detail", detail), ("ui:sel", render.esc(sel)),
-                           ("ui:poll", str(poll))):
+        fill.update({"assets:head": self.app.assets.head(), "assets:body": self.app.assets.body(), "ui:sel": render.esc(sel),
+                     "ui:pick": render.esc(":".join(pick) if pick else ""), "ui:poll": str(poll)})
+        for key, value in fill.items():
             page = page.replace("<!--{}-->".format(key), value)
         etag = '"{}"'.format(repo.blob_sha(page.encode("utf-8"))[:20])
         return self.send_html(page, etag=etag, extra={"Cache-Control": "private, no-cache"})
 
-    # ---- the comments pane, rendered here (render.py) and swapped in by htmx ----------
+    # ---- the panes, rendered here (render.py, panes.py) and swapped in by htmx ----------
     def ui_ctx(self, project, directory, manifest, user, poll):
         """What the fragments need besides the threads (render.Ctx)."""
         titles, items = self.app.labels(project, directory, manifest)
@@ -741,22 +804,69 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return self.app.store(project).activity(thread["id"])
 
+    def plan_check_out(self, project, directory, manifest):
+        """plan_check's "out" (the plan placed in the files on disk now), kept until the bundle,
+        a plan file or a source file on disk changes; None without a plan directory."""
+        entry = self.plan_entry(project)
+        if not entry or not entry.get("plan_dir") or not os.path.isdir(entry["plan_dir"]):
+            return None
+        source = self.app.source(project)
+        names = [f["path"] for f in manifest["source"]["files"]]
+        key = (manifest["bundle_id"], plantree.stamp(entry["plan_dir"]),
+               tuple(source.read(n)[1] for n in names) if source else None)
+        with self.app.check_lock:
+            cached = self.app.check_cache.get(project)
+            if cached and cached[0] == key:
+                return cached[1]
+        out = self.plan_check(project, directory, manifest)["out"]
+        with self.app.check_lock:
+            self.app.check_cache[project] = (key, out)
+        return out
+
+    def ui_plan_list(self, project, data, ctx, params, pick):
+        """The plan tree (panes.plan_list) with its folds from the cookie rd_fold_<project>."""
+        name = "rd_fold_" + re.sub(r"[^A-Za-z0-9_-]", "_", project)
+        got = re.search(r"(?:^|;\s*)" + re.escape(name) + r"=([^;]*)", self.headers.get("Cookie", ""))
+        toggled = [x for x in urllib.parse.unquote(got.group(1)).split(",") if x] if got else []
+        return panes.plan_list(data.view(), ctx, params.get("pq", ""), toggled, pick, oob_swap=params.get("oob") == "1")
+
+    def ui_hitl_list(self, data, ctx, params, pick, oob_swap=False):
+        return panes.hitl_list(data.hitl, data.threads, ctx, params.get("q", ""), params.get("settled") == "1", pick, oob_swap)
+
+    def ui_detail(self, data, ctx, pick):
+        """The detail panel of a plan node or an item to decide. -> (html, etag)"""
+        kind, ident = pick
+        if kind == "plan":
+            anchor = {"type": "plan", "node": ident}
+            return panes.plan_detail(data.view(), ident, ctx, data.angles.get("plan:" + ident), data.threads,
+                                     data.steps(panes.open_on(data.threads, **anchor)))
+        return panes.hitl_detail(data.hitl, ident, ctx, data.threads,
+                                 data.steps(panes.open_on(data.threads, type="hitl", item=ident)))
+
     def ui(self, project, directory, manifest, rest, query, user):
         """GET ui/comments: the comments list (render.comments_list; its ETag: a 304 when
         unchanged); ui/thread/ID: a thread's detail; ui/thread/ID/view: its messages and
         request chip (polled while a request is pending); ui/compose?anchor=JSON[&ask=1]: a
-        new comment's composer. POST (forms): ui/comments (a new comment, or a draft posted),
-        ui/drafts (what is typed in a composer, kept as a draft), ui/thread/ID/ reply, status,
-        delete, stop, discard. A post answers with the fragments to swap, out of band: the
-        list, and the detail when it shows the thread acted on (the form field sel), with
-        HX-Trigger events for the page's own code (main.js)."""
+        new comment's composer; ui/plan: the plan tree; ui/plan/ID: a plan node's detail;
+        ui/hitl: the items to decide; ui/hitl/ID: an item's detail; ui/plansync: the plan
+        sync icon; ui/angle/UNIT/ID/edit: an angle's edit form. POST (forms): ui/comments (a
+        new comment, or a draft posted), ui/drafts (what is typed in a composer, kept as a
+        draft), ui/thread/ID/ reply, status, delete, stop, discard; ui/status (a plan or
+        writing-loop status), ui/plannode (Add, Remove or Create node), ui/goal/ID[/angles|/write],
+        ui/angle/UNIT/ propose, edit, choose; ui/verdict. A post answers with the fragments
+        to swap, out of band: the lists it changed, and the detail panel when it shows what
+        was acted on (the form fields sel: the thread selected, pick: plan:ID or hitl:ID),
+        with HX-Trigger events for the page's own code (main.js)."""
         post = self.command == "POST"
         params = {k: v[-1] for k, v in query.items()}
         if post:
             params.update(self.read_form())
         ctx = self.ui_ctx(project, directory, manifest, user, poll_ms({"poll": [params.get("poll", "")]}))
         sel = params.get("sel") or ""
+        kind, _, ident = (params.get("pick") or "").partition(":")
+        pick = (kind, ident) if kind in ("plan", "hitl") and ident and not sel else None
         open_only, q = params.get("open") == "1", params.get("q", "")
+        data = PaneData(self, project, directory, manifest, user)
         if not post:
             if rest == ["compose"]:
                 try:
@@ -766,6 +876,23 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(target, dict) or target.get("type") != "source":
                     raise HttpError(400, "a new comment's composer is for source text")
                 return self.send_html(render.new_comment(ctx, target, params.get("ask") == "1"))
+            if rest == ["plan"]:
+                text, etag = self.ui_plan_list(project, data, ctx, params, pick)
+                return self.send_html(text, etag=etag)
+            if rest == ["hitl"]:
+                text, etag = self.ui_hitl_list(data, ctx, params, pick)
+                return self.send_html(text, etag=etag)
+            if len(rest) == 2 and rest[0] in ("plan", "hitl"):
+                text, etag = self.ui_detail(data, ctx, (rest[0], rest[1]))
+                return self.send_html(text, etag=etag)
+            if rest == ["plansync"]:
+                return self.send_html(panes.plan_sync(self.app.plan_sync_status(project), project))
+            if len(rest) == 4 and rest[0] == "angle" and rest[3] == "edit":
+                record = data.angles.get(rest[1]) or {}
+                proposal = next((x for x in record.get("proposals") or [] if x["id"] == rest[2]), None)
+                if not proposal:
+                    raise HttpError(404, "no such angle")
+                return self.send_html(panes.angle_edit(rest[1], proposal, ctx, params.get("node") or ""))
             threads = self.comment_threads(project, directory, manifest, user)
             by_id = {t["id"]: t for t in threads}
             if rest == ["comments"]:
@@ -776,47 +903,63 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_html(render.thread_detail(thread, ctx, thread and self.steps(project, thread)))
             if len(rest) == 3 and rest[0] == "thread" and rest[2] == "view":
                 thread = by_id.get(rest[1])
+                if thread is None and params.get("ident"):   # one under a plan node or an item: gone from it
+                    return self.send_html("")
                 if thread is None:
                     return self.send_html(render.thread_detail(None, ctx), extra={"HX-Retarget": "#detail", "HX-Reswap": "innerHTML"})
-                text, etag = render.thread_view(thread, ctx, self.steps(project, thread))
+                text, etag = render.thread_view(thread, ctx, self.steps(project, thread), ident=params.get("ident") or "thread-view")
                 return self.send_html(text, etag=etag)
             raise HttpError(404, "not found")
-        st = self.app.store(project)
-        events, show = {}, None   # show: the thread whose detail goes out with the list
+        answer = Answer(self, data, ctx, params, sel, pick)
         if rest in (["comments"], ["drafts"]):
-            return self.ui_compose(project, directory, manifest, rest[0], params, user, ctx, q, open_only, st)
+            return self.ui_compose(rest[0], params, user, answer)
+        if rest == ["status"]:
+            return self.ui_status(params, user, answer)
+        if rest == ["plannode"]:
+            return self.ui_plannode(params, user, answer)
+        if rest[:1] == ["goal"] and len(rest) in (2, 3):
+            return self.ui_goal(rest[1:], params, user, answer)
+        if rest[:1] == ["angle"] and len(rest) == 3:
+            return self.ui_angle(rest[1], rest[2], params, user, answer)
+        if rest == ["verdict"]:
+            thread = self.verdict_action(project, directory, params, user)
+            answer.say({"approve": "Approved; queued for Claude", "revise": "Revise request queued for Claude",
+                        "withdraw": "Verdict withdrawn"}.get(params.get("verdict"), "Verdict recorded"))
+            return answer.send(lists=("comments", "hitl"), detail=("hitl", thread["anchor"]["item"]))
         if len(rest) != 3 or rest[0] != "thread":
             raise HttpError(404, "not found")
+        st = self.app.store(project)
         tid, action = rest[1], rest[2]
+        show = None   # the thread whose detail goes out with the list
         try:
             if action == "reply":
                 st.reply(tid, user.name, params.get("text"))
-                events["desk-reply-sent"] = {"thread": tid}
-                show = tid
+                answer.events["desk-reply-sent"] = {"thread": tid}
+                show = tid if not pick else None
             elif action == "status":
                 st.set_status(tid, user.name, params.get("status"))
-                events["desk-say"] = {"text": "Comment resolved" if params.get("status") == "resolved" else "Comment reopened"}
+                answer.say("Comment resolved" if params.get("status") == "resolved" else "Comment reopened")
                 if params.get("status") == "resolved":
-                    events["desk-reply-sent"] = {"thread": tid}   # a resolved thread keeps no reply draft
+                    answer.events["desk-reply-sent"] = {"thread": tid}   # a resolved thread keeps no reply draft
             elif action == "delete":
                 if params.get("all") == "1":
                     st.delete_thread(tid, user.name)
-                    events["desk-say"] = {"text": "Comment deleted"}
+                    answer.say("Comment deleted")
                 else:
                     was = st.thread(tid)
                     answered = store.answers_to(was, params.get("message") or "")
                     st.delete_message(tid, user.name, params.get("message") or "")
-                    events["desk-say"] = {"text": "Message and Claude's answer deleted" if answered else "Message deleted"}
+                    answer.say("Message and Claude's answer deleted" if answered else "Message deleted")
             elif action == "stop":
                 working = (st.requests().get(tid) or {}).get("state") == "working"
                 st.stop(tid, user.name)   # out of the queue first: the session ends as stopped
                 agent_mod.stop(project, tid)   # its running session, if any: the process group killed
-                events["desk-say"] = {"text": "Claude stopped" if working else "Request cancelled"}
+                answer.say("Claude stopped" if working else "Request cancelled")
             elif action == "discard":
                 st.discard_draft(tid, user.name)
-                events["desk-say"] = {"text": "Draft deleted"}
+                answer.say("Draft deleted")
                 if sel == tid:
-                    events["desk-select"] = {"id": None}
+                    answer.events["desk-select"] = {"id": None}
             else:
                 raise HttpError(404, "not found")
         except store.NotYours as error:
@@ -825,59 +968,109 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(409, str(error))
         if action != "discard" and sel == tid:
             show = tid
-        return self.ui_answer(project, directory, manifest, user, ctx, q, open_only, sel, show, events)
+        return answer.send(show=show)
 
-    def ui_answer(self, project, directory, manifest, user, ctx, q, open_only, sel, show, events, extra=""):
-        """A post's answer: the list and (show) a thread's detail, out of band; `extra` HTML."""
-        threads = self.comment_threads(project, directory, manifest, user)
-        parts = [render.comments_list(threads, ctx, q, open_only, show or sel, oob=True)[0], extra]
-        if show:
-            thread = next((t for t in threads if t["id"] == show), None)
-            parts.append(render.detail_oob(render.thread_detail(thread, ctx, thread and self.steps(project, thread))))
-        elif "desk-select" in events and events["desk-select"]["id"] is None:
-            parts.append(render.detail_oob(render.placeholder()))
-        headers = {"HX-Trigger": json.dumps(events)} if events else None
-        return self.send_html("".join(parts), extra=headers)
-
-    def ui_compose(self, project, directory, manifest, what, params, user, ctx, q, open_only, st):
+    def ui_compose(self, what, params, user, answer):
         """POST ui/comments: post the composer's text, a new comment on its anchor, or its
         draft (submit_draft) when it has one; POST ui/drafts: keep the text as a draft (made,
-        changed, or deleted when the box is left empty)."""
+        changed, or deleted when the box is left empty). A comment on a plan node or an item
+        leaves the selection on it: its detail comes back with the new thread in it."""
+        project, directory, manifest = answer.data.project, answer.data.directory, answer.data.manifest
+        st = self.app.store(project)
         draft_id, text, ask = params.get("draft") or "", params.get("text") or "", params.get("ask") == "1"
         try:
             target = json.loads(params.get("anchor") or "{}")
         except ValueError:
             raise HttpError(400, "anchor must be JSON")
-        events = {}
+        on_source = isinstance(target, dict) and target.get("type") == "source"
         try:
             if what == "comments":
                 if draft_id:
                     thread = st.submit_draft(draft_id, user.name, text)
                 else:
-                    if isinstance(target, dict) and target.get("type") == "source":
+                    if on_source:
                         target = self.source_anchor(project, directory, manifest, target)
                     thread = st.add_thread(user.name, target, text, claude_chat=ask)
-                events["desk-select"] = {"id": thread["id"]}
-                events["desk-say"] = {"text": "Asked Claude" if thread.get("claude_chat") else "Comment added"}
-                return self.ui_answer(project, directory, manifest, user, ctx, q, open_only, thread["id"], thread["id"], events)
+                answer.say("Asked Claude" if thread.get("claude_chat") else "Comment added")
+                if answer.pick:
+                    return answer.send()
+                answer.events["desk-select"] = {"id": thread["id"]}
+                answer.sel = thread["id"]
+                return answer.send(show=thread["id"])
             if draft_id and not text.strip():
                 st.discard_draft(draft_id, user.name)
                 draft_id = ""
             elif draft_id:
                 st.edit_draft(draft_id, user.name, text)
             elif text.strip():
-                if isinstance(target, dict) and target.get("type") == "source":
+                if on_source:
                     target = self.source_anchor(project, directory, manifest, target)
                 draft_id = st.add_draft(user.name, target, text, claude_chat=ask)["id"]
-                events["desk-draft"] = {"id": draft_id}
+                if not answer.pick:   # (a draft in a plan node's or an item's detail stays there, the selection on it)
+                    answer.events["desk-draft"] = {"id": draft_id}
             else:
                 return self.send_html("", status=204)
         except store.NotYours as error:
             raise HttpError(403, str(error))
         except store.NoDraft:   # posted or deleted already (a late save): nothing to keep
             return self.send_html("", status=204)
-        return self.ui_answer(project, directory, manifest, user, ctx, q, open_only, draft_id or params.get("sel") or "",
-                              None, events, render.draft_box(ctx, draft_id, oob=True))
+        if not answer.pick:
+            answer.sel = draft_id or answer.sel
+        return answer.send(detail=False, extra=render.draft_box(answer.ctx, draft_id, oob=True))
+
+    def ui_status(self, params, user, answer):
+        """POST ui/status: a plan node's status (the plans tool, with its roll-up) or its
+        writing-loop status (its goal data), picked in the status menu."""
+        r = self.status_action(answer.data.project, params, user)
+        answer.say(" · ".join("{}: {} → {}".format(c["id"], c.get("was") or "none", c["status"]) for c in r["changed"]) +
+                   ("" if r["bundle"] else " (the plan pane updates when the running build ends)"))
+        answer.events["desk-plan"] = {}
+        return answer.send(lists=("plan",))
+
+    def ui_plannode(self, params, user, answer):
+        """POST ui/plannode: Add node, Remove node or Create node (plan_node)."""
+        r = self.plan_node_action(answer.data.project, answer.data.directory, answer.data.manifest, params, user)
+        later = "" if r["bundle"] else " (the plan pane updates when the running build ends)"
+        action = params.get("action")
+        if action == "add":
+            answer.say("Added plan node {} and its marker above {}:{}".format(r["node"], params.get("file"), params.get("line")) + later)
+        elif action == "create":
+            answer.say("Created plan node {} under {} (backlog), placed by its marker at {}:{}".format(
+                r["node"], r.get("parent"), params.get("file"), params.get("line")) + later)
+        else:
+            answer.say("Removed plan node {}".format(r["node"]) + later)
+            if answer.pick == ("plan", r["node"]):
+                answer.events["desk-select"] = {"id": None}
+                answer.pick = None
+        answer.events["desk-plan"] = {"file": r.get("file"), "sha": r.get("sha")}
+        return answer.send(lists=("plan",))
+
+    def ui_goal(self, rest, params, user, answer):
+        """POST ui/goal/ID: the node's goal; ui/goal/ID/angles, /write: ask Claude (goal)."""
+        data = answer.data
+        r = self.goal_action(data.project, data.directory, data.manifest, rest, params, user)
+        node = rest[0]
+        if len(rest) == 1:
+            answer.say("Goal of {} saved in its goal data ({})".format(node, r["goal"].get("status")) +
+                       ("" if r["bundle"] else " (the plan pane updates when the running build ends)"))
+            answer.events["desk-plan"] = {}
+            return answer.send(lists=("plan",), detail=("plan", node))
+        what = "angles for {}".format(node) if rest[1] == "angles" else "write the paragraph of {}".format(node)
+        answer.say(("Asked Claude: " if r["created"] else "Already asked Claude: ") + what)
+        return answer.send(lists=("comments", "plan"), detail=("plan", node))
+
+    def ui_angle(self, unit, action, params, user, answer):
+        """POST ui/angle/UNIT/propose (the comment box's text: "Add as angle", its draft
+        deleted with it), edit or choose."""
+        body = dict(params, statement=params.get("text")) if action == "propose" else params
+        self.angle_action(answer.data.project, unit, action, body, user)
+        lists = ("plan", "comments") if action == "propose" else ("plan",)
+        if action == "propose":
+            answer.say("Angle added")
+        elif unit.startswith("plan:"):
+            answer.events["desk-plan"] = {}   # the goal data changed
+        node = params.get("node") or (unit[len("plan:"):] if unit.startswith("plan:") else "")
+        return answer.send(lists=lists, detail=("plan", node) if node else None)
 
     def session(self):
         auth = self.app.auth
@@ -1027,7 +1220,10 @@ class Handler(BaseHTTPRequestHandler):
         ancestors; kind "plan") or its writing-loop status in its goal data (goaldata.py;
         kind "goal"), then reread the plan into a new bundle (publish --plan-only).
         -> {"changed": [...], "bundle"}"""
-        body = self.read_json()
+        return self.send_json(self.status_action(project, self.read_json(), user))
+
+    def status_action(self, project, body, user):
+        """set_status's change, from a JSON body or a form. -> {"changed", "bundle", "by"}"""
         kind, node, status = body.get("kind"), body.get("node"), body.get("status")
         if kind not in ("plan", "goal") or not isinstance(node, str) or not isinstance(status, str) or not node:
             raise HttpError(400, "kind (plan or goal), node and status are required")
@@ -1043,7 +1239,7 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(error.status, error.message)
         self.log_message("status edit: %s set %s %s to %s (changed: %s)", user.name, kind, node, status,
                          ", ".join("{} {}->{}".format(c["id"], c["was"], c["status"]) for c in changed) or "none")
-        return self.send_json({"changed": changed, "bundle": self.reread_plan(entry, "status edit"), "by": user.name})
+        return {"changed": changed, "bundle": self.reread_plan(entry, "status edit"), "by": user.name}
 
     def reread_plan(self, entry, what):
         """A new bundle with the plan (and its goal data) read again (publish --plan-only), or
@@ -1122,7 +1318,11 @@ class Handler(BaseHTTPRequestHandler):
             source file is written, a bare marker stays bare.
         Nothing is guessed: a paragraph, parent or node that is not exactly so is a 409.
         Then the plan is read again into a new bundle. -> {"node", "file", "sha", "bundle"}"""
-        body = self.read_json() or {}
+        return self.send_json(self.plan_node_action(project, directory, manifest, self.read_json() or {}, user))
+
+    def plan_node_action(self, project, directory, manifest, body, user):
+        """plan_node's change, from a JSON body or a form. -> {"node", "file", "sha", "bundle"}
+        (and "parent" for a node created)"""
         action = body.get("action")
         if action not in ("add", "remove", "create"):
             raise HttpError(400, "action (add, remove or create) is required")
@@ -1161,11 +1361,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise HttpError(409, str(error))
                 self.log_message("plan node: %s created %s under %s for its marker at %s:%s", user.name, node_id, parent,
                                  path, line)
-                out = {"node": node_id, "file": None, "sha": None}
+                out = {"node": node_id, "file": None, "sha": None, "parent": parent}
             else:
                 out = self.add_plan_node(project, got, body, user)
         out["bundle"] = self.reread_plan(entry, "plan node")
-        return self.send_json(out)
+        return out
 
     def add_plan_node(self, project, got, body, user):
         """`plan_node`'s add, under the project's lock."""
@@ -1201,16 +1401,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def verdict(self, project, directory, user):
         """Approve or revise a hitl item, or withdraw the verdict (store.verdict)."""
-        body = self.read_json()
+        return self.send_json(self.verdict_action(project, directory, self.read_json(), user))
+
+    def verdict_action(self, project, directory, body, user):
+        """verdict's change, from a JSON body or a form. -> the thread"""
         item_id = str(body.get("item") or "")
         items = util.read_json(os.path.join(directory, "hitl.json"), default={"items": []})
         item = next((i for i in items["items"] if i["id"] == item_id), None)
         if not item:
             raise HttpError(404, "no such hitl item")
         text = body.get("text") if isinstance(body.get("text"), str) else ""
-        thread = self.app.store(project).verdict(
-            user.name, item_id, body.get("verdict"), text, item["text"][:200])
-        return self.send_json(thread)
+        return self.app.store(project).verdict(user.name, item_id, body.get("verdict"), text, item["text"][:200])
 
     def comments(self, project, directory, manifest, rest, user):
         st = self.app.store(project)
@@ -1447,20 +1648,23 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(st.angles())
         if len(rest) != 2:
             raise HttpError(404, "not found")
-        unit, action = rest
-        body = self.read_json()
+        return self.send_json(self.angle_action(project, rest[0], rest[1], self.read_json(), user))
+
+    def angle_action(self, project, unit, action, body, user):
+        """An angle proposed, edited or chosen (a choice, or an edit of the chosen angle, of a
+        plan node goes into its goal data too: goal_angle). -> the unit's record"""
+        st = self.app.store(project)
         if action == "propose":
-            return self.send_json(st.propose_angle(unit, user.name, body.get("statement"), body.get("outline") or "",
-                                                   draft=body.get("draft")))
+            return st.propose_angle(unit, user.name, body.get("statement"), body.get("outline") or "", draft=body.get("draft") or None)
         if action == "edit":
             record = st.edit_angle(unit, user.name, body.get("id"), body.get("statement"), body.get("outline") or "")
             if (record.get("choice") or {}).get("proposal") == body.get("id"):   # the chosen angle, as it now reads
                 self.goal_angle(project, unit, record, user)
-            return self.send_json(record)
+            return record
         if action == "choose":
-            record = st.choose_angle(unit, user.name, body.get("id"))
+            record = st.choose_angle(unit, user.name, body.get("id") or None)
             self.goal_angle(project, unit, record, user)
-            return self.send_json(record)
+            return record
         raise HttpError(404, "not found")
 
     def goal_angle(self, project, unit, record, user):
@@ -1492,8 +1696,12 @@ class Handler(BaseHTTPRequestHandler):
             goal whose marker is above a paragraph or bare, a paragraph not written yet
             (its place on disk now, plan_check).
             Each a Claude chat on the node (store.ask_loop). -> {"thread", "created"}"""
-        node_id = rest[0]
         body = self.read_json() or {}   # read first: an unread body would spoil the connection's next request
+        return self.send_json(self.goal_action(project, directory, manifest, rest, body, user))
+
+    def goal_action(self, project, directory, manifest, rest, body, user):
+        """goal's change, from a JSON body or a form. -> {"goal", "bundle"} or {"thread", "created"}"""
+        node_id = rest[0]
         entry = self.plan_entry(project)
         plan_dir = entry and entry.get("plan_dir")
         if not plan_dir or not os.path.isdir(plan_dir):
@@ -1506,7 +1714,7 @@ class Handler(BaseHTTPRequestHandler):
             except goaldata.GoalDataError as error:
                 raise HttpError(error.status, error.message)
             self.log_message("goal data: %s set the goal of %s", user.name, node_id)
-            return self.send_json({"goal": goal, "bundle": self.reread_plan(entry, "goal")})
+            return {"goal": goal, "bundle": self.reread_plan(entry, "goal")}
         action = rest[1]
         if action not in ("angles", "write"):
             raise HttpError(404, "not found")
@@ -1529,7 +1737,7 @@ class Handler(BaseHTTPRequestHandler):
             text = self.write_request(project, entry, node_id, goal, config_path)
         thread, created = self.app.store(project).ask_loop(user.name, node_id, text, action)
         self.log_message("goal tab: %s asked Claude (%s) for %s%s", user.name, action, node_id, "" if created else " (already asked)")
-        return self.send_json({"thread": thread, "created": created})
+        return {"thread": thread, "created": created}
 
     @staticmethod
     def write_request(project, entry, node_id, goal, config_path):
@@ -1553,6 +1761,89 @@ class Handler(BaseHTTPRequestHandler):
         args["nonce"] = util.new_id("n")
         return WRITE_REQUEST.format(node=node_id, script=os.path.join(writing["scripts"], "write-paragraph.js"),
                                     args=json.dumps(args, ensure_ascii=False))
+
+class PaneData:
+    """What the panes of one request need, each read once when first asked for (after the
+    request's change, so the answer shows the state it left): the live plan, the plan check,
+    the hitl file, the angles and the threads (not removed ones, one's own drafts, with
+    their pending requests)."""
+
+    def __init__(self, handler, project, directory, manifest, user):
+        self.handler, self.project, self.directory, self.manifest, self.user = handler, project, directory, manifest, user
+        self.got = {}
+
+    def _get(self, key, make):
+        if key not in self.got:
+            self.got[key] = make()
+        return self.got[key]
+
+    @property
+    def plan(self):
+        return self._get("plan", lambda: self.handler.app.parts(self.project, self.directory, self.manifest)[0])
+
+    @property
+    def hitl(self):
+        return self._get("hitl", lambda: self.handler.app.parts(self.project, self.directory, self.manifest)[2])
+
+    @property
+    def angles(self):
+        return self._get("angles", lambda: self.handler.app.store(self.project).angles())
+
+    @property
+    def threads(self):
+        def make():
+            st = self.handler.app.store(self.project)
+            threads = [t for t in st.threads() if t["status"] != "removed"] + st.drafts(self.user.name)
+            requests = st.requests()
+            for t in threads:
+                if t["id"] in requests:
+                    t["request"] = requests[t["id"]]
+            return threads
+        return self._get("threads", make)
+
+    def view(self):
+        return self._get("view", lambda: panes.Plan(self.plan, self.handler.plan_check_out(
+            self.project, self.directory, self.manifest), self.angles, self.threads))
+
+    def steps(self, threads):
+        """The last steps of the working requests of `threads`, by thread id."""
+        return {t["id"]: self.handler.steps(self.project, t) for t in threads if (t.get("request") or {}).get("state") == "working"}
+
+
+class Answer:
+    """A post's answer (Handler.ui): the fragments it changed, out of band, and its
+    HX-Trigger events."""
+
+    def __init__(self, handler, data, ctx, params, sel, pick):
+        self.handler, self.data, self.ctx, self.params, self.sel, self.pick = handler, data, ctx, params, sel, pick
+        self.events = {}
+
+    def say(self, text):
+        self.events["desk-say"] = {"text": text}
+
+    def send(self, show=None, lists=("comments",), detail=None, extra=""):
+        """`lists`: the lists to send again; show: a thread whose detail goes out; else the
+        plan node or item shown (pick), when `detail` is None or names it; detail False: none."""
+        h, data, ctx, params = self.handler, self.data, self.ctx, self.params
+        parts = []
+        if "comments" in lists:
+            threads = h.comment_threads(data.project, data.directory, data.manifest, data.user)
+            parts.append(render.comments_list(threads, ctx, params.get("q", ""), params.get("open") == "1", show or self.sel, oob=True)[0])
+        if "plan" in lists:
+            parts.append(h.ui_plan_list(data.project, data, ctx, dict(params, oob="1"), self.pick)[0])
+        if "hitl" in lists:
+            parts.append(h.ui_hitl_list(data, ctx, params, self.pick, oob_swap=True)[0])
+        parts.append(extra)
+        if show:
+            thread = next((t for t in h.comment_threads(data.project, data.directory, data.manifest, data.user)
+                           if t["id"] == show), None)
+            parts.append(render.detail_oob(render.thread_detail(thread, ctx, thread and h.steps(data.project, thread))))
+        elif "desk-select" in self.events and self.events["desk-select"]["id"] is None:
+            parts.append(render.detail_oob(render.placeholder()))
+        elif detail is not False and self.pick and detail in (None, self.pick):
+            parts.append(render.detail_oob(h.ui_detail(data, ctx, self.pick)[0]))
+        headers = {"HX-Trigger": json.dumps(self.events)} if self.events else None
+        return h.send_html("".join(parts), extra=headers)
 
 
 def poll_ms(query):

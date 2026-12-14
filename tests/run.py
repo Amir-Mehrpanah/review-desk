@@ -54,6 +54,7 @@ TIMES = {
     "tests.test_store": (0.6, 1.4),
     "tests.test_synctex": (0.0, 0.0),
     "tests.test_texfork": (0.0, 80.0),
+    "tests.test_panes": (3.6, 3.6),
     "tests.test_ui": (1.5, 1.5),
 }
 

@@ -11,9 +11,12 @@
 <!-- the page's CSS and theme.js (assets.py: bundled, or the files one by one) -->
 <!--assets:head-->
 </head>
-<!-- every htmx request (the comments pane, render.py) sends the filter, "open only", the selected thread and the poll interval -->
-<body hx-include="#side-filter, #open-only, #sel-thread, #desk-poll">
+<!-- every htmx request (the panes, render.py and panes.py) sends the filters, "open only", "show settled", the selected
+     thread or plan node or item, and the poll interval -->
+<body hx-include="#side-filter, #open-only, #show-settled, #filter, #sel-thread, #sel-pick, #desk-poll">
+<!--ui:boot-->
 <input type="hidden" id="sel-thread" name="sel" value="<!--ui:sel-->">
+<input type="hidden" id="sel-pick" name="pick" value="<!--ui:pick-->">
 <input type="hidden" id="desk-poll" name="poll" value="<!--ui:poll-->">
 <header id="top">
   <span class="brand">Review desk</span>
@@ -21,7 +24,7 @@
   <span id="bundle-info" class="muted"></span>
   <button id="compile" type="button" hidden title="Rebuild the whole PDF and the SyncTeX index from the saved edits">Compile</button>
   <button id="build-status" type="button" class="link small" hidden title="Show the build log"></button>
-  <span id="plan-sync" class="status-icon" role="img" hidden></span><!-- plan sync: its state, what the last run changed on hover -->
+  <!--ui:plansync--><!-- plan sync (panes.py plan_sync): its state, what the last run changed on hover -->
   <span class="spacer"></span>
   <span id="message" class="muted" role="status"></span>
   <div id="layoutbar" role="toolbar" aria-label="Panes">
@@ -91,14 +94,15 @@
   <section id="left" class="pane" data-pane="plan" aria-label="Plan tree">
     <div class="pane-tabs">
       <div class="tabs" role="tablist" aria-label="Trees">
-        <button type="button" role="tab" data-tab="plan" class="active">Plan <span class="count" id="count-plan"></span></button>
+        <button type="button" role="tab" data-tab="plan" class="active" aria-selected="true">Plan <span class="count" id="count-plan"><!--ui:count-plan--></span></button>
       </div>
       <button type="button" class="pane-close" data-pane="plan" aria-label="Hide the plan tree" title="Hide the plan tree">&times;</button>
     </div>
     <div class="tab-tools">
-      <input id="filter" type="search" placeholder="Filter" aria-label="Filter the tree">
+      <input id="filter" name="pq" type="search" placeholder="Filter" aria-label="Filter the tree">
     </div>
-    <div id="list" class="list" tabindex="0"></div>
+    <!-- the plan tree, rendered on the server (panes.py plan_list) and polled by htmx -->
+    <div id="list" class="list" tabindex="0"><!--ui:plan--></div>
   </section>
   <section id="mid" class="pane" data-pane="editor" aria-label="Source">
     <div class="bar">
@@ -125,21 +129,22 @@
   <section id="side" class="pane" data-pane="side" aria-label="Human in the loop: items to decide, review or approve, and comments">
     <div class="pane-tabs">
       <div class="tabs" role="tablist" aria-label="Review">
-        <button type="button" role="tab" data-tab="hitl" class="active">To decide <span class="count" id="count-hitl"></span></button>
-        <button type="button" role="tab" data-tab="comments">Comments <span class="count" id="count-comments"></span></button>
+        <button type="button" role="tab" data-tab="hitl" class="active" aria-selected="true">To decide <span class="count" id="count-hitl"><!--ui:count-hitl--></span></button>
+        <button type="button" role="tab" data-tab="comments" aria-selected="false">Comments <span class="count" id="count-comments"><!--ui:count-comments--></span></button>
       </div>
       <button type="button" class="pane-close" data-pane="side" aria-label="Hide the human-in-the-loop pane" title="Hide the human-in-the-loop pane">&times;</button>
     </div>
     <div class="tab-tools">
       <input id="side-filter" name="q" type="search" placeholder="Filter" aria-label="Filter the list">
       <label id="open-only-wrap" hidden><input id="open-only" name="open" value="1" type="checkbox" checked> open only</label>
-      <label id="settled-wrap" title="Also list the items that are approved or wait for a revision"><input id="show-settled" type="checkbox"> show settled</label>
+      <label id="settled-wrap" title="Also list the items that are approved or wait for a revision"><input id="show-settled" name="settled" value="1" type="checkbox"> show settled</label>
     </div>
-    <div id="side-list" class="list" tabindex="0"></div>
+    <!-- the items to decide, rendered on the server (panes.py hitl_list) -->
+    <div id="side-list" class="list" tabindex="0"><!--ui:hitl--></div>
     <!-- the comments list, rendered on the server (render.py comments_list) and polled by htmx -->
     <div id="comments-pane" class="list" hidden><!--ui:comments--></div>
     <div class="hsplit" id="split-detail" title="Drag to resize"></div>
-    <!-- the selection's detail: a thread (rendered on the server, swapped in by htmx), or a plan node or an item to decide (main.js) -->
+    <!-- the selection's detail, rendered on the server and swapped in by htmx: a thread, a plan node or an item to decide -->
     <div id="detail" class="detail"><!--ui:detail--></div>
   </section>
   <p id="no-panes" class="muted" hidden>All panes are hidden. Show one with the buttons above.</p>
