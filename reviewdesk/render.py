@@ -195,6 +195,8 @@ def comment_row(t, ctx, selected):
                                               "Claude working" if r["state"] == "working" else "@claude queued"))
     if t["status"] == "resolved":
         out.append('<span class="chip ok">resolved</span>')
+    if (t.get("at") or {}).get("status") == "unplaced":
+        out.append('<span class="chip" title="{}">unplaced</span>'.format(esc(t["at"].get("reason"))))
     if draft:
         out.append('<span class="chip draft" title="Not posted yet: only you see it. Click to finish it">Draft</span>')
     out.append('<span class="row-actions">')
@@ -325,6 +327,8 @@ def thread_detail(t, ctx, steps=None):
     head = ["<h2>{}{}</h2>".format(badge() if t.get("claude_chat") else "", '<a href="#"{}>{}</a>'.format(
         attrs(class_="go-anchor", data_go=t["id"], title="Go there"), esc(anchor_label(a, ctx)))), quote_block(a.get("quote"))]
     at = t.get("at") or {}
+    if at.get("status") == "unplaced":
+        head.append('<p class="meta muted">Unplaced: {}.</p>'.format(esc(at.get("reason"))))
     if at.get("status") == "moved":
         head.append('<p class="meta muted">The text moved; now at line {}.</p>'.format(esc(at.get("line"))))
     if a.get("type") == "pdf" and a.get("bundle") and a["bundle"] != ctx.bundle_id:

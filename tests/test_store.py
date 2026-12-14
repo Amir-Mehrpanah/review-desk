@@ -21,11 +21,21 @@ class CommentsTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_place_maps_from_the_kept_base_and_stores_the_rebased_anchor(self):
+    def edit(self, old, new, ops, file="f.tex"):
+        """Record an exact edit old -> new in the journal (as the desk's save does)."""
+        from reviewdesk import journal
+        self.store.put_blob(old)
+        journal.Journal(self.tmp.name, "demo").append(
+            {"file": file, "before": anchor.text_id(old), "after": anchor.text_id(new), "ops": ops,
+             "by": {"kind": "editor"}, "text": old})
+
+    def test_place_carries_the_anchor_through_the_journal_and_stores_it_rebased(self):
         old = "a\nkeep \\cite{x} here\nb \\cite{x}\n"
         self.store.put_blob(old)
         t = self.store.add_thread("Ann", anchor.make(old, "f.tex", 2, 2, "\\cite{x}", ch=5), "hi")
+        self.assertEqual(self.store.place(t, old)["status"], "exact")
         new = "top\n" + old
+        self.edit(old, new, [[0, 0, "top\n"]])
         at = self.store.place(t, new)
         self.assertEqual((at["line"], at["status"]), (3, "moved"))
         stored = self.store.thread(t["id"])["anchor"]
@@ -33,11 +43,23 @@ class CommentsTest(unittest.TestCase):
         self.assertEqual(self.store.blob(stored["base"]), new)
         self.assertEqual(self.store.place(self.store.thread(t["id"]), new)["status"], "moved")
 
+    def test_place_follows_a_chain_of_edits(self):
+        v1 = "a\nkeep \\cite{x} here\n"
+        v2 = "top\n" + v1
+        v3 = v2.replace("keep", "please keep")
+        self.store.put_blob(v1)
+        t = self.store.add_thread("Ann", anchor.make(v1, "f.tex", 2, 2, "\\cite{x}", ch=5), "hi")
+        self.edit(v1, v2, [[0, 0, "top\n"]])
+        self.edit(v2, v3, [[6, 0, "please "]])
+        at = self.store.place(t, v3)
+        self.assertEqual((at["line"], at["ch"], at["end_ch"]), (3, 12, 20))
+
     def test_place_keeps_a_comment_whose_text_was_edited(self):
         old = "a\nkeep \\cite{x} here\nb \\cite{x}\n"
         self.store.put_blob(old)
         t = self.store.add_thread("Ann", anchor.make(old, "f.tex", 2, 2, "keep \\cite{x} here", ch=0), "@claude look")
         new = old.replace("keep \\cite{x}", "keep \\cite{y}")
+        self.edit(old, new, [[12, 1, "y"]])
         at = self.store.place(t, new)
         self.assertEqual((at["line"], at["status"]), (2, "exact"))
         stored = self.store.thread(t["id"])
@@ -49,22 +71,35 @@ class CommentsTest(unittest.TestCase):
         self.store.put_blob(old)
         t = self.store.add_thread("Ann", anchor.make(old, "f.tex", 2, 2, "\\cite{x}", ch=5), "@claude look")
         self.assertEqual(len(self.store.queue()), 1)
-        at = self.store.place(t, old.replace("keep \\cite{x} here\n", ""))
+        new = old.replace("keep \\cite{x} here\n", "")
+        self.edit(old, new, [[2, 18, ""]])
+        at = self.store.place(t, new)
         self.assertEqual(at, {"status": "removed", "reason": "its text was deleted"})
         stored = self.store.thread(t["id"])
         self.assertEqual((stored["status"], stored["removed_reason"], t["status"]), ("removed", "its text was deleted", "removed"))
         self.assertTrue(stored["removed_at"])
         self.assertEqual(self.store.queue(), [])     # its request left the queue
 
-    def test_place_a_legacy_anchor_only_when_unique(self):
-        text = "one\ntwo\n"
+    def test_place_without_a_chain_is_unplaced_and_changes_nothing(self):
+        old = "a\nkeep \\cite{x} here\n"
+        self.store.put_blob(old)
+        t = self.store.add_thread("Ann", anchor.make(old, "f.tex", 2, 2, "\\cite{x}", ch=5), "hi")
+        new = "top\n" + old              # an edit the journal does not know
+        with self.assertLogs("reviewdesk.store", "WARNING") as logs:
+            at = self.store.place(t, new)
+        self.assertEqual(at["status"], "unplaced")
+        self.assertIn("f.tex", logs.output[0])
+        stored = self.store.thread(t["id"])
+        self.assertEqual((stored["status"], stored["anchor"]), ("open", t["anchor"]))
+        self.edit(old, new, [[0, 0, "top\n"]])      # once recorded, it places
+        self.assertEqual(self.store.place(t, new)["status"], "moved")
+
+    def test_a_legacy_anchor_without_a_range_is_unplaced(self):
         legacy = {"type": "source", "file": "f.tex", "line": 2, "end_line": 2, "quote": "two", "before": "one\n", "after": "\n"}
         t = self.store.add_thread("Ann", legacy, "hi")
-        self.assertEqual(self.store.place(dict(t), "x\n" + text)["status"], "moved")
-        self.assertEqual(self.store.thread(t["id"])["anchor"]["start"], 6)
-        u = self.store.add_thread("Ann", legacy, "hi")
-        self.assertEqual(self.store.place(u, text + text)["status"], "removed")
-        self.assertEqual(self.store.thread(u["id"])["removed_reason"], "its text is no longer in the file")
+        with self.assertLogs("reviewdesk.store", "WARNING"):
+            self.assertEqual(self.store.place(dict(t), "one\ntwo\n")["status"], "unplaced")
+        self.assertEqual(self.store.thread(t["id"])["status"], "open")
 
     def test_thread_reply_resolve(self):
         t = self.store.add_thread("Ann", {"type": "plan", "node": "01-intro"}, " First. ")
@@ -402,11 +437,14 @@ class DraftsTest(unittest.TestCase):
         self.store.put_blob(old)
         d = self.store.add_draft("Ann", anchor.make(old, "f.tex", 2, 2, "\\cite{x}", ch=5), "hm")
         new = "top\n" + old
+        CommentsTest.edit(self, old, new, [[0, 0, "top\n"]])
         at = self.store.place(d, new)
         self.assertEqual((at["line"], at["status"]), (3, "moved"))
         stored = self.store.drafts("Ann")[0]
         self.assertEqual((stored["status"], stored["anchor"]["base"], stored["anchor"]["line"]), ("draft", anchor.text_id(new), 3))
-        self.assertEqual(self.store.place(stored, new.replace("keep \\cite{x} here\n", ""))["status"], "removed")
+        gone = new.replace("keep \\cite{x} here\n", "")
+        CommentsTest.edit(self, new, gone, [[6, 18, ""]])
+        self.assertEqual(self.store.place(stored, gone)["status"], "removed")
         self.assertEqual(self.store.drafts("Ann"), [])
 
     def test_delete_thread_only_when_every_message_is_yours_or_claudes(self):
@@ -446,6 +484,20 @@ class AnswerQuoteTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def edited(self, new):
+        """Write `new` as the file and record the edit (all of the text, replaced from the first
+        difference to the last) in the journal, as the desk's write paths do."""
+        from reviewdesk import journal
+        old = helpers.INTRO
+        i = next((k for k in range(min(len(old), len(new))) if old[k] != new[k]), min(len(old), len(new)))
+        j = 0
+        while j < min(len(old), len(new)) - i and old[-1 - j] == new[-1 - j]:
+            j += 1
+        helpers.write(self.path, new)
+        journal.Journal(self.store.data_dir, "demo").append(
+            {"file": "sec/intro.tex", "before": anchor.text_id(old), "after": anchor.text_id(new),
+             "ops": [[i, len(old) - i - j, new[i:len(new) - j]]], "by": {"kind": "session"}})
+
     def answer(self, *options):
         err = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), \
@@ -454,7 +506,7 @@ class AnswerQuoteTest(unittest.TestCase):
         return code, err.getvalue()
 
     def test_the_comment_goes_on_the_quoted_new_text(self):
-        helpers.write(self.path, helpers.INTRO.replace("First paragraph.", "The first paragraph, rewritten."))
+        self.edited(helpers.INTRO.replace("First paragraph.", "The first paragraph, rewritten."))
         self.assertEqual(self.answer("--quote", "The first paragraph, rewritten."), (0, ""))
         thread = self.store.thread(self.thread)
         a = thread["anchor"]
@@ -467,7 +519,7 @@ class AnswerQuoteTest(unittest.TestCase):
         self.assertEqual((thread["messages"][-1]["author"], self.store.queue()), (store.CLAUDE, []))
 
     def test_place_names_new_lines_and_reopens_a_removed_thread(self):
-        helpers.write(self.path, helpers.INTRO.replace("First paragraph.\n", "") + "A new paragraph\nin two lines.\n")
+        self.edited(helpers.INTRO.replace("First paragraph.\n", "") + "A new paragraph\nin two lines.\n")
         with open(self.path) as handle:
             text = handle.read()
         self.assertEqual(self.store.place(self.store.thread(self.thread), text)["status"], "removed")
@@ -478,7 +530,7 @@ class AnswerQuoteTest(unittest.TestCase):
                          ("open", False, 5, 6))
 
     def test_a_quote_not_there_or_there_twice_fails_and_posts_nothing(self):
-        helpers.write(self.path, helpers.INTRO.replace("First paragraph.", "One paragraph, one paragraph."))
+        self.edited(helpers.INTRO.replace("First paragraph.", "One paragraph, one paragraph."))
         code, err = self.answer("--quote", "First paragraph.")
         self.assertEqual(code, 1)
         self.assertIn("does not occur verbatim on sec/intro.tex:3", err)

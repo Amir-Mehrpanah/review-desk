@@ -655,7 +655,7 @@ def insert_marks(text, inserts):
     return "".join(out)
 
 
-def _comment_marks(name, text, threads, blob, main, ids, made, skip, number=0):
+def _comment_marks(name, text, threads, locate, main, ids, made, skip, number=0):
     """The end marks of the comments `threads` of file `name` (its build text `text`, its file
     number `number`): [(offset, mark)]; puts each mark's number (citemarks.mark_key) in `ids`
     and its thread in `made`, calls skip(thread, reason, line)."""
@@ -663,8 +663,8 @@ def _comment_marks(name, text, threads, blob, main, ids, made, skip, number=0):
     places = []
     for t in threads:
         a = t["anchor"]
-        at, _ = anchor_mod.relocate(text, a, blob(a["base"]) if a.get("base") else None)
-        if at["status"] == "removed":
+        at, _ = locate(t, text)
+        if at["status"] in ("removed", "unplaced"):
             skip(t, "its text is not in the file: " + at.get("reason", ""))
             continue
         start, end = _offset(text, at)
@@ -780,12 +780,12 @@ def excluded_files(src_dir, names, main, cache=scancache.NONE):
     return out
 
 
-def instrument(src_dir, source_dir, main, threads, blob, files=(), cache=scancache.NONE):
+def instrument(src_dir, source_dir, main, threads, locate, files=(), cache=scancache.NONE):
     """Mark the end of each source comment of `threads` (open or resolved) and the
     words of the .tex files `files` in the build copy `src_dir` of the project at
     `source_dir`, and load the macros on the \\documentclass line of `main`. A file
     is marked only when its copy in the build is the file on disk; a comment only
-    when its text is in it (anchor.relocate from its base, `blob(sha)` -> text) and
+    when its text is in it (`locate(thread, text)` -> (at, rebased): Store.locate, through the journal) and
     its end is a safe place (`check_ends`). `cache`: a scancache.ScanCache for the
     scans of the files' text.
     -> {"ids": {N: thread id}, "made": {thread id: {"file", "line", "base", "start", "end"}},
@@ -825,7 +825,7 @@ def instrument(src_dir, source_dir, main, threads, blob, files=(), cache=scancac
             for t in commented:
                 skip(t, "the build's copy of the file is not the file on disk (a skip-parts build's main file, or an edit during the build)")
             continue
-        inserts = _comment_marks(name, text, commented, blob, main, ids, made, skip, numbers[name]) if commented else []
+        inserts = _comment_marks(name, text, commented, locate, main, ids, made, skip, numbers[name]) if commented else []
         if name in word_files:
             more, spans = _word_marks(name, text, main, numbers[name], cache)
             inserts += more

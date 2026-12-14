@@ -51,7 +51,7 @@ class Instrument(unittest.TestCase):
             base = anchor.text_id(text)
             thread = {"id": "c-0", "status": "open", "anchor": {"type": "source", "file": "main.tex", "line": 3,
                                                                "base": base, "start": text.index("One"), "end": text.index("One") + 3}}
-            pins = commentmarks.instrument(copy, disk, "main.tex", [thread], {base: text}.get)
+            pins = commentmarks.instrument(copy, disk, "main.tex", [thread], helpers.locate)
             lines = linemarks.instrument(copy, disk, "main.tex", ["main.tex"], pins)
             self.assertEqual(list(lines["ids"].values()), [("main.tex", 3, "start"), ("main.tex", 3, "end"),
                                             ("main.tex", 5, "start"), ("main.tex", 5, "end")])

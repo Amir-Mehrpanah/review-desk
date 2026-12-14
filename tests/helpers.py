@@ -210,3 +210,13 @@ class ServerMixin:
         self.client = Client(self.base)
         self.assertEqual(self.client.login(name)[0], 200)
         return self.client
+
+
+def locate(thread, text):
+    """Store.locate for a store with an empty journal: the anchor's own range when its base is
+    `text`, else unplaced."""
+    from reviewdesk import anchor
+    a = thread["anchor"]
+    if a.get("base") != anchor.text_id(text):
+        return anchor.unplaced(), None
+    return anchor.relocate(text, a, a["start"], a["end"])

@@ -206,9 +206,9 @@ def _context(cfg, project, entry):
         if data is not None:
             text = data.decode("utf-8", errors="replace")
             at = st.place(thread, text)
-        if data is not None and at["status"] == "removed":
+        if data is not None and at["status"] in ("removed", "unplaced"):
             out["source"] = {"file": target["file"], "at": at, "path_on_disk": src.path_of(target["file"]),
-                             "excerpt": "(the comment was removed: {})".format(at["reason"])}
+                             "excerpt": "(the comment is {}: {})".format(at["status"], at["reason"])}
         elif data is not None:
             lines = text.split("\n")
             lo, hi = max(1, at["line"] - 5), min(len(lines), at["end_line"] + 5)
@@ -336,9 +336,11 @@ def _commit_at_comment(cfg, st, args):
         if data is None:
             raise store.StoreError("commit: no file {}".format(path))
         text = data.decode("utf-8", errors="replace")
-        at, _ = anchor_mod.relocate(text, target, st.blob(target.get("base")) if target.get("base") else None)
+        at, _ = st.locate(st.thread(args.thread), text)
         if at["status"] == "removed":
             raise store.StoreError("commit: the comment's text was deleted; nothing was committed")
+        if at["status"] == "unplaced":
+            raise store.StoreError("commit: the comment is unplaced ({}); nothing was committed".format(at["reason"]))
         try:
             pieces, (first, last) = diff.scoped(src.show("HEAD", path), text, at["line"], at["end_line"])
         except diff.Straddle as error:
@@ -379,10 +381,10 @@ def _stated_place(cfg, st, args):
         raise store.StoreError("--quote: no file {}".format(name))
     text = data.decode("utf-8")
     if not args.place:
-        base = st.blob(target.get("base")) if target.get("base") else None
-        at, _ = anchor_mod.relocate(text, target, base)
-        if at["status"] == "removed":
-            raise store.StoreError("--quote: the comment's text was deleted; give --place FILE:LINE[-END]")
+        at, _ = st.locate(thread, text)
+        if at["status"] in ("removed", "unplaced"):
+            raise store.StoreError("--quote: the comment's text is {}; give --place FILE:LINE[-END]".format(
+                "deleted" if at["status"] == "removed" else "unplaced"))
         first, last = at["line"], at["end_line"]
     try:
         return text, anchor_mod.place_quote(text, name, args.quote, first, last)

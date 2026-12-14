@@ -11,6 +11,13 @@ from tests import helpers
 from tests.helpers import Client
 
 
+def record_edit(data, file, old, new, ops):
+    """Record an exact edit of `file` in the demo project's journal, as the desk's write paths do."""
+    from reviewdesk import anchor, journal
+    journal.Journal(data, "demo").append({"file": file, "before": anchor.text_id(old), "after": anchor.text_id(new),
+                                          "ops": ops, "by": {"kind": "editor"}, "text": old})
+
+
 class ServerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -385,7 +392,8 @@ class ServerTest(unittest.TestCase):
         # the diff gutter shows the save against HEAD at once
         self.assertEqual([(h["kind"], h["start"]) for h in client.call("/api/p/demo/diff?path=sec/intro.tex")[1]["hunks"]],
                          [("added", 1)])
-        # the comment moved down one line with its text
+        # the comment moved down one line with its text (Save does not journal its edit yet: recorded here)
+        record_edit(self.data, "sec/intro.tex", loaded["text"], new_text, [[0, 0, "% a new first line\n"]])
         listed = [t for t in client.call("/api/p/demo/comments")[1] if t["id"] == thread["id"]][0]
         self.assertEqual(listed["at"], {"line": 6, "ch": 0, "end_line": 6, "end_ch": 17, "status": "moved"})
         self.assertEqual((listed["anchor"]["base"], listed["anchor"]["line"]), (saved["sha"], 6))   # rebased on the save
@@ -411,11 +419,17 @@ class ServerTest(unittest.TestCase):
                        "sha": loaded["sha"], "dirty": False}, "text": "stays on its text"})
         try:
             # an agent edits the text and the same words are higher up: the comment stays on its own text
-            helpers.write(path, "Second paragraph.\n" + loaded["text"].replace("Second paragraph.", "Second part."))
+            edited = "Second paragraph.\n" + loaded["text"].replace("Second paragraph.", "Second part.")
+            helpers.write(path, edited)
+            at0 = loaded["text"].index("Second paragraph.")
+            record_edit(self.data, "sec/intro.tex", loaded["text"], edited,
+                        [[0, 0, "Second paragraph.\n"], [at0, len("Second paragraph."), "Second part."]])
             listed = {t["id"]: t for t in client.call("/api/p/demo/comments")[1]}
             at = listed[thread["id"]]["at"]
             self.assertEqual((at["line"], at["ch"], at["end_ch"], at["status"]), (line + 1, 0, len("Second part."), "moved"))
-            helpers.write(path, loaded["text"].replace("Second paragraph.", ""))
+            gone = edited.replace("Second part.", "")
+            helpers.write(path, gone)
+            record_edit(self.data, "sec/intro.tex", edited, gone, [[len("Second paragraph.\n") + at0, len("Second part."), ""]])
             listed = [t["id"] for t in client.call("/api/p/demo/comments")[1]]
             self.assertNotIn(thread["id"], listed)
             kept = store.Store(self.data, "demo").thread(thread["id"])

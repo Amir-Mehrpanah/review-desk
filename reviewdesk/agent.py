@@ -206,7 +206,8 @@ class Agent:
         """Where a source comment is as its file reads now: (file, first line, last line);
         None for a comment on no source text (or whose text is gone)."""
         try:
-            target = self.store.thread(thread_id)["anchor"]
+            thread = self.store.thread(thread_id)
+            target = thread["anchor"]
             if target.get("type") != "source" or self.source is None:
                 return None
             data, _ = self.source.read(target["file"])
@@ -214,9 +215,8 @@ class Agent:
             return None
         if data is None:
             return None
-        base = self.store.blob(target.get("base")) if target.get("base") else None
-        at, _ = anchor_mod.relocate(data.decode("utf-8", errors="replace"), target, base)
-        return None if at["status"] == "removed" else (target["file"], at["line"], at["end_line"])
+        at, _ = self.store.locate(thread, data.decode("utf-8", errors="replace"))
+        return None if at["status"] in ("removed", "unplaced") else (target["file"], at["line"], at["end_line"])
 
     def next_requests(self):
         """The threads to start a session for now: those interrupted by a restart,

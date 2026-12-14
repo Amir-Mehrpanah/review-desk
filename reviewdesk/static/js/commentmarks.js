@@ -59,7 +59,7 @@ export class CommentMarks {
   // the editor range of a thread in the open file, or null
   range(t) {
     const { cm, S } = this.app;
-    if (t.anchor.type !== 'source' || t.anchor.file !== S.current || !t.at) return null;
+    if (t.anchor.type !== 'source' || t.anchor.file !== S.current || !t.at || t.at.status === 'unplaced') return null;
     const last = cm.lineCount() - 1;
     const lo = Math.min(t.at.line - 1, last), hi = Math.min(Math.max(t.at.end_line || t.at.line, t.at.line) - 1, last);
     const from = { line: lo, ch: t.at.ch || 0 }, to = { line: hi, ch: t.at.end_ch || 0 };

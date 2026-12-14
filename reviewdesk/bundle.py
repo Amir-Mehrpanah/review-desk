@@ -1275,9 +1275,9 @@ def _warm_server(directory, args, env):
 
 
 def _comments(data_dir, project_id):
-    """The project's comments for the build's comment marks: (threads, blob). Read only."""
+    """The project's comments for the build's comment marks: (threads, locate). Read only."""
     st = store.Store(data_dir, project_id)
-    return st.threads(), st.blob
+    return st.threads(), st.locate
 
 
 def _publish(project, data_dir, do_build, to, remote_command, level="normal"):

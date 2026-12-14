@@ -53,13 +53,16 @@ One file per thread keeps writes independent, so rsync or git can carry the
 directory between machines without merge work. Callers pass the author; the
 web server takes it from the session, the CLI from its own arguments.
 """
+import logging
 import os
 import re
 import tempfile
 
 from . import anchor as anchor_mod
+from . import journal as journal_mod
 from . import util
 
+log = logging.getLogger(__name__)
 CLAUDE = "Claude"
 MODELS = {"opus": "opus", "fable": "fable"}   # mention -> the claude CLI's --model value
 ANCHOR_TYPES = ("source", "pdf", "plan", "hitl")
@@ -125,6 +128,7 @@ def mention(text, models=None):
 class Store:
     def __init__(self, data_dir, project, models=None):
         """`models`: the mention -> model table (models_of); default MODELS."""
+        self.data_dir = data_dir
         self.root = os.path.join(data_dir, "review", util.safe_name(project))
         self.project = project
         self.models = {k.lower(): v for k, v in (models if models is not None else MODELS).items()}
@@ -442,17 +446,37 @@ class Store:
         except FileNotFoundError:
             return None
 
+    def locate(self, thread, text):
+        """Where a source comment is in `text`, the current text of its file, without storing
+        anything. The anchor's range is carried from its base to `text` through the edit journal
+        (journal.py): unchanged when the base is `text`, else mapped through the recorded edits.
+        -> (at, rebased): anchor.relocate's, or ({"status": "removed", "reason"}, None) when all its
+        text was deleted, or ({"status": "unplaced", "reason"}, None) when no recorded edits lead from
+        its base to `text` (or it has no range): nothing is searched for, a warning is logged."""
+        src = thread["anchor"]
+        if "start" not in src or not src.get("base"):
+            mapped = None
+        elif src["base"] == anchor_mod.text_id(text):
+            mapped = (int(src["start"]), int(src["end"]))
+        else:
+            chain = journal_mod.Journal(self.data_dir, util.safe_name(self.project)).chain(
+                src["file"], src["base"], anchor_mod.text_id(text))
+            mapped = None if chain is None else journal_mod.map_through(int(src["start"]), int(src["end"]), chain)
+        if mapped is None:
+            log.warning("comment %s on %s: no recorded edits lead from the version it was made on to the "
+                        "file now; it is unplaced", thread["id"], src.get("file"))
+            return anchor_mod.unplaced(), None
+        if mapped == journal_mod.DELETED:
+            return anchor_mod.removed(), None
+        return anchor_mod.relocate(text, src, *mapped)
+
     def place(self, thread, text):
-        """Place a source comment in `text`, the current text of its file (anchor.relocate). When the text is
-        not the anchor's base, the anchor is rebased on it and stored (and the
-        thread in hand updated), so the next diff starts from this version. A
-        comment stays on its text while the text is edited; one all of whose
-        text was deleted is removed with it, once: status
-        "removed", removed_at, removed_reason; the file is kept, its @claude
-        requests leave the queue. -> thread["at"]."""
+        """locate, and store what it finds: the anchor rebased on `text` (kept as a blob; the thread
+        in hand updated), so a read again starts from this version; a comment all of whose text was
+        deleted removed, once: status "removed", removed_at, removed_reason; the file is kept, its
+        @claude requests leave the queue. An unplaced comment is left as it is. -> thread["at"]"""
         target = src = thread["anchor"]
-        base_text = self.blob(src.get("base")) if src.get("base") else None
-        at, rebased = anchor_mod.relocate(text, src, base_text)
+        at, rebased = self.locate(thread, text)
         if at["status"] == "removed":
             with self._locked():
                 stored = self.thread(thread["id"], drafts=True)

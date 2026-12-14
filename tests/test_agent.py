@@ -195,6 +195,12 @@ if "EDIT" in prompt:
         assert text.count(target["quote"]) == 1
         with open(path, "w") as h:
             h.write(text.replace(target["quote"], new))
+    sys.path.insert(0, os.environ["FAKE_REPO"])   # the desk records the edit it made possible (journal.py)
+    from reviewdesk import anchor, journal
+    at = text.index(target["quote"])
+    journal.Journal(os.environ["FAKE_DATA"], "p").append({{"file": target["file"], "before": anchor.text_id(text),
+        "after": anchor.text_id(text.replace(target["quote"], new)), "ops": [[at, len(target["quote"]), new]],
+        "by": {{"kind": "session", "thread": thread}}}})
     subprocess.run(desk + ["queue", "commit", answer[-2], thread], check=True)
     answer += ["--quote", new]
 subprocess.run(answer + ["-"], input="done", text=True, check=True)
@@ -215,7 +221,9 @@ class ConcurrentTest(unittest.TestCase):
         os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
         self.calls, self.release = os.path.join(self.d, "calls.jsonl"), os.path.join(self.d, "release")
         env = {"FAKE_LOG": self.calls, "FAKE_RELEASE": self.release, "FAKE_ROOT": self.project["latex_root"],
-               "FAKE_LOCK": os.path.join(self.d, "edit.lock")}
+               "FAKE_LOCK": os.path.join(self.d, "edit.lock"),
+               "FAKE_REPO": os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+               "FAKE_DATA": os.path.join(self.d, "data")}
         env.update({k: v for k, v in ENV.items() if k.startswith("GIT_")})
         for key, value in env.items():
             self.addCleanup(os.environ.pop, key, None) if key not in os.environ else None

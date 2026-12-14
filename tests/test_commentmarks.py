@@ -163,7 +163,7 @@ class Instrument(unittest.TestCase):
                 "start": text.index(word), "end": text.index(word) + len(word)}}
             threads = [thread(0, "two"), thread(1, "\\cite{k}"), thread(2, "x"), thread(3, "wo"), thread(4, "On"),
                        dict(thread(5, "One"), status="removed")]
-            out = commentmarks.instrument(copy, disk, "main.tex", threads, {base: text}.get)
+            out = commentmarks.instrument(copy, disk, "main.tex", threads, helpers.locate)
             self.assertEqual(out["ids"], {0: "c-0", 1: "c-1"})
             self.assertEqual({s["id"]: s["reason"] for s in out["skipped"]},
                              {"c-2": "in math", "c-3": "another comment ends at the same place",
@@ -188,7 +188,7 @@ class Instrument(unittest.TestCase):
                                                           "base": anchor.text_id(text), "start": text.index(line),
                                                           "end": text.index(line) + len(line)}}
             out = commentmarks.instrument(os.path.join(tmp, "copy"), os.path.join(tmp, "disk"), "main.tex", [t],
-                                          {anchor.text_id(text): text}.get)
+                                          helpers.locate)
             self.assertEqual(out["ids"], {0: "c-0"})
             with open(os.path.join(tmp, "copy", "main.tex")) as handle:
                 self.assertIn("Capacity\\rdpm{0}}\n", handle.read())
@@ -340,7 +340,7 @@ class TexCase(unittest.TestCase):
                 threads.append({"id": "c-%d" % len(threads), "status": "open", "anchor": {
                     "type": "source", "file": name, "line": text.count("\n", 0, m.start()) + 1,
                     "base": anchor.text_id(text), "start": m.start(), "end": commentmarks.word_end(text, m.start())}})
-        return threads, texts.get
+        return threads, helpers.locate
 
     def compile(self, d, engine, texbuild=False):
         env = dict(os.environ, PATH=TEX + os.pathsep + os.environ["PATH"])
