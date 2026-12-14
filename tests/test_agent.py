@@ -345,8 +345,8 @@ class ConcurrentTest(unittest.TestCase):
             self.assertEqual(self.st.thread(thread)["anchor"]["line"], line)
 
     def test_comments_on_the_same_or_touching_lines_wait_for_each_other(self):
-        first = self.ask_source(3, "First paragraph.")
-        same = self.ask_source(3, "paragraph", text="@claude look")
+        first = self.ask_source(3, "First paragraph.", text="@claude look")   # nobody edits: an edit that replaces
+        same = self.ask_source(3, "paragraph", text="@claude look")          # the other's text removes that comment
         touching = self.ask_source(4, "", text="@claude look")
         elsewhere = self.ask_plan("@claude other")
         on_three = {first, same, touching}                # line 3, line 3, line 4: each touches the others
