@@ -715,18 +715,25 @@ class Handler(BaseHTTPRequestHandler):
         visible page (grounding_marks), the card of a record when it opens (grounding_card)."""
         stamp, data = self.app.grounding(project, directory, manifest)
         cites = [{k: v for k, v in c.items() if k not in self.CARD_FIELDS} for c in data.get("citations") or []]
-        return dict(data, stamp=stamp, unchecked={}, citations=cites)
+        out = dict(data, stamp=stamp, unchecked={}, citations=cites)
+        out.pop("papers", None)      # the paper's status is in each record; the title comes with its card
+        out.pop("titles", None)
+        return out
 
     def grounding_card(self, project, directory, manifest, query):
         """GET ui/grounding?id=<record id>: the card's body (claim, quote, explanation ...) as HTML;
         ETag: the grounding stamp and the id."""
         stamp, data = self.app.grounding(project, directory, manifest)
         record_id = (query.get("id") or [""])[0]
+        key = (query.get("key") or [""])[0]
         record = next((c for c in data.get("citations") or [] if record_id and c.get("id") == record_id), None)
-        if record is None:
+        if record is None and not (key and not record_id):
             raise HttpError(404, "no grounding record " + record_id)
-        etag = '"gc-{}"'.format(hashlib.sha1("{}|{}".format(stamp, record_id).encode()).hexdigest()[:20])
-        return self.send_html(panes.grounding_card(record), etag=etag)
+        key = record["key"] if record else key
+        title = (data.get("titles") or {}).get(key)
+        etag = '"gc-{}"'.format(hashlib.sha1("{}|{}|{}".format(stamp, record_id, key).encode()).hexdigest()[:20])
+        head = panes.bib_title(title)
+        return self.send_html(head + (panes.grounding_card(record) if record else ""), etag=etag)
 
     def grounding_marks(self, project, directory, manifest, query):
         """The not-yet-grounded citations the overlay needs: ?file=<name> (the editor: the file on

@@ -1541,6 +1541,7 @@ section('grounding', 'citation grounding icons, popovers, live updates and reque
     check('grounding: a record whose text changed shows a hollow grey "not checked" shield; its popover (on focus) gives the earlier verdict and quote',
       st && st.grey && st.svg && st.state === 'unchecked' && /^Not checked/.test(st.pop) && /Not checked since the text changed/.test(st.pop) &&
       /Earlier: Partly grounded/.test(st.pop) && /Earlier quote:/.test(st.pop) && /Ground this citation/.test(st.pop), JSON.stringify(st));
+    await page.waitForFunction(() => document.querySelector('#gr-pop .gr-head .gr-title'), null, { timeout: 3000 }).catch(() => {});   // the title comes by ajax
     const stHead = await page.evaluate(() => { const t = document.querySelector('#gr-pop .gr-head .gr-title'); return { title: t && t.textContent, code: !!document.querySelector('#gr-pop .gr-head code') }; });
     check('grounding: a not-checked icon\'s popover head shows the paper\'s title too', !!stHead.title && !stHead.code, JSON.stringify(stHead));   // grounding-title-fix
     await page.evaluate(() => document.activeElement.blur());
@@ -1561,6 +1562,8 @@ section('grounding', 'citation grounding icons, popovers, live updates and reque
       es.length === 1 && es[0].state === 'unchecked' && es[0].stale === 'true', JSON.stringify([em, es]));
     // grounding-title-fix: the editor's icon too (its popover on focus)
     await edMark(g.file);
+    await page.evaluate(() => { const el = document.querySelector('.CodeMirror .gr-mark'); if (el) el.focus(); });
+    await page.waitForFunction(() => document.querySelector('#gr-pop .gr-head .gr-title'), null, { timeout: 3000 }).catch(() => {});   // the title comes by ajax
     const edHead = await page.evaluate(() => { const el = document.querySelector('.CodeMirror .gr-mark'); if (!el) return null; el.focus();
       const t = document.querySelector('#gr-pop .gr-head .gr-title'); const r = { title: t && t.textContent, code: !!document.querySelector('#gr-pop .gr-head code') }; el.blur(); return r; });
     check('grounding: the editor icon\'s popover head shows the paper\'s title', edHead && edHead.title === 'Literate Programming' && !edHead.code, JSON.stringify(edHead));

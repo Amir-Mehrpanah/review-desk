@@ -108,7 +108,6 @@ export class Grounding {
     this.stamp = data && data.stamp;
     this.cites = (data && data.citations) || [];
     this.gotFiles.clear(); this.gotPages.clear(); this.asked.clear(); this.cards.clear();
-    this.titles = (data && data.titles) || {};   // {key: title} of the .bib files (grounding.bib_titles)
     this.draw();
   }
 
@@ -200,12 +199,27 @@ export class Grounding {
     this.pop.style.top = (r.bottom + ht + 6 < window.innerHeight ? r.bottom + 4 : Math.max(4, r.top - ht - 4)) + 'px';
   }
 
-  // the cited paper's title as the build's bibliography has it, else as the .bib files have it
-  // (a key the build did not cite: a part left out, a key added since); the key when neither has it
+  // the cited paper's title as the build's bibliography has it, else the key; for a key the build did
+  // not cite (a part left out, a key added since) the card's fragment brings the .bib title (fillTitle)
   paper(c) {
     const e = this.bib && this.bib[c.key];
-    const title = (e && e.title) || (this.titles && this.titles[c.key]);
-    return title ? h('span', { class: 'gr-title' }, title) : h('code', {}, c.key);
+    return e && e.title ? h('span', { class: 'gr-title' }, e.title) : h('code', { 'data-key': c.key }, c.key);
+  }
+
+  // the .bib title the fragment carries replaces the key in the card's head
+  fillTitle(root) {
+    const t = root.querySelector('[data-bib-title]');
+    const code = this.pop.querySelector('.gr-head code[data-key]');
+    if (t && code) code.replaceWith(h('span', { class: 'gr-title' }, t.textContent));
+  }
+
+  async fetchTitle(c) {
+    const url = `/api/p/${this.app.S.project}/ui/grounding?key=${encodeURIComponent(c.key)}`;
+    let html = null;
+    try { const r = await fetch(url, { credentials: 'same-origin' }); if (r.ok) html = await r.text(); } catch (e) { /* the key stays */ }
+    if (html === null) return;
+    const box = document.createElement('div'); box.innerHTML = html;
+    this.fillTitle(box);
   }
 
   popBody(c) { return c.state ? this.uncheckedBody(c) : this.recordBody(c); }
@@ -233,6 +247,7 @@ export class Grounding {
         this.askButton(c)];
     }
     const pv = p && (VERDICT[p.verdict] || VERDICT.unavailable);
+    if (!(this.bib && this.bib[c.key] && this.bib[c.key].title)) this.fetchTitle(c);
     return [head,
       p ? h('p', { class: 'gr-stale-note' }, 'Not checked since the text changed') : h('p', {}, 'This citation has not been grounded yet.'),
       p ? h('p', { class: 'gr-earlier' }, h('b', {}, 'Earlier: '), h('span', { class: `gr-badge gr-${p.verdict}` }, pv.label),
@@ -248,7 +263,7 @@ export class Grounding {
     const v = VERDICT[c.verdict] || VERDICT.unavailable;
     const detail = h('div', { class: 'gr-card' });
     const known = c.id && this.cards.get(c.id);
-    if (known !== undefined) detail.innerHTML = known;
+    if (known !== undefined) { detail.innerHTML = known; setTimeout(() => this.fillTitle(detail)); }
     else if (c.id) this.fetchCard(c, detail);
     return [
       h('div', { class: 'gr-head' }, h('span', { class: `gr-badge gr-${c.verdict}${c.stale ? ' gr-stale' : ''}` }, v.label), ' ',
@@ -267,6 +282,7 @@ export class Grounding {
     if (html === null || seq !== this.seq) return;
     this.cards.set(c.id, html);
     detail.innerHTML = html;
+    this.fillTitle(detail);
   }
 
   // An open Claude chat asked about `c` (a record: its id; an unchecked item: its ident)

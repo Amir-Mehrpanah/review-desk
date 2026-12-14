@@ -664,6 +664,11 @@ def hitl_detail(hitl, item_id, ctx, threads, steps):
 VERDICT_LABEL = {"grounded": "Grounded", "partial": "Partly grounded", "ungrounded": "Not grounded", "unavailable": "Unavailable"}
 
 
+def bib_title(title):
+    """The cited paper's title from the .bib files, for the card's head when the build's bibliography has none."""
+    return '<span hidden data-bib-title>{}</span>'.format(esc(title)) if title else ""
+
+
 def grounding_card(c):
     """The body of a grounding record's popover (the head and the Redo button are the page's):
     the stale note, claim, quote with its page, acceptance, explanation and date."""
