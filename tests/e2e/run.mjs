@@ -2339,6 +2339,7 @@ section('status', 'status marks, exact label places, the status menu', async () 
     await page.keyboard.press('Enter');
     await page.waitForFunction(([n, p]) => { const s = window.reviewDesk.S.plan.nodes; return s[n].status === 'live' && s[p].status === 'live'; }, [node, parent]);
     await page.waitForSelector(`${markSel}.st-live`);
+    await page.waitForSelector(`.plan-row[data-id="${node}"] .status.st-live`);   // the plan pane's swap may come after the event
     const after = await page.evaluate(([n, p, s]) => {
       const { cm } = window.reviewDesk;
       let gutter = null;
