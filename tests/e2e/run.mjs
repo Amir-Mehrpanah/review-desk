@@ -1838,7 +1838,7 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
   await page.waitForSelector('#detail .thread');
   await page.waitForTimeout(2500);   // (the poll after the node comment settled)
   const tabReqs = [];
-  const onTabReq = (r) => { if (/\/(api|ui)\//.test(r.url()) && !/\/live$/.test(r.url())) tabReqs.push(new URL(r.url()).pathname); };
+  const onTabReq = (r) => { if (/\/(api|ui)\//.test(r.url()) && !/\/live(\?|$)/.test(r.url())) tabReqs.push(new URL(r.url()).pathname); };
   page.on('request', onTabReq);
   await page.click('.tabs button[data-tab=comments]');
   await page.waitForSelector('#comments-list .thread-row');
@@ -2045,6 +2045,7 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
   // -- hitl item comment --------------------------------------------------------
   await page.click('.tabs button[data-tab=hitl]');
   await page.click(`.hitl-row[data-id="${plan.hitl}"]`);
+  await page.waitForSelector(`#detail-stamp[data-src="hitl/${plan.hitl}"]`, { state: 'attached' });
   await page.fill('#detail form.composer textarea', 'Agreed with the recommendation.');
   await page.click('#detail form.composer button[type=submit]');
   await page.waitForSelector('#detail .thread');
