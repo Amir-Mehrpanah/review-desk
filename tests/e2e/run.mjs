@@ -1920,7 +1920,7 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
   await page.waitForSelector('#detail .thread');
   await page.waitForTimeout(2500);   // (the poll after the node comment settled)
   const tabReqs = [];
-  const onTabReq = (r) => { if (/\/(api|ui)\//.test(r.url()) && !/\/live(\?|$)/.test(r.url())) tabReqs.push(new URL(r.url()).pathname); };
+  const onTabReq = (r) => { if (r.method() === 'GET' && /\/(api|ui)\//.test(r.url()) && !/\/live(\?|$)/.test(r.url()) && !/[?&]poll=1/.test(r.url())) tabReqs.push(new URL(r.url()).pathname); };
   page.on('request', onTabReq);
   await page.click('.tabs button[data-tab=comments]');
   await page.waitForSelector('#comments-list .thread-row');

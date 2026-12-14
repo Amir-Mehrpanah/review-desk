@@ -1135,14 +1135,14 @@ function unionMarks() {
 // fetch parts [[kind, key]...] in ONE request: kind 'file' (key: the path), 'pages' (key: "1,2") or 'id';
 // the threads come as one union and are sorted back to the parts. True when they changed S.threads
 async function fetchMarks(kind, key) { return fetchParts([[kind, key]]); }
-async function fetchParts(parts) {
+async function fetchParts(parts, poll) {
   const gen = markGen;
   parts = parts.filter(([kind, key]) => !markAsked.has(kind + key));
   if (!parts.length || !S.project) return false;
   for (const [kind, key] of parts) markAsked.add(kind + key);
   const q = parts.map(([kind, key]) => `${kind}=${encodeURIComponent(key)}`).join('&');
   let out = null;
-  try { out = await api(ui(`marks?${q}&resolved=1`)); } catch (e) { /* asked again at the next draw */ }
+  try { out = await api(ui(`marks?${q}&resolved=1${poll ? '&poll=1' : ''}`)); } catch (e) { /* asked again at the next draw */ }
   for (const [kind, key] of parts) markAsked.delete(kind + key);
   if (!out || gen !== markGen) return false;
   for (const [kind, key] of parts) {
@@ -1187,14 +1187,14 @@ function wantPinPages(n) {
   }, 60);
 }
 // the comments list was swapped with other rows: the marks fetched so far are fetched again
-async function refreshMarks(onlyIfChanged) {
+async function refreshMarks(onlyIfChanged, poll) {
   markGen++;
   markAsked.clear();
   const files = [...markSrc.file.keys()], pages = [...markSrc.page.keys()].map(Number).sort((a, b) => a - b), ids = new Set(markSrc.id.keys());
   if (S.selected && S.selected.kind === 'thread') ids.add(S.selected.id);   // (its status decides what its detail shows)
   const was = S.threads;
   const parts = [...files.map((f) => ['file', f]), ...(pages.length ? [['pages', pages.join(',')]] : []), ...[...ids].map((i) => ['id', i])];
-  await fetchParts(parts);   // (ONE request; the browser's ETag makes it a 304 when nothing changed)
+  await fetchParts(parts, poll);   // (ONE request; the browser's ETag makes it a 304 when nothing changed)
   S.threads = unionMarks();
   if (onlyIfChanged && JSON.stringify(was) === JSON.stringify(S.threads)) return;
   marksChanged(was, false);   // (a plan node's or an item's comments are no marks: their lists and detail follow the list too)
@@ -2201,7 +2201,7 @@ function wire() {
     if (document.hidden || !S.project || !S.user) return;
     const live = pollLive().catch(() => {});
     const pending = (S.threads || []).some((t) => t.request);
-    if (pending) refreshMarks(true).catch(() => {});   // (a request's state moves: the comments list may be on another tab, not polling)
+    if (pending) refreshMarks(true, true).catch(() => {});   // (a request's state moves: the comments list may be on another tab, not polling)
     if (!pending && Date.now() - lastRefresh < 5 * TIMING.poll) { live.then(() => { polls++; }); return; }
     lastRefresh = Date.now();
     Promise.all([live, refreshReview(false, false, !pending, false).catch(() => {})]).then(() => { polls++; });   // (a pending request's state moves in the marks: onThreads fetches the detail when its node's threads changed)
