@@ -2246,7 +2246,7 @@ section('goals', 'angles and a plan node\'s goal data', async () => {
     await page.waitForSelector('.status-menu');
     const items = await page.$$eval('.status-menu-item', (els) => els.map((b) => b.dataset.status));
     await page.click('.status-menu-item[data-status="angle-chosen"]');
-    await page.waitForFunction((id) => { const n = window.reviewDesk.S.plan.nodes[id]; return n.goal && n.goal.goal.status === 'angle-chosen'; }, G.node);
+    await page.waitForSelector('#detail button.status-edit[data-status-kind="goal"][data-status="angle-chosen"]');   // the goal data is not in the page's plan; the detail shows it
     const plansCopy = path.join(path.dirname(args.data), path.basename(args.data) + '-plans', 'paper');
     const goalOn = (dir) => JSON.parse(fs.readFileSync(path.join(dir, G.node + '.goal.json'), 'utf8')).goal.status;
     const planOn = (dir) => (fs.readFileSync(path.join(dir, G.node + '.md'), 'utf8').match(/^status: (\w+)/m) || [])[1];
@@ -3656,8 +3656,8 @@ section('markers', 'plan markers: unplanned paragraphs, Add, Remove and Create n
       const takeaway = 'Two older works set the scene for attribution.';
       await page.fill('#detail .goal-tab textarea[aria-label="Goal"]', takeaway);
       await page.click('#detail .goal-tab button.save-goal');
-      await page.waitForFunction(([id, t]) => { const n = window.reviewDesk.S.plan.nodes[id]; return n && n.goal && n.goal.goal && n.goal.goal.goal === t; },
-        [gid, takeaway], { timeout: 15000 }).catch(() => {});
+      await page.waitForFunction((t) => { const a = document.querySelector('#detail .goal-tab textarea[aria-label="Goal"]'); return a && a.value === t && !document.querySelector('#detail .goal-tab button.write-paragraph[disabled]'); },
+        takeaway, { timeout: 15000 }).catch(() => {});
       const saved = fs.existsSync(goalFile) ? JSON.parse(fs.readFileSync(goalFile, 'utf8')) : null;
       await page.waitForSelector('#detail .goal-tab button.write-paragraph:not([disabled])', { timeout: 5000 }).catch(() => {});
       const enabled = await page.evaluate(() => { const b = document.querySelector('#detail .goal-tab button.write-paragraph'); return !b.disabled || b.title; });

@@ -206,7 +206,7 @@ class App:
         return data.decode("utf-8", errors="replace"), sha, published.decode("utf-8", errors="replace")
 
     def plan_light(self, project, directory, manifest):
-        """The live plan without the nodes' text (body): what the page's JS reads. The text comes
+        """The live plan without the nodes' text (body) and goal data: what the page's JS reads. The text comes
         server-rendered with the node's detail (ui/detail). Kept per plan data."""
         data = self.plan(project, directory, manifest)
         with self.plan_lock:
@@ -216,6 +216,7 @@ class App:
         plan = json.loads(data.decode("utf-8"))
         for node in (plan.get("nodes") or {}).values():
             node.pop("body", None)
+            node.pop("goal", None)
         light = json.dumps(plan).encode()
         with self.plan_lock:
             self.plan_light_cache[project] = (data, light)

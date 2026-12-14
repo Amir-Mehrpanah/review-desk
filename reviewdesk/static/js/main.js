@@ -789,8 +789,7 @@ const GOAL_STATUS = {
   cap: ['!', 'st-trial'], replan: ['↻', 'st-trial'], 'scaffold-failed': ['✗', 'st-stale'],
   'critic-failed': ['✗', 'st-stale'], 'check-failed': ['✗', 'st-stale'],
 };
-const goalOf = (n) => (n && n.goal && !n.goal.error ? n.goal : null);
-const editNode = (sel) => (sel.kind === 'plan' ? S.plan.nodes[sel.id] : (goalOf(S.plan.nodes[sel.id]) || {}).goal);
+const editNode = (sel) => (sel.kind === 'plan' ? S.plan.nodes[sel.id] : null);   // the goal's status is the anchor's data-status
 function openStatusMenu(sel, anchor) {
   const n = editNode(sel);
   const current = anchor.dataset.statusEdit ? anchor.dataset.status : n && n.status;
