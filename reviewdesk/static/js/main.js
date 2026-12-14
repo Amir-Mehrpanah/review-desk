@@ -335,14 +335,17 @@ async function openFile(path, at = {}) {
   let entry = S.docs.get(path);
   if (!entry) {
     const data = await api(`/api/p/${S.project}/file?path=${encodeURIComponent(path)}`);
-    const doc = CM.Doc(data.text, 'stex');
+    // the same text is already shown (a reload of the bundle, a second start-up pass): keep its doc, no swap
+    const shown = S.current === path && cm.getDoc();
+    const same = shown && shown.getValue() === data.text;
+    const doc = same ? shown : CM.Doc(data.text, 'stex');
     entry = { doc, sha: data.sha, saved: data.text, dirty: false };
     setPubLines(doc, data.line_map);
-    doc.clearHistory();
+    if (!same) doc.clearHistory();
     S.docs.set(path, entry);
     refreshPlanCheck(false);          // plan markers: every file load (the editor marks only)
   }
-  if (S.current !== path) {
+  if (S.current !== path || cm.getDoc() !== entry.doc) {
     S.current = path;
     cm.swapDoc(entry.doc);
     cm.setOption('readOnly', false);
@@ -386,6 +389,7 @@ async function goSource(path, pubLine, opts = {}) {
 // no file open: an empty, read-only editor
 function clearEditor() {
   S.current = null;
+  if (cm.getOption('readOnly') && cm.getValue() === '' && !$('file').textContent) return;   // already empty
   cm.swapDoc(CM.Doc('', 'stex'));
   cm.setOption('readOnly', true);
   $('file').textContent = '';
@@ -1251,7 +1255,7 @@ async function reloadBundle() {
   try {
     const keep = takePlace();
     await fetchBundle(S.project);
-    S.docs.clear(); S.current = null;
+    S.docs.clear();   // (S.current stays: openFile keeps the shown doc when the file is unchanged)
     refreshPane('plan-list'); refreshPane('hitl-list');   // (the bundle's items to decide, its plan places)
     await refreshReview(true);
     await putPlace(keep);
