@@ -412,7 +412,9 @@ async function syncFromDisk(path, diskSha) {
     updateFileState();
   }
   if (diffDesk) diffDesk.update();   // diff gutter
-  refreshReview().catch(() => {});   // the comments' places in the new text (the server maps them; a comment whose text was deleted is gone)
+  // the comments' places in the new text (the server maps them; a comment whose text was deleted is gone):
+  // the list and the marks are asked after the disk's text, the marks again whatever the list's ETag says
+  refreshReview().then(() => refreshMarks(true)).catch(() => {});
 }
 
 // Open a file in the editor, optionally at lines: at.line (and at.end) are lines of
@@ -719,7 +721,7 @@ async function inverse(where) {
 const STATUS_MARK = { done: '✓', live: '●', trial: '◐', stale: '✗', draft: '○', backlog: '◇', redo: '↻' };
 
 let loadingComments = false;
-let commentsSeen = null;   // the project whose comments list arrived once
+let commentsSeen = null, commentsTag = null;   // the project whose comments list arrived once, and its ETag then
 function openCount(list) { return list.filter((t) => t.status === 'open').length; }
 
 // The tabs, the lists shown, their counts (the server's lists carry theirs: data-count) and the selected rows.
@@ -1165,7 +1167,7 @@ function wantPinPages(n) {
   }, 60);
 }
 // the comments list was swapped with other rows: the marks fetched so far are fetched again
-async function refreshMarks() {
+async function refreshMarks(onlyIfChanged) {
   markGen++;
   markAsked.clear();
   const files = [...markSrc.file.keys()], pages = [...markSrc.page.keys()].map(Number).sort((a, b) => a - b), ids = new Set(markSrc.id.keys());
@@ -1174,6 +1176,7 @@ async function refreshMarks() {
   await Promise.all([...files.map((f) => fetchMarks('file', f)), pages.length ? fetchMarks('pages', pages.join(',')) : null,
     ...[...ids].map((i) => fetchMarks('id', i))]);
   S.threads = unionMarks();
+  if (onlyIfChanged && JSON.stringify(was) === JSON.stringify(S.threads)) return;
   marksChanged(was, false);   // (a plan node's or an item's comments are no marks: their lists and detail follow the list too)
 }
 // desk:threads: the marks, pins and counts; the plan tree and the items to decide (their comment
@@ -1937,6 +1940,7 @@ function wireComments() {
     if (!cl) return;
     cl.dataset.etag = ev.detail.etag;
     cl.dataset.count = ev.detail.count;
+    commentsTag = ev.detail.etag;
     refreshMarks().catch(() => {});
   });
   document.addEventListener('desk-select', (ev) => selected(ev.detail.id));
@@ -1975,8 +1979,9 @@ function wireComments() {
     // a reply box shows its unsent text again (kept per thread across a reload: replyStore)
     for (const box of root.querySelectorAll('textarea[data-reply-for]')) if (!box.value) box.value = replyStore()[box.dataset.replyFor] || '';
     if (root.id === 'comments-list' && root.dataset.etag && root.dataset.project === S.project) {
-      if (commentsSeen !== S.project) commentsSeen = S.project;   // the first arrival of the list (the tab opened): nothing else changed
-      else refreshMarks().catch(() => {});
+      const same = commentsSeen === S.project && commentsTag === root.dataset.etag, first = commentsSeen !== S.project;
+      commentsSeen = S.project; commentsTag = root.dataset.etag;
+      if (!first && !same) refreshMarks().catch(() => {});   // (the first arrival, or the same rows again: nothing changed)
     }
   });
   // a confirmation: its question focused when it opens; Esc or Cancel closes it
@@ -2154,7 +2159,7 @@ function wire() {
   cm.on('scroll', keepPlace);
   window.addEventListener('pagehide', () => { storePlace(); flushView(true); });
   window.addEventListener('beforeunload', (ev) => { if (dirtyFiles().length) { ev.preventDefault(); ev.returnValue = ''; } });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && S.project) refreshReview().catch(() => {}); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && S.project) { refreshReview().catch(() => {}); pollBuild(); } });   // the build state too: only /live's stamp brings it otherwise
   wireComments();
   // what held a refresh back ended (busyTyping): the refresh skipped meanwhile (catchUp)
   $('detail').addEventListener('compositionstart', () => { composing = true; });
@@ -2172,6 +2177,7 @@ function wire() {
     if (document.hidden || !S.project || !S.user) return;
     const live = pollLive().catch(() => {});
     const pending = (S.threads || []).some((t) => t.request);
+    if (pending) refreshMarks(true).catch(() => {});   // (a request's state moves: the comments list may be on another tab, not polling)
     if (!pending && Date.now() - lastRefresh < 5 * TIMING.poll) { live.then(() => { polls++; }); return; }
     lastRefresh = Date.now();
     Promise.all([live, refreshReview(false, false, true, false).catch(() => {})]).then(() => { polls++; });
@@ -2280,7 +2286,7 @@ async function boot() {
   groundingMarks = new Grounding({ cm, pdf, S, api, curLineOf, openThread, delay: TIMING.hover,
     redo: async (body, what) => {
       const out = await act('grounding/redo', body);
-      if (out) { openThread(out.thread.id); say(out.created ? `Asked Claude: ${what}` : `Already asked Claude: ${what}`); }
+      if (out) { await loadThreadMark(out.thread.id); openThread(out.thread.id); say(out.created ? `Asked Claude: ${what}` : `Already asked Claude: ${what}`); }
       return out;
     } });
   citeHover = new CiteHover({ pdf, S, api, delay: TIMING.hover });   // the citation hover card

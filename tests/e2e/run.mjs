@@ -2781,10 +2781,10 @@ section('compile', 'Compile and the compile levels, the LaTeX engine', async () 
     await page.click('#build-close');
     // a part compile that runs as a full one (compile.py reads the reason from the publish log):
     // the last build shown as such a running build; the next poll brings the real state back
-    await page.route('**/api/p/*/status', async (route) => {
+    await page.route('**/api/p/*/compile', async (route) => {
       const res = await route.fetch(), body = await res.json();
-      const b = body.compile.build;
-      body.compile.build = Object.assign({}, b, { state: 'running', level: 'part', elapsed: 3, started_at: Date.now() / 1000,
+      const b = body.build;
+      body.build = Object.assign({}, b, { state: 'running', level: 'part', elapsed: 3, started_at: Date.now() / 1000,
         full_build: 'sections/intro.tex is in no top-level part' });
       await route.fulfill({ response: res, json: body });
     });
@@ -2887,7 +2887,8 @@ section('compile', 'Compile and the compile levels, the LaTeX engine', async () 
       const running = await page.getAttribute('#build-status', 'aria-label');
       await page.waitForFunction((b) => window.reviewDesk.S.manifest.bundle_id !== b, was, { timeout: 180000 });
       await page.waitForFunction(() => /^Compiled/.test(document.getElementById('build-status').getAttribute('aria-label') || ''), null, { timeout: 10000 });
-      const shown = await page.evaluate(() => { const st = document.getElementById('build-status'), { S } = window.reviewDesk;
+      const shown = await page.evaluate(async () => { const st = document.getElementById('build-status'), { S } = window.reviewDesk;
+        await Promise.all(['sections/related.tex', 'sections/intro.tex'].map((f) => S.sync.ensureFile(f)));   // (the places come by ajax per file)
         const at = (file, line) => (S.sync.forward(file, line)[0] || {}).page || null;
         return { label: st.getAttribute('aria-label'), title: st.title, build: S.manifest.build, pages: S.manifest.pdf.pages,
                  header: document.getElementById('bundle-info').textContent, related: at('sections/related.tex', 3), intro: at('sections/intro.tex', 3),
