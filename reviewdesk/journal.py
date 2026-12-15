@@ -287,29 +287,45 @@ class Journal:
         except FileNotFoundError:
             return None
 
-    def reconcile(self, file, text, base=None):
-        """Journal a write the desk did not see: when `text` (the file's current text) is not the
-        last journaled `after` of `file` (or, with no entry for the file, not `base`, a blob id the
+    def reconcile(self, file, current, base=None):
+        """Journal a write the desk did not see: when the file's current text is not the last
+        journaled `after` of `file` (or, with no entry for the file, not `base`, a blob id the
         caller knows it was, e.g. a comment's base), append the exact character diff from that
-        text, kept as a blob, to `text` as one entry by kind "external". `text` is kept as a blob.
+        text, kept as a blob, to the current text as one entry by kind "external".
+        `current` is a function returning the file's text as it is on disk now (None: the file is
+        gone, nothing is journaled); it is called under the journal lock, so what is journaled is
+        never older than the chain it extends. A str is accepted from a caller that only holds the
+        text: it is refused (no entry) when it is an earlier text of the chain (an ancestor of the
+        last `after`), since a stale text would journal a backwards diff and a false revert.
         Idempotent and atomic under the journal lock. When the base text is not kept (a gap from
         before blobs were kept) the gap stays: the entry appended has no ops and before == after ==
-        the id of `text`, so later writes are journaled from it. -> the entry appended, or None."""
-        now = text_id(text)
-        key = (self.path, file)
-        if _SEEN.get(key) == (now, _size(self.path)):
+        the id of the text, so later writes are journaled from it. -> the entry appended, or None."""
+        read = current if callable(current) else None
+        text = read() if read else current
+        if text is None:
             return None
-        self.put_blob(text)
+        key = (self.path, file)
+        if _SEEN.get(key) == (text_id(text), _size(self.path)):
+            return None
         with util.file_lock(self.lock):
-            last = None
+            if read:
+                text = read()
+                if text is None:
+                    return None
+            now = text_id(text)
+            self.put_blob(text)
+            chain_ids, last = set(), None
             for entry in self.entries(file):
+                chain_ids.update((entry["before"], entry["after"]))
                 last = entry["after"]
+            if not read and last and now != last and now in chain_ids:
+                return None                  # a stale text: never journal backwards
             last = last or base
             added = None
             if last and last != now:
                 old = self.blob(last)
                 ok = old is not None and text_id(old) == last
-                # no base text: the gap stays, and an empty entry on `text` makes it the next base
+                # no base text: the gap stays, and an empty entry on the text makes it the next base
                 added = {"file": file, "before": last if ok else now, "after": now,
                          "ops": diff_ops(old, text) if ok else [],
                          "by": {"kind": "external"}, "time": time_mod.strftime("%Y-%m-%dT%H:%M:%S%z")}
