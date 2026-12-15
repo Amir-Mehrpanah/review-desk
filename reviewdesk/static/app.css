@@ -51,7 +51,6 @@
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
-html { background: var(--panel); }
 body { display: flex; flex-direction: column; background: var(--bg); color: var(--text); overflow: hidden; }
 button, input, select, textarea { font: inherit; color: inherit; }
 input:not([type=checkbox]):not([type=radio]), select, textarea { background-color: var(--field); }
@@ -70,9 +69,8 @@ a { color: var(--accent); }
 .pad { padding: 8px 10px; }
 [hidden] { display: none !important; }
 
-/* the top bar: one thin row; the pane toggles and the gear sit at its right end; it starts 2px above the viewport
-   because Chrome at fractional scaling can leave the top device pixel row unpainted */
-#top { display: flex; align-items: center; gap: 8px; margin-top: -2px; padding: 4px 8px 2px; background: var(--panel); min-height: 32px;
+/* the top bar: one thin row; the pane toggles and the gear sit at its right end */
+#top { display: flex; align-items: center; gap: 8px; padding: 2px 8px; background: var(--panel); min-height: 30px;
        border-bottom: 1px solid var(--line); flex: 0 0 auto; white-space: nowrap; }
 #top button { padding: 1px 8px; font-size: 12px; }
 #top select { padding: 1px 4px; font-size: 12px; }
