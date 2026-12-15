@@ -933,20 +933,20 @@ def _stage(base):
     os.rename(staging, os.path.join(base, bundle_id))
 
 
-def _write_meta(project, staging, files):
+def _write_meta(project, staging, files, data_dir=None):
     """Read the plan tree (with its nodes' goal data), the hitl file and the citation
     grounding into the staged bundle, placed in its sources (_write_plan, _write_grounding).
     -> the manifest fields that count them."""
     out = {}
     for write in (_write_plan, _write_grounding):
-        fields, said = write(project, staging, files)
+        fields, said = write(project, staging, files, data_dir)
         for line in said:
             say(line)
         out.update(fields)
     return out
 
 
-def _write_plan(project, staging, files):
+def _write_plan(project, staging, files, data_dir=None):
     """Read the plan tree (with its nodes' goal data) and the hitl file into the staged
     bundle, placed in its sources. -> (the manifest fields that count them, the lines to say)."""
     said = []
@@ -958,14 +958,17 @@ def _write_plan(project, staging, files):
             items = hitl.load(project["hitl"])
         except hitl.HitlError as error:
             raise PublishError("hitl file {}: {}".format(project["hitl"], error))
-        for warning in hitl.resolve(items, read_source):
+        places = hitl.Places(data_dir, project["id"]) if data_dir else None
+        for warning in hitl.resolve(items, read_source, places):
             said.append("warning: hitl " + warning)
+        if places:
+            places.save()
     for name, data in (("plan.json", plan), ("hitl.json", items)):
         util.write_json(os.path.join(staging, name), data)
     return {"plan": {"nodes": len(plan["nodes"])}, "hitl": {"items": len(items["items"])}}, said
 
 
-def _write_grounding(project, staging, files):
+def _write_grounding(project, staging, files, data_dir=None):
     """Citation verdicts from <project root>/cited_papers/grounding.json (grounding.py), placed
     in the staged bundle's sources and its citemarks.json. -> (the manifest field, the lines to say)."""
     said = []
@@ -1033,7 +1036,7 @@ def _write_sources(staging, latex_root, tracked, read_root, originals):
     return files
 
 
-def build_bundle(project, out_base, do_build=True, comments=None, level="normal"):
+def build_bundle(project, out_base, do_build=True, comments=None, level="normal", data_dir=None):
     """Write a new bundle directory under out_base; -> (directory, manifest).
     `comments`: (threads, blob) for the exact comment positions, or None."""
     latex_root = project["latex_root"]
@@ -1048,7 +1051,7 @@ def build_bundle(project, out_base, do_build=True, comments=None, level="normal"
             workers, beside the marks' reading, once the sources are written."""
             early["sync"] = submit(_synctex_index, sync, build_dir, os.path.join(staging, "synctex.json.gz")) if sync else None
             early["files"] = _write_sources(staging, latex_root, bool(info), read_root, originals)
-            early["plan"] = submit(_write_plan, project, staging, [f["path"] for f in early["files"]])
+            early["plan"] = submit(_write_plan, project, staging, [f["path"] for f in early["files"]], data_dir)
 
         build_info = None
         if do_build and project.get("build"):
@@ -1162,7 +1165,7 @@ def refresh_bundle(project, data_dir):
         shutil.copytree(old_dir, staging, copy_function=link, dirs_exist_ok=True)
         manifest = dict(old, bundle_id=bundle_id, created=util.now(), refreshed_from=old["bundle_id"])
         # write_json replaces the linked files; the old bundle keeps its own
-        manifest.update(_write_meta(project, staging, [f["path"] for f in old["source"]["files"]]))
+        manifest.update(_write_meta(project, staging, [f["path"] for f in old["source"]["files"]], data_dir))
         util.write_json(os.path.join(staging, "manifest.json"), manifest)
     return os.path.join(base, bundle_id), manifest
 
@@ -1288,7 +1291,7 @@ def _publish(project, data_dir, do_build, to, remote_command, level="normal"):
     if to:
         host, _, remote_data = to.rpartition(":")
         stage = os.path.join(data_dir, "outgoing", util.safe_name(project_id))
-        directory, manifest = build_bundle(project, stage, do_build, _comments(data_dir, project_id), level)
+        directory, manifest = build_bundle(project, stage, do_build, _comments(data_dir, project_id), level, data_dir)
         target = "{}/bundles/{}/{}/".format(remote_data.rstrip("/"), util.safe_name(project_id), manifest["bundle_id"])
         dest = (host + ":" if host else "") + target
         shell = (["ssh", host] if host else ["sh", "-c"])
@@ -1304,6 +1307,6 @@ def _publish(project, data_dir, do_build, to, remote_command, level="normal"):
         return directory, manifest
 
     directory, manifest = build_bundle(project, bundles_dir(data_dir, project_id), do_build,
-                                       _comments(data_dir, project_id), level)
+                                       _comments(data_dir, project_id), level, data_dir)
     activate(data_dir, project_id, manifest["bundle_id"], source_repo=source_repo)
     return directory, manifest
