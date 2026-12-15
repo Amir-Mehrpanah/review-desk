@@ -333,7 +333,7 @@ def resolve(data, read_source, places=None):
     [its line, its line + (last - first of the stated lines)] (without stated lines, the
     anchor's own lines), `how` to "anchor" and `anchor_status` to "found". With `places`, the
     place is found by that search once and then followed through the edit journal (Places), so a
-    rewritten sentence keeps its place; its lines are those of the followed range, `anchor_status`
+    rewritten sentence keeps its place; its first line is that of the followed range and its span at least the stated one, `anchor_status`
     "found". Otherwise the anchor is lost: `how` is "lost", `anchor_status` says why
     ("no file", "not found", "ambiguous", "deleted", "no recorded edits"), the stated lines move
     to `stated_lines` (information only) and `lines` is None, so the place is not placed at all.
@@ -352,8 +352,11 @@ def resolve(data, read_source, places=None):
                     first = anchor_mod._line_of(starts, found[0])
                     last = anchor_mod._line_of(starts, max(found[1] - 1, found[0]))
                     place["anchor_status"] = "found"
-                    if place["lines"] and place["lines"][0] != first:
-                        place["moved_from"] = place["lines"]
+                    if place["lines"]:
+                        # the stated span stays: the followed range may be only part of it
+                        last = max(last, first + place["lines"][1] - place["lines"][0])
+                        if place["lines"][0] != first:
+                            place["moved_from"] = place["lines"]
                     place["lines"] = [first, last]
                     place["how"] = "anchor"
                     continue
