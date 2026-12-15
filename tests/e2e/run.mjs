@@ -2729,10 +2729,12 @@ section('edit', 'edit and save, changes on disk, 409 refusals; the top bar and s
   // -- top bar: one thin row; the gear opens the settings panel (build facts, theme, model, marks, account) --
   {
     const bar = await page.evaluate(() => { const top = document.getElementById('top'), r = top.getBoundingClientRect();
-      return { h: r.height, toggles: top.querySelectorAll('.pane-toggle').length, rows: document.querySelectorAll('body > #layoutbar').length,
+      return { y: r.y, below: [...document.body.children].filter((e) => e.compareDocumentPosition(top) & 2 && getComputedStyle(e).position === 'static' && e.getBoundingClientRect().height > 0)[0].getBoundingClientRect().y, h: r.height, toggles: top.querySelectorAll('.pane-toggle').length, rows: document.querySelectorAll('body > #layoutbar').length,
                info: !!document.getElementById('bundle-tip') || !!document.querySelector('.info-btn') }; });
     check('top bar: one thin row holding the pane toggles and the gear; no separate layout row, no (i) icon',
       bar.h <= 36 && bar.toggles === 5 && bar.rows === 0 && !bar.info, JSON.stringify(bar));
+    check('top bar: its background starts above the viewport top (covers a skipped device pixel row) and what follows it starts at 30',
+      bar.y <= -1 && Math.abs(bar.below - (bar.y + bar.h)) < 0.5 && Math.abs(bar.below - 30) < 1.5, JSON.stringify(bar));
     const panel = () => page.evaluate(() => { const p = document.getElementById('settings');
       return { open: p.matches(':popover-open'), expanded: document.getElementById('settings-btn').getAttribute('aria-expanded'),
                inside: p.contains(document.activeElement), gear: document.activeElement === document.getElementById('settings-btn'),
