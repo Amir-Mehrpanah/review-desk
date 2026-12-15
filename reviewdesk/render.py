@@ -137,6 +137,19 @@ def request_label(request):
     return "queued — waiting for Claude"
 
 
+def comment_chip(threads):
+    """The count of the open `threads`: blue while Claude works on a request in one of them
+    (their "request" state), else yellow (open, or Claude replied and it waits for the reviewer)."""
+    mine = [t for t in threads if t["status"] == "open"]
+    if not mine:
+        return ""
+    states = [(t.get("request") or {}).get("state") for t in mine]
+    working, queued = "working" in states, "queued" in states
+    return '<span{}>{}</span>'.format(
+        attrs(class_="chip note" + (" working" if working else ""),
+              title="Claude is working" if working else "Claude is queued" if queued else "Open comments"), len(mine))
+
+
 def badge():
     return '<span class="claude-badge" title="Chat with Claude" role="img" aria-label="Chat with Claude">{}</span>'.format(SPARKLES)
 
@@ -216,10 +229,7 @@ def comment_row(t, ctx, selected):
         attrs(class_=cls, data_id=t["id"]), draft_icon() if draft else "", badge() if t.get("claude_chat") else "",
         esc(anchor_label(t["anchor"], ctx))),
         '<span class="row-title clamp">{}</span><span class="row-note">{}</span></span>'.format(esc(brief(first["text"])), esc(note))]
-    r = t.get("request")
-    if r:
-        out.append('<span{}>{}</span>'.format(attrs(class_="chip request " + r["state"], title=request_label(r)),
-                                              "Claude working" if r["state"] == "working" else "@claude queued"))
+    out.append(comment_chip([t]))
     if t["status"] == "resolved":
         out.append('<span class="chip ok">resolved</span>')
     if (t.get("at") or {}).get("status") == "unplaced":
