@@ -1155,19 +1155,22 @@ section('marks', 'comment highlights, resolved glyphs and PDF pins, their popove
     return { color: getComputedStyle(ic).color, glow: ic.classList.contains('active') && getComputedStyle(ic).filter !== 'none', row: !!row, selected: !!row && row.classList.contains('selected'),
              visible: !!r && r.top >= l.top - 1 && r.bottom <= l.bottom + 1 };
   }, [iconSel, rsel]);
+  const whiteNow = await tokenColor('--cmt-resolved-active');
   const greyNow = await tokenColor('--dot-resolved');
-  check('a selected resolved comment: its glyph stays grey (its state) and glows (.active), its comments-list row is highlighted and in view',
-    rlook.color === greyNow && rlook.glow && rlook.row && rlook.selected && rlook.visible, JSON.stringify([rlook, greyNow]));
+  const unselColor = await page.evaluate((sel) => { const ic = document.querySelector(sel), had = ic.classList.contains('active'); ic.classList.remove('active'); const c = getComputedStyle(ic).color; if (had) ic.classList.add('active'); return c; }, iconSel);
+  check('a selected resolved comment: its glyph is white (grey when not selected) and glows (.active), its comments-list row is highlighted and in view',
+    rlook.color === whiteNow && whiteNow !== greyNow && unselColor === greyNow && rlook.glow && rlook.row && rlook.selected && rlook.visible, JSON.stringify([rlook, whiteNow, greyNow, unselColor]));
   // the PDF shows a source comment too: a pin after its first typeset line, grey once resolved
   const pdfPin = await page.evaluate((id) => {
     const { S } = window.reviewDesk, t = S.threads.find((x) => x.id === id), el = document.querySelector(`.pin[data-thread="${id}"]`);
     const r = t && S.sync.forward(t.anchor.file, t.at.line).find((q) => q.w > 0);
     const page = el && Number(el.closest('.page').dataset.pageNumber);
-    if (el) el.classList.remove('active');   // the selected thread's pin is drawn in the accent
-    return el && r && { page, want: r.page, resolved: el.classList.contains('resolved'), color: getComputedStyle(el).color };
+    const act = el && el.classList.contains('active'), selColor = act && getComputedStyle(el).color;
+    if (el) el.classList.remove('active');   // the selected thread's pin is drawn white once resolved
+    return el && r && { page, want: r.page, resolved: el.classList.contains('resolved'), color: getComputedStyle(el).color, act, selColor };
   }, mine.id);
   check('a resolved source comment has a grey pin in the PDF, on the page of its line',
-    !!pdfPin && pdfPin.page === pdfPin.want && pdfPin.resolved && pdfPin.color === greyWant, JSON.stringify([pdfPin, greyWant]));
+    !!pdfPin && pdfPin.page === pdfPin.want && pdfPin.resolved && pdfPin.color === greyWant && (!pdfPin.act || pdfPin.selColor === whiteNow), JSON.stringify([pdfPin, greyWant]));
   // ... and on that line: the pin's middle within the line's first SyncTeX box (top to bottom), just after its end
   const pinOnLine = (id) => page.evaluate((id) => {
     const { S, pdf } = window.reviewDesk, t = S.threads.find((x) => x.id === id), el = document.querySelector(`.pin[data-thread="${id}"]`);
