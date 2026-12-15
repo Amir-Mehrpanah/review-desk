@@ -898,6 +898,17 @@ section('requests', 'a source comment with @claude: its request chip queued, cla
     mine && `${mine.anchor.file}:${mine.anchor.line} "${mine.anchor.quote.slice(0, 40)}..."`);
 
   // -- request state: queued, then claimed from the CLI (the page polls), then answered --
+  // a comment's one colour rule: yellow, blue only while Claude works on it (app.css --cmt, --cmt-working)
+  const cmtColours = (id) => page.evaluate((id) => {
+    const rgb = (css) => { const e = document.createElement('i'); e.style.color = css; document.body.append(e); const c = getComputedStyle(e).color; e.remove(); return c; };
+    const mark = document.querySelector(`.CodeMirror .rd-cmt[data-thread="${id}"]`), chip = document.querySelector(`.thread-row[data-id="${id}"] .chip.note`);
+    const line = mark && getComputedStyle(mark).boxShadow.match(/rgba?\([^)]*\)/);
+    return { line: line && line[0], chip: chip && getComputedStyle(chip).color, active: !!mark && mark.classList.contains('active'),
+             yellow: [rgb('var(--cmt)'), rgb('var(--cmt-fg)')], blue: [rgb('var(--cmt-working)'), rgb('var(--cmt-working-fg)')] };
+  }, id);
+  const queuedCol = await cmtColours(mine.id);
+  check('comment colour: a new comment (request only queued) is yellow in the editor underline and the list chip, also when selected',
+    queuedCol.line === queuedCol.yellow[0] && queuedCol.chip === queuedCol.yellow[1], JSON.stringify(queuedCol));
   await page.waitForSelector('#detail .request-chip.queued', { timeout: 5000 }).catch(() => {});
   check('request chip: a new @claude comment shows "queued — waiting for Claude" in the thread',
     (await page.textContent('#detail .request-chip.queued').catch(() => '')).includes('queued — waiting for Claude'));
@@ -907,6 +918,10 @@ section('requests', 'a source comment with @claude: its request chip queued, cla
     (await page.textContent('#detail .request-chip.working').catch(() => '')).includes('Claude is working…') &&
     (await page.textContent('#detail .request-chip.working')).includes('reading the plan') &&
     (await page.locator('#detail .request-chip.working .spinner').count()) === 1);
+  await page.waitForFunction((id) => document.querySelector(`.CodeMirror .rd-cmt.working[data-thread="${id}"]`), mine.id, { timeout: 15000 }).catch(() => {});
+  const workingCol = await cmtColours(mine.id);
+  check('comment colour: while Claude works on the thread, the editor underline (selected or not) and the list chip are blue',
+    workingCol.line === workingCol.blue[0] && workingCol.chip === workingCol.blue[1], JSON.stringify(workingCol));
   // the session's latest step (what the agent records as it streams, store.step) shows under the line,
   // with its age ticking, and a later step replaces it without reload
   const step = (text) => stepOf(mine.id, text);

@@ -1,5 +1,5 @@
 // Comment marks in the editor: the text an open source comment is anchored to gets a
-// light blue background (CodeMirror markText); a resolved one gets no highlight but a
+// yellow background (CodeMirror markText); a resolved one gets no highlight but a
 // small grey comment glyph (the selection-comment icon, selcomment.js) at the end of its
 // text (a bookmark); one's own draft (a comment not yet posted) the same glyph as an
 // outline only, at the same place. Holding the pointer on either for DELAY ms shows the thread's first
@@ -17,6 +17,9 @@ const DELAY = 2000;    // ms of hover before the popover shows (as citehover.js,
 
 // Resolved threads keep their grey glyph whatever the comments tab's "open only" filter.
 // app: {cm, S, open(id), pdf, delay}: delay, when given, replaces DELAY (the browser tests)
+// blue only while Claude works on the thread (its request state, as render.comment_chip), yellow otherwise
+export const isWorking = (t) => !!(t.request && t.request.state === 'working');
+
 export class CommentMarks {
   constructor(app) {
     this.app = app;
@@ -75,19 +78,19 @@ export class CommentMarks {
       const r = this.range(t);
       if (!r) continue;
       if (t.status === 'resolved' || t.status === 'draft') {
-        const draft = t.status === 'draft', label = draft ? 'Draft comment' : 'Resolved comment';
-        const icon = h('span', { class: 'rd-cmt-icon' + (draft ? ' draft' : '') + (t.id === this.active ? ' active' : ''), role: 'img', 'aria-label': label,
+        const draft = t.status === 'draft', working = isWorking(t), label = draft ? 'Draft comment' : 'Resolved comment';
+        const icon = h('span', { class: 'rd-cmt-icon' + (draft ? ' draft' : '') + (working ? ' working' : '') + (t.id === this.active ? ' active' : ''), role: 'img', 'aria-label': label,
           title: draft ? label : null, dataset: { thread: t.id } });
         icon.innerHTML = draft ? ICON_OUTLINE : ICON;
         this.marks.push(cm.setBookmark(r.to, { widget: icon, insertLeft: true }));
       } else {
-        this.marks.push(cm.markText(r.from, r.to, { className: 'rd-cmt' + (t.id === this.active ? ' active' : ''),
+        this.marks.push(cm.markText(r.from, r.to, { className: 'rd-cmt' + (isWorking(t) ? ' working' : '') + (t.id === this.active ? ' active' : ''),
           attributes: { 'data-thread': t.id } }));
       }
     }
   }
 
-  // the selected comment (as its PDF pin, main.js updatePins): its highlight in the accent
+  // the selected comment (as its PDF pin, main.js updatePins): its highlight, in the hue of its state (app.css .rd-cmt)
   // blue until a click elsewhere idles it; redrawn only when the selected one changes
   select(id) {
     if (id === this.active) return;

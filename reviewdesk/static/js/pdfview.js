@@ -219,7 +219,7 @@ export class PdfView {
       if (!page) continue;
       const el = document.createElement('button');
       el.type = 'button';
-      el.className = 'pin' + (pin.resolved ? ' resolved' : '') + (pin.draft ? ' draft' : '') + (pin.active ? ' active' : '') + (pin.line ? ' on-line' : '');
+      el.className = 'pin' + (pin.resolved ? ' resolved' : '') + (pin.draft ? ' draft' : '') + (pin.working ? ' working' : '') + (pin.active ? ' active' : '') + (pin.line ? ' on-line' : '');
       el.style.left = (pin.x * this.scale) + 'px';
       el.style.top = (pin.y * this.scale) + 'px';
       el.dataset.label = pin.label || 'Comment';   // shown on a held hover or focus (commentmarks.js)

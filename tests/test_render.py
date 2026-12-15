@@ -90,6 +90,16 @@ class ListTest(unittest.TestCase):
         self.assertIn('class="chip note"', busy)
         self.assertIn('title="Claude is queued"', busy)
 
+    def test_mark_data_carries_the_request_state_so_a_state_change_changes_the_marks_etag(self):
+        import json
+        plain, queued = thread("c-1", "a"), thread("c-1", "a", request={"state": "queued", "time": "2026-12-01T10:00:00Z"})
+        work = thread("c-1", "a", request={"state": "working", "time": "2026-12-01T10:00:00Z", "note": "x"})
+        self.assertNotIn("request", render.mark_data(plain))
+        self.assertEqual(render.mark_data(queued)["request"], {"state": "queued"})
+        self.assertEqual(render.mark_data(work)["request"], {"state": "working"})
+        body = lambda t: json.dumps(render.mark_data(t), sort_keys=True)
+        self.assertEqual(len({body(plain), body(queued), body(work)}), 3)
+
     def test_the_count_chip_is_blue_while_claude_works_and_yellow_otherwise(self):
         work = thread("c-1", "a", request={"state": "working", "time": "2026-12-01T10:00:00Z"})
         done, other = thread("c-2", "b"), thread("c-3", "c", status="resolved")

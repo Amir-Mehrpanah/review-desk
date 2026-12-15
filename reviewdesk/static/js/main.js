@@ -15,7 +15,7 @@ import { StatusMarks } from './statusmarks.js';   // status marks
 import { statusMenu } from './statusmarks.js';   // status edit
 import { SelComment } from './selcomment.js';   // selection comment
 import { Grounding } from './grounding.js';   // grounding
-import { CommentMarks } from './commentmarks.js';   // comment highlights
+import { CommentMarks, isWorking } from './commentmarks.js';   // comment highlights
 import { findBar } from './findbar.js';   // editor search box
 
 const $ = (id) => document.getElementById(id);
@@ -608,7 +608,7 @@ async function save() {
   }
 }
 
-// the source comments of the open file: a light blue highlight on their text (commentmarks.js)
+// the source comments of the open file: a yellow highlight (blue while Claude works on it) on their text (commentmarks.js)
 function drawCommentMarks() {
   if (commentMarks) commentMarks.draw();
 }
@@ -990,7 +990,7 @@ function updatePins() {
     return { page: r.page, x: r.x + r.w + 4 + 14 * k, y: r.y + r.h / 2, line: true };   // on the line's middle (r.y is its top)
   };
   pdf.setPins(S.threads.filter(() => !S.commentsHidden).map((t) => [t, spot(t)]).filter(([, at]) => at).map(([t, at]) => ({
-    id: t.id, ...at, resolved: t.status === 'resolved', draft: t.status === 'draft',
+    id: t.id, ...at, resolved: t.status === 'resolved', draft: t.status === 'draft', working: isWorking(t),
     active: !S.pinIdle && S.selected && S.selected.kind === 'thread' && S.selected.id === t.id,
     label: t.status === 'draft' ? `Draft comment: ${t.brief}` : `${t.author}: ${t.brief}`,
   })));
