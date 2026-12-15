@@ -457,8 +457,8 @@ class Store:
         -> (at, rebased): anchor.relocate's, or ({"status": "removed", "reason"}, None) when all its
         text was deleted, or ({"status": "unplaced", "reason"}, None) when no recorded edits lead from
         its base to `text` (or it has no range): nothing is searched for, a warning is logged. A write the
-desk did not record is first journaled (Journal.reconcile), so the chain from the last recorded
-text holds."""
+        desk did not record is first journaled (Journal.reconcile), so the chain from the last recorded
+        text holds; `text` must be the file's text now (a stale one is refused by reconcile)."""
         src = thread["anchor"]
         if "start" not in src or not src.get("base"):
             mapped = None

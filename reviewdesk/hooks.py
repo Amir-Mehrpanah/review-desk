@@ -137,14 +137,25 @@ def post(data, env):
     text = before.decode("utf-8")
     log = journal.Journal(env["REVIEW_DESK_DATA"], util.safe_name(env["REVIEW_DESK_PROJECT"]))
     rel = os.path.relpath(full, os.path.realpath(env["REVIEW_DESK_ROOT"]))
-    log.reconcile(rel, text)                 # a write the desk did not see before this edit
+    def disk():                              # the file as it is now, never the stash
+        with open(full, "rb") as handle:
+            return handle.read().decode("utf-8")
     try:
         steps = edit_steps(tool, args, text)
         exact = steps[-1][1].encode("utf-8") == now
     except ValueError:
         exact = False
-    if not exact:                            # another writer got in between: journal the diff
-        log.reconcile(rel, now.decode("utf-8"), base=anchor.text_id(text))
+    if exact:
+        # the edit made `now` of the stash, so the stash is the text just before it: an unseen
+        # write before the stash is journaled first. reconcile refuses the stash when it is an
+        # earlier text of the chain (another session wrote since), never a backwards diff.
+        log.reconcile(rel, text)
+        last = [e["after"] for e in log.entries(rel)][-1:]
+        if last and last[0] != anchor.text_id(text):
+            exact = False                    # refused: the stash is stale
+    if not exact:                            # another writer got in between: journaled from the disk
+        log.put_blob(text)                   # the base of the diff, when the file has no entry yet
+        log.reconcile(rel, disk, base=anchor.text_id(text))
         raise ValueError("the file is not what the edit makes of the text before it; journaled as a diff")
     by = {"kind": "session", "thread": env.get("REVIEW_DESK_THREAD", "")}
     for ops, after in steps:

@@ -104,6 +104,14 @@ class Source:
             data = handle.read()
         return data, repo.blob_sha(data)
 
+    def reader(self, path):
+        """A function returning the file's text as it is on disk when called (None when absent),
+        for Journal.reconcile, which calls it under its lock."""
+        def read():
+            data, _ = self.read(path)
+            return None if data is None else data.decode("utf-8")
+        return read
+
     def sha(self, path):
         """-> the blob sha of the working-tree file (None when absent), read again only when its mtime or size changed."""
         full = self.path_of(path)
@@ -154,7 +162,7 @@ class Source:
         to `disk` or the steps do not apply to `base`."""
         if not self.journal:
             return {}
-        self.journal.reconcile(path, disk)
+        self.journal.reconcile(path, self.reader(path))
         chain = self.journal.chain(path, anchor.text_id(base), anchor.text_id(disk))
         if not chain:
             return {}
@@ -236,7 +244,7 @@ class Source:
         if self.journal:                         # an unseen write since `base` is journaled first
             if base is not None and repo.blob_sha(base.encode("utf-8")) == base_sha:
                 self.journal.put_blob(base)
-            self.journal.reconcile(path, current.decode("utf-8"), base=base_sha)
+            self.journal.reconcile(path, self.reader(path), base=base_sha)
         if brk:
             if base_sha != current_sha:
                 raise repo.Conflict("{} changed on disk since you opened it; nothing was written".format(path))
@@ -267,7 +275,7 @@ class Source:
             return dict(out, sha=current_sha, changed=False)
         self._write(full, data)
         if brk and self.journal:                 # edits unknown: journaled as the diff (kind external)
-            self.journal.reconcile(path, text, base=current_sha)
+            self.journal.reconcile(path, self.reader(path), base=current_sha)
         elif merged.get("ops") is not None:        # merged onto a changed disk: what was applied to it
             disk = current.decode("utf-8")
             self.record(path, [disk, text], [merged["ops"]], kind)
