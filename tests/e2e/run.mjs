@@ -1934,9 +1934,10 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
   s = await state();
   check('selecting a comment goes to its anchor in source and PDF', s.line === plan.clickLine && s.hl[0] === plan.clickPage, `${s.file}:${s.line}, p${s.pdfPage}`);
   check('comments tab lists the threads', (await page.locator('.thread-row').count()) >= 3, `${await page.locator('.thread-row').count()} rows`);
-  check('comments tab: an unanswered @claude thread carries the queued chip, an answered one none',
-    (await page.locator(`.thread-row[data-id="${mine.id}"] .chip.request`).count()) === 0 &&
-    (await page.locator('.thread-row .chip.request.queued').count()) >= 1);
+  check('comments tab: an unanswered @claude thread carries the queued chip, an answered one the open chip',
+    (await page.locator('.thread-row .chip.note[title="Claude is queued"]').count()) >= 1 &&
+    (await page.locator(`.thread-row[data-id="${mine.id}"] .chip.note[title="Open comments"]`).count()) === 1 &&
+    (await page.locator(`.thread-row[data-id="${mine.id}"] .chip.working`).count()) === 0);
 
   // -- reply drafts: a reply typed in thread A outlives opening thread B; sending it clears it --
   {
