@@ -918,7 +918,7 @@ section('requests', 'a source comment with @claude: its request chip queued, cla
     (await page.textContent('#detail .request-chip.working').catch(() => '')).includes('Claude is working…') &&
     (await page.textContent('#detail .request-chip.working')).includes('reading the plan') &&
     (await page.locator('#detail .request-chip.working .spinner').count()) === 1);
-  await page.waitForFunction((id) => document.querySelector(`.CodeMirror .rd-cmt.working[data-thread="${id}"]`), mine.id, { timeout: 15000 }).catch(() => {});
+  await page.waitForFunction((id) => document.querySelector(`.CodeMirror .rd-cmt.working[data-thread="${id}"]`) && document.querySelector(`.thread-row[data-id="${id}"] .chip.note.working`), mine.id, { timeout: 15000 }).catch(() => {});
   const workingCol = await cmtColours(mine.id);
   check('comment colour: while Claude works on the thread, the editor underline (selected or not) and the list chip are blue',
     workingCol.line === workingCol.blue[0] && workingCol.chip === workingCol.blue[1], JSON.stringify(workingCol));
@@ -1109,7 +1109,7 @@ section('marks', 'comment highlights, resolved glyphs and PDF pins, their popove
   await page.waitForFunction((id) => (window.reviewDesk.S.selected || {}).id === id, mine.id, { timeout: 3000 }).catch(() => {});
   check('comment marks: a click on the highlight opens the thread in the sidebar',
     await page.evaluate((id) => (window.reviewDesk.S.selected || {}).id === id && !!document.querySelector(`#detail .thread[data-thread="${id}"]`), mine.id));
-  // the selected comment's highlight turns the accent blue, as its PDF pin; a click elsewhere in the editor idles it
+  // the selected comment's highlight keeps its state's hue (yellow, blue while Claude works), stronger, as its PDF pin; a click elsewhere in the editor idles it
   const cmtOn = await page.$eval(cmtSel, (el) => el.classList.contains('active')).catch(() => null);
   await page.click('.CodeMirror-line >> nth=0', { position: { x: 2, y: 2 } });
   const cmtOff = await page.$eval(cmtSel, (el) => el.classList.contains('active')).catch(() => null);
@@ -1151,12 +1151,13 @@ section('marks', 'comment highlights, resolved glyphs and PDF pins, their popove
   const rlook = await page.evaluate(([sel, id]) => {
     const row = document.querySelector(`#comments-list .thread-row[data-id="${id}"]`), list = document.getElementById('comments-pane');
     const r = row && row.getBoundingClientRect(), l = list.getBoundingClientRect();
-    return { color: getComputedStyle(document.querySelector(sel)).color, row: !!row, selected: !!row && row.classList.contains('selected'),
+    const ic = document.querySelector(sel);
+    return { color: getComputedStyle(ic).color, glow: ic.classList.contains('active') && getComputedStyle(ic).filter !== 'none', row: !!row, selected: !!row && row.classList.contains('selected'),
              visible: !!r && r.top >= l.top - 1 && r.bottom <= l.bottom + 1 };
   }, [iconSel, rsel]);
-  const accentWant = await tokenColor('--accent');
-  check('a selected resolved comment: its glyph turns the accent blue, its comments-list row is highlighted and in view',
-    rlook.color === accentWant && rlook.row && rlook.selected && rlook.visible, JSON.stringify([rlook, accentWant]));
+  const greyNow = await tokenColor('--dot-resolved');
+  check('a selected resolved comment: its glyph stays grey (its state) and glows (.active), its comments-list row is highlighted and in view',
+    rlook.color === greyNow && rlook.glow && rlook.row && rlook.selected && rlook.visible, JSON.stringify([rlook, greyNow]));
   // the PDF shows a source comment too: a pin after its first typeset line, grey once resolved
   const pdfPin = await page.evaluate((id) => {
     const { S } = window.reviewDesk, t = S.threads.find((x) => x.id === id), el = document.querySelector(`.pin[data-thread="${id}"]`);
@@ -1332,9 +1333,9 @@ section('pdfcomments', 'comments from the PDF (Alt+click, a selection), Ctrl+whe
       const r = el && el.getBoundingClientRect(), icon = document.createElement('span');
       icon.className = 'rd-cmt-icon'; document.body.append(icon); const want = icon.getBoundingClientRect().width; icon.remove();
       return el && { glyph: !!g(el) && g(el) === g(document.querySelector('.sel-comment')), color: getComputedStyle(el).color,
-                     active: el.classList.contains('active'), size: [r.width, r.height], want }; }, wordPin);
-    check('its PDF pin is the comment glyph in the comment blue (the accent while selected), at the editor icon\'s size (13 px)',
-      !!pinLook && pinLook.glyph && pinLook.color === await tokenColor(pinLook.active ? '--accent' : '--dot') &&
+                     active: el.classList.contains('active'), glow: getComputedStyle(el).filter, size: [r.width, r.height], want }; }, wordPin);
+    check('its PDF pin is the comment glyph in the colour of its state (yellow; selected: the same, with a glow), at the editor icon\'s size (13 px)',
+      !!pinLook && pinLook.glyph && pinLook.color === await tokenColor('--cmt') && (!pinLook.active || /drop-shadow/.test(pinLook.glow)) &&
       pinLook.size[0] === 13 && pinLook.size[1] === 13 && pinLook.want === 13, JSON.stringify(pinLook));
     const pinAt = () => page.evaluate((sel) => {
       const { pdf } = window.reviewDesk, el = document.querySelector(sel), p = pdf.pins.find((x) => x.id === el.dataset.thread);

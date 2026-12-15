@@ -4,7 +4,7 @@
   --ok: #1d7a46; --ok-bg: #e2f4e9; --err: #b3261e; --claude-bg: #f5efe6;
   --accent-fg: #fff; --field: Field; --warn-line: #e6c98a; --row-line: #f0f0ec; --hover: #f3f3ef;
   --chip-bg: #ececE6; --soft-bg: #fafaf8; --text-2: #3a3a36;
-  --dot: #3d8fd6; --dot-resolved: #b9b9b2; --flash: #fff3b0;
+  --dot-resolved: #b9b9b2; --flash: #fff3b0;
   /* a comment's colours, one rule for every visual of it: yellow, blue only while Claude works on its thread */
   --cmt: #d99a00; --cmt-bg: #fff0b8; --cmt-bg-hover: #ffe27a; --cmt-fg: #7a4d00; --cmt-working: #1f5fa8; --cmt-working-bg: #d3e9fc; --cmt-working-bg-hover: #b5daf9; --cmt-working-fg: #1f5fa8;
   --pdf-canvas: #8f8f8a; --page-shadow: rgba(0,0,0,.35); --overlay: rgba(246,246,244,.96);
@@ -26,7 +26,7 @@
     --ok: #6fcf97; --ok-bg: #173022; --err: #ff8f86; --claude-bg: #2f2921;
     --accent-fg: #0e1a28; --field: #17181a; --warn-line: #6b5223; --row-line: #2a2b2f; --hover: #2a2b2f;
     --chip-bg: #303136; --soft-bg: #1b1c1f; --text-2: #cfcfc9;
-    --dot: #5fb0f2; --dot-resolved: #77776f; --flash: #4d4517;
+    --dot-resolved: #77776f; --flash: #4d4517;
   --cmt: #e9b65c; --cmt-bg: rgba(233,182,92,.26); --cmt-bg-hover: rgba(233,182,92,.45); --cmt-fg: #e9b65c; --cmt-working: #7db1f2; --cmt-working-bg: rgba(95,176,242,.24); --cmt-working-bg-hover: rgba(95,176,242,.4); --cmt-working-fg: #7db1f2;
     --pdf-canvas: #2b2c30; --page-shadow: rgba(0,0,0,.8); --overlay: rgba(22,23,25,.96);
     --cm-bg: #1f2023; --cm-text: #e6e6e1; --cm-gutter-bg: #1a1b1e; --cm-gutter-line: #33343a; --cm-linenumber: #8a8a84;
@@ -43,7 +43,7 @@
   --ok: #6fcf97; --ok-bg: #173022; --err: #ff8f86; --claude-bg: #2f2921;
   --accent-fg: #0e1a28; --field: #17181a; --warn-line: #6b5223; --row-line: #2a2b2f; --hover: #2a2b2f;
   --chip-bg: #303136; --soft-bg: #1b1c1f; --text-2: #cfcfc9;
-  --dot: #5fb0f2; --dot-resolved: #77776f; --flash: #4d4517;
+  --dot-resolved: #77776f; --flash: #4d4517;
   --cmt: #e9b65c; --cmt-bg: rgba(233,182,92,.26); --cmt-bg-hover: rgba(233,182,92,.45); --cmt-fg: #e9b65c; --cmt-working: #7db1f2; --cmt-working-bg: rgba(95,176,242,.24); --cmt-working-bg-hover: rgba(95,176,242,.4); --cmt-working-fg: #7db1f2;
   --pdf-canvas: #2b2c30; --page-shadow: rgba(0,0,0,.8); --overlay: rgba(22,23,25,.96);
   --cm-bg: #1f2023; --cm-text: #e6e6e1; --cm-gutter-bg: #1a1b1e; --cm-gutter-line: #33343a; --cm-linenumber: #8a8a84;
@@ -315,7 +315,7 @@ div.CodeMirror span.CodeMirror-nonmatchingbracket { color: var(--cm-nomatch); }
 /* hyperref links: hidelinks PDFs show no box of their own, so outline them on hover (one colour: the page is white) */
 #pdf .annotationLayer .linkAnnotation > a:hover { opacity: 1; background: rgba(31, 95, 168, .08); box-shadow: none; outline: 1px solid rgba(31, 95, 168, .6); }
 /* PDF comment pins: the comment glyph (selcomment.js) at the editor's size (.rd-cmt-icon), fixed on
-   screen whatever the zoom; blue, grey once resolved */
+   screen whatever the zoom; yellow (blue while Claude works on it), grey once resolved */
 .pin { position: absolute; z-index: 5; width: 13px; height: 13px; margin: -12px 0 0 -2px; padding: 0; border: 0; background: none;
        color: var(--cmt); cursor: pointer; line-height: 0; filter: drop-shadow(0 0 1px #fff) drop-shadow(0 1px 2px rgba(0,0,0,.45)); }
 .pin.on-line { margin: -6.5px 0 0 1px; }   /* a source comment: just after its text, centred on its typeset line (pdfview.js) */
@@ -396,7 +396,7 @@ ul.places { padding-left: 16px; }
 .msg-delete:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .msg-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0; font-size: 12px; }
 .msg-confirm button.danger { color: var(--err); border-color: var(--err); }
-/* drafts (main.js drafts): one's comment not posted yet: the comment glyph as an outline, blue */
+/* drafts (main.js drafts): one's comment not posted yet: the comment glyph as an outline, yellow */
 .rd-cmt-icon.draft { color: var(--cmt); }
 .rd-cmt-icon.working { color: var(--cmt-working); }
 .rd-cmt-icon.active { filter: drop-shadow(0 0 2px currentColor); }   /* the selected comment: its own hue, stronger, as .pin.active */
