@@ -11,8 +11,8 @@ pre   denies Write on an existing file inside latex_root, and a Bash command tha
 post  computes the exact operations of an Edit/MultiEdit on that text (old_string occurs
       once, or every occurrence with replace_all: offsets in the text before are defined),
       checks they give the file as it is now, and appends journal entries by kind "session".
-      When they do not (another writer got in between), nothing is recorded: the chain
-      breaks and comments there stay unplaced, never misplaced.
+      When they do not (another writer got in between), the change is journaled as the
+      character diff from the last journaled text, by kind "external" (Journal.reconcile).
 Only the standard library; works on the hook's JSON alone."""
 import json
 import os
@@ -135,11 +135,17 @@ def post(data, env):
     with open(full, "rb") as handle:
         now = handle.read()
     text = before.decode("utf-8")
-    steps = edit_steps(tool, args, text)
-    if steps[-1][1].encode("utf-8") != now:
-        raise ValueError("the file is not what the edit makes of the text before it")
     log = journal.Journal(env["REVIEW_DESK_DATA"], util.safe_name(env["REVIEW_DESK_PROJECT"]))
     rel = os.path.relpath(full, os.path.realpath(env["REVIEW_DESK_ROOT"]))
+    log.reconcile(rel, text)                 # a write the desk did not see before this edit
+    try:
+        steps = edit_steps(tool, args, text)
+        exact = steps[-1][1].encode("utf-8") == now
+    except ValueError:
+        exact = False
+    if not exact:                            # another writer got in between: journal the diff
+        log.reconcile(rel, now.decode("utf-8"), base=anchor.text_id(text))
+        raise ValueError("the file is not what the edit makes of the text before it; journaled as a diff")
     by = {"kind": "session", "thread": env.get("REVIEW_DESK_THREAD", "")}
     for ops, after in steps:
         a, b = anchor.text_id(text), anchor.text_id(after)

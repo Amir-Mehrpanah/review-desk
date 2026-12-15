@@ -446,21 +446,28 @@ class Store:
         except FileNotFoundError:
             return None
 
+    def journal(self):
+        """The project's edit journal (journal.py)."""
+        return journal_mod.Journal(self.data_dir, util.safe_name(self.project))
+
     def locate(self, thread, text):
         """Where a source comment is in `text`, the current text of its file, without storing
         anything. The anchor's range is carried from its base to `text` through the edit journal
         (journal.py): unchanged when the base is `text`, else mapped through the recorded edits.
         -> (at, rebased): anchor.relocate's, or ({"status": "removed", "reason"}, None) when all its
         text was deleted, or ({"status": "unplaced", "reason"}, None) when no recorded edits lead from
-        its base to `text` (or it has no range): nothing is searched for, a warning is logged."""
+        its base to `text` (or it has no range): nothing is searched for, a warning is logged. A write the
+desk did not record is first journaled (Journal.reconcile), so the chain from the last recorded
+text holds."""
         src = thread["anchor"]
         if "start" not in src or not src.get("base"):
             mapped = None
         elif src["base"] == anchor_mod.text_id(text):
             mapped = (int(src["start"]), int(src["end"]))
         else:
-            chain = journal_mod.Journal(self.data_dir, util.safe_name(self.project)).chain(
-                src["file"], src["base"], anchor_mod.text_id(text))
+            log_ = self.journal()
+            log_.reconcile(src["file"], text, base=src["base"])
+            chain = log_.chain(src["file"], src["base"], anchor_mod.text_id(text))
             mapped = None if chain is None else journal_mod.map_through(int(src["start"]), int(src["end"]), chain)
         if mapped is None:
             log.warning("comment %s on %s: no recorded edits lead from the version it was made on to the "
@@ -477,8 +484,9 @@ class Store:
         src = thread["anchor"]
         if "start" not in src or not src.get("base"):
             return False, []
-        chain = journal_mod.Journal(self.data_dir, util.safe_name(self.project)).chain(
-            src["file"], src["base"], anchor_mod.text_id(text))
+        log_ = self.journal()
+        log_.reconcile(src["file"], text, base=src["base"])
+        chain = log_.chain(src["file"], src["base"], anchor_mod.text_id(text))
         if chain is None:
             return False, []
         return journal_mod.session_rewrite(int(src["start"]), int(src["end"]), chain, thread["id"])

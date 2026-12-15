@@ -81,8 +81,7 @@ class CommentsTest(unittest.TestCase):
         self.assertEqual(self.store.queue(), [])     # its request left the queue
 
     def test_place_without_a_chain_is_unplaced_and_changes_nothing(self):
-        old = "a\nkeep \\cite{x} here\n"
-        self.store.put_blob(old)
+        old = "a\nkeep \\cite{x} here\n"    # its blob is not kept: an unseen write cannot be reconciled
         t = self.store.add_thread("Ann", anchor.make(old, "f.tex", 2, 2, "\\cite{x}", ch=5), "hi")
         new = "top\n" + old              # an edit the journal does not know
         with self.assertLogs("reviewdesk.store", "WARNING") as logs:

@@ -9,17 +9,26 @@ guessed: no chain, no placement.
 An entry: {file, before, after (git blob ids), ops, by, time}. `ops` is
 [[offset, deleted_len, inserted_text], ...]: offsets are character offsets in the `before`
 text, ascending and not overlapping; applying all of them gives the `after` text.
-`by` is {kind: "editor"|"session"|"desk", thread?: id}.
+`by` is {kind: "editor"|"session"|"desk"|"external", thread?: id}. "external": a write the desk did
+not see (another program, git, an editor break, a hook that could not record), found by
+`Journal.reconcile` when the file is read and journaled as the character diff from the last
+journaled text, so the chain never breaks. The texts of entries are kept as blobs
+(<dir>/blobs/<id>, the store's) so the next reconcile has its base.
 
 The journal is <data>/review/<project>/journal.jsonl, one JSON entry per line."""
 import collections
+import difflib
 import json
 import os
+import re
+import tempfile
 import time as time_mod
 
 from . import util
+from .repo import blob_sha
 
-KINDS = ("editor", "session", "desk")
+KINDS = ("editor", "session", "desk", "external")
+DIFF_LIMIT = 4_000_000      # largest len(old) * len(new) of a changed middle diffed by character
 DELETED = "deleted"
 
 
@@ -176,6 +185,52 @@ def transform(text, client_steps, disk_steps):
     return out, sorted(conflicts)
 
 
+def text_id(text):
+    return blob_sha(text.encode("utf-8"))
+
+
+def diff_ops(old, new):
+    """Deterministic exact ops (offsets in `old`) that turn `old` into `new`: the common prefix
+    and suffix are kept, the middle between them diffed by character (difflib, no junk); a middle
+    too large for that is diffed by line, each changed block of lines by character when small
+    enough, else replaced whole."""
+    if old == new:
+        return []
+    p, n = 0, min(len(old), len(new))
+    while p < n and old[p] == new[p]:
+        p += 1
+    s = 0
+    while s < n - p and old[len(old) - 1 - s] == new[len(new) - 1 - s]:
+        s += 1
+    a, b = old[p:len(old) - s], new[p:len(new) - s]
+    return [[p + o, d, t] for o, d, t in _middle_ops(a, b)]
+
+
+def _char_ops(a, b):
+    matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    return [[i1, i2 - i1, b[j1:j2]] for tag, i1, i2, j1, j2 in matcher.get_opcodes() if tag != "equal"]
+
+
+def _middle_ops(a, b):
+    if not a or not b or len(a) * len(b) <= DIFF_LIMIT:
+        return _char_ops(a, b) if a and b else [[0, len(a), b]]
+    la, lb = a.splitlines(keepends=True), b.splitlines(keepends=True)
+    starts = [0]
+    for line in la:
+        starts.append(starts[-1] + len(line))
+    out = []
+    matcher = difflib.SequenceMatcher(None, la, lb, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        x, y = "".join(la[i1:i2]), "".join(lb[j1:j2])
+        if x and y and len(x) * len(y) <= DIFF_LIMIT:
+            out += [[starts[i1] + o, d, t] for o, d, t in _char_ops(x, y)]
+        else:
+            out.append([starts[i1], len(x), y])
+    return out
+
+
 class Journal:
     """The journal of one project: `append(entry)` and `chain(file, a, b)`."""
 
@@ -199,11 +254,70 @@ class Journal:
         check_ops(len(text) if text is not None else float("inf"), entry["ops"])
         entry["ops"] = [list(op) for op in entry["ops"]]
         entry.setdefault("time", time_mod.strftime("%Y-%m-%dT%H:%M:%S%z"))
+        if text is not None:
+            self.put_blob(text)
+            after = apply_ops(text, entry["ops"])
+            if text_id(after) == entry["after"]:
+                self.put_blob(after)
         line = json.dumps(entry, ensure_ascii=False) + "\n"
         with util.file_lock(self.lock):
             with open(self.path, "a", encoding="utf-8") as handle:
                 handle.write(line)
         return entry
+
+    # ---- blobs: the store's (Store.put_blob / Store.blob), same layout -------------
+    def put_blob(self, text):
+        sha = text_id(text)
+        path = os.path.join(self.dir, "blobs", sha)
+        if not os.path.exists(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                handle.write(text)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, path)
+        return sha
+
+    def blob(self, sha):
+        if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+            return None
+        try:
+            with open(os.path.join(self.dir, "blobs", sha), encoding="utf-8", newline="") as handle:
+                return handle.read()
+        except FileNotFoundError:
+            return None
+
+    def reconcile(self, file, text, base=None):
+        """Journal a write the desk did not see: when `text` (the file's current text) is not the
+        last journaled `after` of `file` (or, with no entry for the file, not `base`, a blob id the
+        caller knows it was, e.g. a comment's base), append the exact character diff from that
+        text, kept as a blob, to `text` as one entry by kind "external". `text` is kept as a blob.
+        Idempotent and atomic under the journal lock. When the base text is not kept (a gap from
+        before blobs were kept) the gap stays: the entry appended has no ops and before == after ==
+        the id of `text`, so later writes are journaled from it. -> the entry appended, or None."""
+        now = text_id(text)
+        key = (self.path, file)
+        if _SEEN.get(key) == (now, _size(self.path)):
+            return None
+        self.put_blob(text)
+        with util.file_lock(self.lock):
+            last = None
+            for entry in self.entries(file):
+                last = entry["after"]
+            last = last or base
+            added = None
+            if last and last != now:
+                old = self.blob(last)
+                ok = old is not None and text_id(old) == last
+                # no base text: the gap stays, and an empty entry on `text` makes it the next base
+                added = {"file": file, "before": last if ok else now, "after": now,
+                         "ops": diff_ops(old, text) if ok else [],
+                         "by": {"kind": "external"}, "time": time_mod.strftime("%Y-%m-%dT%H:%M:%S%z")}
+                with open(self.path, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(added, ensure_ascii=False) + "\n")
+            if last:
+                _SEEN[key] = (now, _size(self.path))
+        return added
 
     def entries(self, file=None):
         """The journal's entries in order (those of `file` when given)."""
@@ -238,6 +352,16 @@ class Journal:
                     seen.add(entry["after"])
                     queue.append((entry["after"], path + [entry]))
         return None
+
+
+_SEEN = {}          # (journal path, file) -> (text id, journal size) last found reconciled
+
+
+def _size(path):
+    try:
+        return os.stat(path).st_size
+    except OSError:
+        return -1
 
 
 def map_through(start, end, chain):

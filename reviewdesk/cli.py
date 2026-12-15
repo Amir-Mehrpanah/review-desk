@@ -583,6 +583,7 @@ def cmd_edit(args):
         except ValueError as error:
             raise store.StoreError("edit: {}; nothing was written".format(error))
         changed = after != text
+        src.journal.reconcile(args.file, text)
         if changed:
             src._write(src.path_of(args.file), after.encode("utf-8"))
             src.journal.append({"file": args.file, "before": anchor_mod.text_id(text),

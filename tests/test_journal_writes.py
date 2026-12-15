@@ -82,7 +82,7 @@ class SourceWritesTest(SourceCase):
             self.assertEqual(self.read(), before)
         self.assertEqual(self.entries(), [])
 
-    def test_a_break_save_writes_the_text_records_nothing_and_unplaces_comments(self):
+    def test_a_break_save_records_the_diff_as_external_and_places_comments(self):
         from reviewdesk import store
         before = self.read()
         st = store.Store(self.data, "demo")
@@ -96,9 +96,11 @@ class SourceWritesTest(SourceCase):
                                                               "steps": [], "break": True})
         self.assertEqual(status, 200, out)
         self.assertEqual(self.read(), new)
-        self.assertEqual(self.entries(), [])
-        with self.assertLogs("reviewdesk.store", "WARNING"):
-            self.assertEqual(st.place(t, new)["status"], "unplaced")
+        got = self.entries()
+        self.assertEqual([(e["before"], e["after"], e["by"]) for e in got],
+                         [(blob(before), blob(new), {"kind": "external"})])
+        self.assertEqual(got[0]["ops"], [[0, 0, "% top\n"]])
+        self.assertEqual(st.place(t, new)["status"], "moved")
 
     def test_offsets_are_utf16_units(self):
         before = self.read()
@@ -124,10 +126,12 @@ class SourceWritesTest(SourceCase):
         self.assertIn("mine.", written)
         self.assertIn("on disk.", written)
         got = self.entries()
-        self.assertEqual(len(got), 1)
+        self.assertEqual(len(got), 2)               # the unseen disk write, then the save merged onto it
         self.assertEqual((got[0]["before"], got[0]["after"], got[0]["by"]["kind"]),
+                         (blob(base), blob(disk), "external"))
+        self.assertEqual((got[1]["before"], got[1]["after"], got[1]["by"]["kind"]),
                          (blob(disk), blob(written), "editor"))
-        self.assertEqual(journal.apply_ops(disk, got[0]["ops"]), written)
+        self.assertEqual(journal.apply_ops(disk, got[1]["ops"]), written)
 
     def test_discard_records_its_ops_as_the_desk(self):
         body = self.hunks()

@@ -154,6 +154,7 @@ class Source:
         to `disk` or the steps do not apply to `base`."""
         if not self.journal:
             return {}
+        self.journal.reconcile(path, disk)
         chain = self.journal.chain(path, anchor.text_id(base), anchor.text_id(disk))
         if not chain:
             return {}
@@ -222,8 +223,8 @@ class Source:
         they are recorded as they are, by `kind`, when the file on disk is that text, else the
         operations the merge applied to the disk's text are.
         `brk`: a journal break, for an editor whose edits of the disk's text are unknown: the text is
-        written as it is (the file on disk must still be `base_sha`, else Conflict) and NO operation is
-        recorded, so no chain leads to it and comments on older text are unplaced.
+        written as it is (the file on disk must still be `base_sha`, else Conflict) and recorded as the
+        character diff from the disk's text by kind "external" (Journal.reconcile).
         -> {"sha", "changed", "text": the text written, "conflicts": [{"start", "end"}],
             "editor": the merged text with the editor's own paragraphs where they conflict}"""
         full = self.path_of(path)
@@ -232,6 +233,10 @@ class Source:
             raise repo.Conflict("{} is not in the working tree any more; nothing was written".format(path))
         merged = {"written": text, "text": text, "conflicts": []}
         texts, orig_steps = None, steps
+        if self.journal:                         # an unseen write since `base` is journaled first
+            if base is not None and repo.blob_sha(base.encode("utf-8")) == base_sha:
+                self.journal.put_blob(base)
+            self.journal.reconcile(path, current.decode("utf-8"), base=base_sha)
         if brk:
             if base_sha != current_sha:
                 raise repo.Conflict("{} changed on disk since you opened it; nothing was written".format(path))
@@ -261,7 +266,9 @@ class Source:
         if data == current:
             return dict(out, sha=current_sha, changed=False)
         self._write(full, data)
-        if merged.get("ops") is not None:        # merged onto a changed disk: what was applied to it
+        if brk and self.journal:                 # edits unknown: journaled as the diff (kind external)
+            self.journal.reconcile(path, text, base=current_sha)
+        elif merged.get("ops") is not None:        # merged onto a changed disk: what was applied to it
             disk = current.decode("utf-8")
             self.record(path, [disk, text], [merged["ops"]], kind)
         elif texts:

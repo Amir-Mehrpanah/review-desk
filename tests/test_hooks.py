@@ -75,12 +75,15 @@ class HooksTest(unittest.TestCase):
         args = {"file_path": self.file, "edits": [{"old_string": "x", "new_string": "yy"},
                                                   {"old_string": "yy y", "new_string": "z"}]}
         entries = self.edit("MultiEdit", args, "z", "u2")
-        self.assertEqual([e["ops"] for e in entries[1:]], [[[0, 1, "yy"]], [[0, 4, "z"]]])
+        self.assertEqual(entries[1]["by"], {"kind": "external"})        # "c c" -> "x y", unseen
+        self.assertEqual([e["ops"] for e in entries[2:]], [[[0, 1, "yy"]], [[0, 4, "z"]]])
 
-    def test_mismatch_records_nothing(self):
+    def test_mismatch_records_the_diff_as_external(self):
         self.write("one two")
         args = {"file_path": self.file, "old_string": "two", "new_string": "2"}
-        self.assertEqual(self.edit("Edit", args, "other text"), [])
+        got = self.edit("Edit", args, "other text")
+        self.assertEqual([e["by"] for e in got], [{"kind": "external"}])
+        self.assertEqual(journal.apply_ops("one two", got[0]["ops"]), "other text")
 
 
 if __name__ == "__main__":
