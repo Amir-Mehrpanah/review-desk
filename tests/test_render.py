@@ -87,7 +87,21 @@ class ListTest(unittest.TestCase):
                                     ctx(poll=1000))[0]
         self.assertIn('hx-trigger="every 5000ms, desk-refresh"', idle)
         self.assertIn('hx-trigger="every 1000ms, desk-refresh"', busy)
-        self.assertIn('class="chip request queued"', busy)
+        self.assertIn('class="chip note"', busy)
+        self.assertIn('title="Claude is queued"', busy)
+
+    def test_the_count_chip_is_blue_while_claude_works_and_yellow_otherwise(self):
+        work = thread("c-1", "a", request={"state": "working", "time": "2026-12-01T10:00:00Z"})
+        done, other = thread("c-2", "b"), thread("c-3", "c", status="resolved")
+        self.assertEqual(render.comment_chip([other]), "")
+        self.assertEqual(render.comment_chip([done]), '<span class="chip note" title="Open comments">1</span>')
+        blue = render.comment_chip([done, work])
+        self.assertIn('class="chip note working"', blue)
+        self.assertIn('title="Claude is working"', blue)
+        self.assertIn(">2<", blue)
+        before = render.comments_list([work], ctx())[1]
+        self.assertNotEqual(before, render.comments_list([dict(work, request=None)], ctx())[1])
+        self.assertIn('class="chip note working"', render.comments_list([work], ctx())[0])
 
     def test_row_actions_resolve_and_delete_post_with_htmx_and_a_draft_has_delete_only(self):
         mine, theirs = thread("c-1", "mine"), thread("c-2", "theirs", author="Bob")

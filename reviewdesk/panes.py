@@ -45,9 +45,7 @@ def open_on(threads, **anchor):
     return [t for t in threads if t["status"] != "draft" and all(t["anchor"].get(k) == v for k, v in anchor.items())]
 
 
-def comment_chip(threads):
-    n = sum(1 for t in threads if t["status"] == "open")
-    return '<span class="chip note" title="Open comments">{}</span>'.format(n) if n else ""
+comment_chip = render.comment_chip
 
 
 def my_draft(threads, user, **anchor):
