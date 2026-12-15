@@ -472,6 +472,11 @@ class App:
             self.done_seen[project] = dict(files)
         return self.done_check(project, changed, why="file changed on disk") if changed else []
 
+    def done_run_end(self, project):
+        """A desk agent run ended (agent.ON_RUN_END): done_check of all the project's files,
+        as the run could have touched any, with no page open to poll /live."""
+        return self.done_check(project, why="changed by a desk agent run")
+
     def done_startup(self):
         """At start: done_check of every project (catches the changes made while the desk was down)."""
         for project in sorted((self.config.raw.get("projects") or {}) if self.config else {}):
@@ -2255,6 +2260,7 @@ def make_server(data_dir, port, quiet=False, secure_cookies=False, config=None, 
 def serve(data_dir, port, quiet=False, secure_cookies=False, config=None):
     server = make_server(data_dir, port, quiet=quiet, secure_cookies=secure_cookies, config=config, bundle_assets=True)
     server.RequestHandlerClass.app.builds.warm_all()   # the warm LuaLaTeX servers of the first builds
+    agent_mod.ON_RUN_END = server.RequestHandlerClass.app.done_run_end
     server.RequestHandlerClass.app.done_startup()   # done paragraphs changed while the desk was down: trial
     print("review desk on http://127.0.0.1:{}/  (data: {})".format(server.server_address[1], data_dir), flush=True)
     try:

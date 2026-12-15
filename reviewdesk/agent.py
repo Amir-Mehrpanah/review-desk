@@ -109,6 +109,7 @@ from . import anchor as anchor_mod
 from . import hooks, repo, source, store, util
 
 POLL = 5
+ON_RUN_END = None            # callable(project) the server sets: called when a session's run ended (done paragraphs check)
 AGENTS = {}               # project -> its Agent (start), for a reviewer's Stop (stop)
 MAX_SESSIONS = 4          # sessions at once, unless the config says max_sessions
 IDLE_MINUTES = 20         # no event for this long: the session is stopped, unless the config says idle_minutes
@@ -381,6 +382,11 @@ class Agent:
         finally:
             with self.lock:
                 self.running.pop(thread, None)
+            if ON_RUN_END:      # the session may have edited files with no page open: the one place a run's end is noticed
+                try:
+                    ON_RUN_END(self.project)
+                except Exception as error:
+                    print("agent ({}): run-end check: {}".format(self.project, error), file=sys.stderr, flush=True)
             self.wake.set()
 
     def dispatch(self):

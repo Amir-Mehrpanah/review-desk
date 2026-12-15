@@ -5,7 +5,7 @@ import os
 import unittest
 
 from reviewdesk import donetext, server
-from tests.test_donetext import CH, DoneTextTest
+from tests.test_donetext import CH, DoneTextFixture
 
 
 class StubConfig:
@@ -17,7 +17,7 @@ class StubConfig:
         return dict(self.entry)
 
 
-class WiringTest(DoneTextTest):
+class WiringTest(DoneTextFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
         os.makedirs(os.path.join(self.data, "review", "t"))
@@ -37,6 +37,12 @@ class WiringTest(DoneTextTest):
         with open(os.path.join(self.data, "review", "t", "done-trial.log")) as handle:
             self.assertIn("c-p1 done -> trial", handle.read())
 
+    def test_agent_run_end_checks_all_files(self):
+        self.app.done_startup()
+        self.write(CH.replace("Second paragraph.", "Second paragraph, by an agent."))
+        self.assertEqual(self.app.done_run_end("t"), ["c-p2"])
+        self.assertEqual(self.statuses()["c-p2"], "trial")
+
     def test_editor_save_keeps_done(self):
         self.app.done_startup()
         new = CH.replace("Second paragraph.", "Second paragraph, by the reviewer.")
@@ -51,8 +57,6 @@ class WiringTest(DoneTextTest):
         self.app.done_status_set("t", "c-p3", "trial")
         self.assertNotIn("c-p3", donetext.load(self.data, "t"))
 
-
-del DoneTextTest   # its tests run in test_donetext
 
 if __name__ == "__main__":
     unittest.main()

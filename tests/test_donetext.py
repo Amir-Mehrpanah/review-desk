@@ -28,7 +28,8 @@ def plan_file(node_id, parent, status, extra=()):
     return "\n".join(head)
 
 
-class DoneTextTest(unittest.TestCase):
+class DoneTextFixture:
+    """The shared setup: a tex dir with one chapter of marked paragraphs, a plan dir, a data dir."""
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.tex = os.path.join(self.tmp, "tex")
@@ -68,6 +69,8 @@ class DoneTextTest(unittest.TestCase):
     def check(self):
         return donetext.check(self.data, "t", self.plans, ["ch.tex"], self.read)
 
+
+class DoneTextTest(DoneTextFixture, unittest.TestCase):
     def test_done_node_without_fingerprint_gets_one_and_unchanged_stays_done(self):
         self.assertEqual(self.check(), [])
         store = donetext.load(self.data, "t")

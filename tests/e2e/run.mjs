@@ -2552,7 +2552,39 @@ section('status', 'status marks, exact label places, the status menu', async () 
     check('status edit: the plan pane\'s status icon opens the menu without selecting the row',
       fromPane && !(selected && selected.id === node && selected.kind === 'plan'), JSON.stringify(selected));
   }
-});
+  // -- a done node whose paragraph text changes outside a reviewer's editor save goes back to trial --
+  if (plan.paragraph) {
+    const P = plan.paragraph;
+    const srcPath = path.join(args.source, args.prefix, P.file);
+    const original = fs.readFileSync(srcPath, 'utf8');
+    const planFile = path.join(`${args.data}-plans`, args.project, P.node + '.md');
+    const onDisk = () => (fs.readFileSync(planFile, 'utf8').match(/^status: (\w+)/m) || [])[1];
+    const shown = (st) => page.waitForFunction(([id, x]) => window.reviewDesk.S.plan.nodes[id].status === x, [P.node, st], { timeout: 20000 }).then(() => true, () => false);
+    const polled = async () => { const n = await page.evaluate(() => window.reviewDesk.polls);
+      await page.waitForFunction((m) => window.reviewDesk.polls >= m + 2, n, { timeout: 20000 }); };
+    await page.click('.tabs button[data-tab=plan]');
+    await page.evaluate((f) => window.reviewDesk.openFile(f), P.file);
+    await page.waitForFunction((f) => window.reviewDesk.S.current === f, P.file);
+    await page.fill('#filter', '');
+    await page.click(`.plan-row[data-id="${P.node}"] button.status-edit`);
+    await page.click('.status-menu-item[data-status="done"]');
+    check('done paragraphs: the reviewer sets the node done in the desk', await shown('done') && onDisk() === 'done', onDisk());
+    // the reviewer's own save in the editor of its paragraph: it stays done
+    await page.evaluate(([l]) => { const { cm } = window.reviewDesk; document.getElementById('message').textContent = '';
+      cm.replaceRange(' (reviewer)', { line: l - 1, ch: cm.getLine(l - 1).length }); cm.focus(); }, [P.line]);
+    await page.keyboard.press('Control+s');
+    await page.waitForFunction(() => /Saved .* to the working tree/.test(document.getElementById('message').textContent));
+    await polled();
+    check('done paragraphs: a reviewer\'s editor save of the done node\'s paragraph keeps it done', await shown('done') && onDisk() === 'done', onDisk());
+    // an agent's change written straight to the file: trial at the next poll
+    const lines = fs.readFileSync(srcPath, 'utf8').split('\n');
+    lines[P.line - 1] += ' (by an agent)';
+    fs.writeFileSync(srcPath, lines.join('\n'));
+    await polled();
+    check('done paragraphs: a change to the done node\'s paragraph written on disk by anyone else sends it to trial at the next poll',
+      await shown('trial') && onDisk() === 'trial', onDisk());
+    fs.writeFileSync(srcPath, original);
+    await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, original, { timeout: 15000 }).catch(() => {});
 
 section('edit', 'edit and save, changes on disk, 409 refusals; the top bar and settings panel', async () => {
   await login();
@@ -3875,6 +3907,8 @@ section('markers', 'plan markers: unplanned paragraphs, Add, Remove and Create n
       fs.writeFileSync(srcPath, after);
       await page.waitForFunction((t) => window.reviewDesk.cm.getValue() === t, after, { timeout: 15000 }).catch(() => {});
     }
+  }
+});
   }
 });
 
