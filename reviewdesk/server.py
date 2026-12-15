@@ -22,6 +22,7 @@ from . import anchor, auth as auth_mod, bundle, compile as compile_mod, diff as 
 from . import config as config_mod, source as source_mod   # commit
 from . import journal as journal_mod
 from . import goaldata, statusedit   # status edit
+from . import donetext   # done paragraphs changed outside a desk save go back to trial
 from . import plantree, planmarks   # plan markers: paragraph changes and their one-click actions
 from . import plansync   # plan sync: the plan tree brought in line with the sources
 from . import grounding as grounding_mod   # live grounding
@@ -113,6 +114,8 @@ class App:
         self.labels_cache = {}
         self.check_lock = threading.Lock()       # the plan check of the files on disk (Handler.plan_check_out): per project, its key and result
         self.check_cache = {}
+        self.done_seen_lock = threading.Lock()   # done paragraphs (done_live): per project, the files' blob ids the last /live saw
+        self.done_seen = {}
 
     def parts(self, project, directory, manifest):
         """The live plan (App.plan) parsed, plan node id -> title, and the bundle's hitl file,
@@ -400,6 +403,110 @@ class App:
         """One save or commit at a time per project."""
         return util.file_lock(os.path.join(self.data_dir, "review", util.safe_name(project), ".commit.lock"))
 
+    # ---- done paragraphs (donetext.py): changed by anyone but the reviewer -> trial
+    def done_entry(self, project):
+        """-> (entry, plan_dir, latex_root) of a project with a plan dir, else None."""
+        try:
+            entry = self.config.project(project) if self.config else None
+        except config_mod.ConfigError:
+            return None
+        if not entry or not entry.get("plan_dir") or not os.path.isdir(entry["plan_dir"]) \
+                or not os.path.isdir(entry.get("latex_root") or ""):
+            return None
+        return entry, entry["plan_dir"], entry["latex_root"]
+
+    @staticmethod
+    def disk_text(root, name):
+        try:
+            with open(os.path.join(root, name), "rb") as handle:
+                return handle.read().decode("utf-8", errors="replace")
+        except OSError:
+            return None
+
+    @staticmethod
+    def plan_statuses(plan_dir):
+        return {i: n.get("status") or "" for i, n in plantree.load(plan_dir)["nodes"].items()}
+
+    def done_check(self, project, files=None, why="check"):
+        """donetext.check of the project's source files (`files`: those only, else all) on disk
+        now, under the project's lock (a desk save refreshes its fingerprints under it): a done
+        node whose text changed outside a desk save goes to trial; each flip is logged.
+        -> [ids set to trial]"""
+        got = self.done_entry(project)
+        if not got:
+            return []
+        entry, plan_dir, root = got
+        names = bundle.source_files(root, tracked_only=True) if files is None else list(files)
+        names = [n for n in names if n.endswith(".tex")]
+        if not names:
+            return []
+        try:
+            with self.lock(project):
+                flipped = donetext.check(self.data_dir, project, plan_dir, names,
+                                         lambda n: self.disk_text(root, n), main=entry.get("main"))
+        except (statusedit.StatusError, OSError, ValueError) as error:
+            sys.stderr.write("done check of {} failed: {}\n".format(project, error))
+            return []
+        for node_id in flipped:
+            self.done_log(project, node_id, why)
+        return flipped
+
+    def done_log(self, project, node_id, why):
+        """A flip done -> trial: a line on stderr and in <data>/review/<project>/done-trial.log."""
+        line = "{} {}: plan node {} done -> trial: its paragraph text changed outside a desk editor save ({})".format(
+            time.strftime("%Y-%m-%d %H:%M:%S"), project, node_id, why)
+        sys.stderr.write(line + "\n")
+        try:
+            with open(os.path.join(self.data_dir, "review", util.safe_name(project), "done-trial.log"), "a",
+                      encoding="utf-8") as handle:
+                handle.write(line + "\n")
+        except OSError:
+            pass
+
+    def done_live(self, project, files):
+        """From /live: `files` {path: blob id} of the project now. The files whose id changed
+        since the last /live (all at the first) are checked (done_check). -> [ids set to trial]"""
+        with self.done_seen_lock:
+            seen = self.done_seen.get(project)
+            changed = [p for p, sha in files.items() if seen is None or seen.get(p) != sha]
+            self.done_seen[project] = dict(files)
+        return self.done_check(project, changed, why="file changed on disk") if changed else []
+
+    def done_startup(self):
+        """At start: done_check of every project (catches the changes made while the desk was down)."""
+        for project in sorted((self.config.raw.get("projects") or {}) if self.config else {}):
+            self.done_check(project, why="changed while the desk was down")
+
+    def done_desk_save(self, project, path, old_text):
+        """After the reviewer's editor save of `path` (`old_text`: the file on disk before it),
+        under the project's lock: the done paragraphs it changed stay done (donetext.refresh_on_desk_save)."""
+        got = self.done_entry(project)
+        if not got or old_text is None:
+            return []
+        entry, plan_dir, root = got
+        new_text = self.disk_text(root, path)
+        if new_text is None or new_text == old_text:
+            return []
+        return donetext.refresh_on_desk_save(self.data_dir, project, path, old_text, new_text,
+                                             self.plan_statuses(plan_dir), main=path == entry.get("main"))
+
+    def done_status_set(self, project, node, status):
+        """The reviewer set `node` to `status` in the desk: done records its text now (a fresh
+        fingerprint), any other status drops it."""
+        got = self.done_entry(project)
+        if not got:
+            return
+        entry, plan_dir, root = got
+        if status != "done":
+            donetext.forget(self.data_dir, project, node)
+            return
+        names = [n for n in bundle.source_files(root, tracked_only=True) if n.endswith(".tex")]
+        texts = donetext.node_texts(names, lambda n: self.disk_text(root, n), main=entry.get("main"))
+        if node in texts:
+            donetext.record(self.data_dir, project, node, texts[node])
+        else:
+            donetext.forget(self.data_dir, project, node)
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -669,6 +776,7 @@ class Handler(BaseHTTPRequestHandler):
                 files = {f["path"]: source.sha(f["path"]) for f in manifest["source"]["files"]} if source else {}
                 # one digest of all ids (the plan-marks change test) and the ids of the files open in the editor (?open=a,b) only
                 digest = repo.blob_sha(json.dumps(files, sort_keys=True).encode())
+                self.app.done_live(project, files)   # a done paragraph changed on disk (agent, loop): trial
                 opened = {p for p in (query.get("open") or [""])[0].split(",") if p}
                 files = {p: files[p] for p in opened if p in files}
                 running = self.app.builds.status(project)   # build: what the page's build poll needs to see change
@@ -1376,9 +1484,13 @@ class Handler(BaseHTTPRequestHandler):
                                                    utf16=True))
             with self.app.lock(project):
                 steps = body.get("steps")
+                before = source.read(path)[0]   # the file on disk just before the save
+                before = before.decode("utf-8", errors="replace") if before is not None else None
                 saved = source.save(path, text, str(body.get("base_sha", "")), base,
                                     steps=steps if isinstance(steps, list) else None, kind="editor", utf16=True,
                                     brk=body.get("break") is True)
+                if saved.get("changed"):   # the reviewer's own save: its done paragraphs stay done
+                    self.app.done_desk_save(project, path, before)
             if saved.get("changed"):
                 self.app.plan_sync_soon(project)
             saved["repo"] = self.app.disk_status(project, manifest)
@@ -1504,6 +1616,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if kind == "plan":
                 changed = statusedit.set_plan_status(entry.get("plan_dir"), node, status)
+                self.app.done_status_set(project, node, status)   # done: its text now is the reviewer's
             else:
                 changed = goaldata.set_status(entry.get("plan_dir"), node, status)
         except (statusedit.StatusError, goaldata.GoalDataError) as error:
@@ -2142,6 +2255,7 @@ def make_server(data_dir, port, quiet=False, secure_cookies=False, config=None, 
 def serve(data_dir, port, quiet=False, secure_cookies=False, config=None):
     server = make_server(data_dir, port, quiet=quiet, secure_cookies=secure_cookies, config=config, bundle_assets=True)
     server.RequestHandlerClass.app.builds.warm_all()   # the warm LuaLaTeX servers of the first builds
+    server.RequestHandlerClass.app.done_startup()   # done paragraphs changed while the desk was down: trial
     print("review desk on http://127.0.0.1:{}/  (data: {})".format(server.server_address[1], data_dir), flush=True)
     try:
         server.serve_forever()
