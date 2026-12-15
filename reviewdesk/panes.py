@@ -243,7 +243,7 @@ def plan_list(p, ctx, q="", toggled=(), pick=None, oob_swap=False):
                         attrs(class_="row plan-row" + (" selected" if pick == ("plan", i) else ""),
                               style="padding-left:{}px".format(6 + depth * 14), data_id=i, title=i),
                         twist, icon, esc(n.get("title")), esc(note), place_chip(p, n), goal_chip(n),
-                        angles_chip(p.angles.get("plan:" + i)), comment_chip(open_on(on_node.get(i, []), type="plan"))))
+                        angles_chip(p.angles.get("plan:" + i)), comment_chip(open_on(on_node.get(i, []), type="plan"), ctx)))
         if closed:
             return
         for kid in kids:
@@ -576,7 +576,7 @@ def hitl_list(hitl, threads, ctx, q="", show_settled=False, pick=None, oob_swap=
                            attrs(class_="row hitl-row" + (" selected" if pick == ("hitl", item["id"]) else "") +
                                  (" settled" if settled(v) else ""), data_id=item["id"]),
                            "" if item.get("plain") else '<span class="num">{}</span>'.format(esc(item["id"])),
-                           esc(item.get("text")), esc(note), verdict_badge(v), comment_chip(on_item.get(item["id"], []))))
+                           esc(item.get("text")), esc(note), verdict_badge(v), comment_chip(on_item.get(item["id"], []), ctx)))
     if len(still) > HITL_SHOWN:
         out.append('<p class="muted pad">The first {} of {} open items; the rest follow as these are settled.</p>'.format(HITL_SHOWN, len(still)))
     done = len(matching) - len(still)

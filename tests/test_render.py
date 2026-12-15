@@ -17,7 +17,7 @@ def thread(tid, text, author="Ann Lee", status="open", anchor=None, **extra):
 
 def ctx(**kw):
     return render.Ctx("demo", kw.pop("user", "Ann Lee"), {"01-intro": "Intro"},
-                      [{"id": "h1", "text": "Keep the formula?", "plain": True}], "b1", None, kw.pop("poll", 4000))
+                      [{"id": "h1", "text": "Keep the formula?", "plain": True}], "b1", None, kw.pop("poll", 4000), kw.pop("reads", None))
 
 
 def threads_json(html):
@@ -87,8 +87,7 @@ class ListTest(unittest.TestCase):
                                     ctx(poll=1000))[0]
         self.assertIn('hx-trigger="every 5000ms, desk-refresh"', idle)
         self.assertIn('hx-trigger="every 1000ms, desk-refresh"', busy)
-        self.assertIn('class="chip note"', busy)
-        self.assertIn('title="Claude is queued"', busy)
+        self.assertNotIn('class="chip note', busy)   # queued, nothing unread: no chip
 
     def test_mark_data_carries_the_request_state_so_a_state_change_changes_the_marks_etag(self):
         import json
@@ -100,17 +99,35 @@ class ListTest(unittest.TestCase):
         body = lambda t: json.dumps(render.mark_data(t), sort_keys=True)
         self.assertEqual(len({body(plain), body(queued), body(work)}), 3)
 
-    def test_the_count_chip_is_blue_while_claude_works_and_yellow_otherwise(self):
+    def test_the_count_chip_counts_unread_replies_for_the_viewer(self):
+        def msg(i, author):
+            return {"id": i, "author": author, "time": "2026-12-01T10:00:00Z", "text": "x"}
+        t = thread("c-1", "a")
+        self.assertEqual(render.comment_chip([t], ctx()), "")   # a thread the viewer started, no replies
+        t["messages"] += [msg("m2", "Claude"), msg("m3", "Ann Lee"), msg("m4", "Bob")]
+        self.assertEqual(render.unread(t, "Ann Lee", {}), 2)   # own messages are not counted
+        self.assertEqual(render.comment_chip([t], ctx()), '<span class="chip note" title="2 unread replies">2</span>')
+        self.assertEqual(render.unread(t, "Ann Lee", {"c-1": "m2"}), 1)   # after the last one seen
+        self.assertEqual(render.unread(t, "Ann Lee", {"c-1": "m4"}), 0)
+        self.assertEqual(render.unread(t, "Cat", {}), 0)   # never opened and never wrote: no own message to count after
+        other = thread("c-2", "b")
+        other["messages"].append(msg("n2", "Claude"))
+        both = render.comment_chip([t, other, thread("c-3", "c", status="resolved")], ctx())
+        self.assertIn(">3<", both)   # summed over the open threads, not the resolved one
+        self.assertEqual(render.comment_chip([t], ctx(reads={"c-1": "m4"})), "")
+
+    def test_the_count_chip_is_blue_while_claude_works_with_an_ellipsis_for_no_unread(self):
         work = thread("c-1", "a", request={"state": "working", "time": "2026-12-01T10:00:00Z"})
-        done, other = thread("c-2", "b"), thread("c-3", "c", status="resolved")
-        self.assertEqual(render.comment_chip([other]), "")
-        self.assertEqual(render.comment_chip([done]), '<span class="chip note" title="Open comments">1</span>')
-        blue = render.comment_chip([done, work])
+        queued = thread("c-2", "b", request={"state": "queued", "time": "2026-12-01T10:00:00Z"})
+        self.assertEqual(render.comment_chip([queued], ctx()), "")
+        blue = render.comment_chip([work], ctx())
         self.assertIn('class="chip note working"', blue)
         self.assertIn('title="Claude is working"', blue)
-        self.assertIn(">2<", blue)
+        self.assertIn(">…<", blue)
+        work["messages"].append({"id": "m2", "author": "Claude", "time": "t", "text": "x"})
+        self.assertIn(">1<", render.comment_chip([work], ctx()))
         before = render.comments_list([work], ctx())[1]
-        self.assertNotEqual(before, render.comments_list([dict(work, request=None)], ctx())[1])
+        self.assertNotEqual(before, render.comments_list([work], ctx(reads={"c-1": "m2"}))[1])   # reading changes the ETag
         self.assertIn('class="chip note working"', render.comments_list([work], ctx())[0])
 
     def test_row_actions_resolve_and_delete_post_with_htmx_and_a_draft_has_delete_only(self):

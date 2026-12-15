@@ -1164,7 +1164,12 @@ class Handler(BaseHTTPRequestHandler):
         """What the fragments need besides the threads (render.Ctx)."""
         titles, items = self.app.labels(project, directory, manifest)
         return render.Ctx(project, user.name, titles, items, manifest["bundle_id"],
-                          self.app.store(project).default_model(user.name), poll)
+                          self.app.store(project).default_model(user.name), poll,
+                          viewstate.reads(self.app.data_dir, project, user.name))
+
+    def mark_read(self, project, ctx, threads):
+        """The viewer opened `threads`: record it (viewstate.mark_read) and show it in this request's chips."""
+        ctx.reads.update(viewstate.mark_read(self.app.data_dir, project, ctx.user, [t for t in threads if t]))
 
     def steps(self, project, thread):
         """A working request's last steps (store.activity), for its Details."""
@@ -1251,6 +1256,7 @@ class Handler(BaseHTTPRequestHandler):
                 text, etag = self.ui_hitl_list(data, ctx, params, pick)
                 return self.send_html(text, etag=etag)
             if len(rest) == 2 and rest[0] in ("plan", "hitl"):
+                self.mark_read(project, ctx, panes.open_on(data.threads, **({"type": "plan", "node": rest[1]} if rest[0] == "plan" else {"type": "hitl", "item": rest[1]})))
                 text, etag = self.ui_detail(data, ctx, (rest[0], rest[1]))
                 return self.send_html(text, etag=etag)
             if rest == ["plansync"]:
@@ -1282,6 +1288,7 @@ class Handler(BaseHTTPRequestHandler):
                     {"desk-comments-meta": {"etag": etag.strip('"'), "count": str(meta["count"])}})})
             if len(rest) == 2 and rest[0] == "thread":
                 thread = by_id.get(rest[1])
+                self.mark_read(project, ctx, [thread])
                 return self.send_html(render.thread_detail(thread, ctx, thread and self.steps(project, thread)))
             if len(rest) == 3 and rest[0] == "thread" and rest[2] == "view":
                 thread = by_id.get(rest[1])
@@ -1289,6 +1296,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_html("")
                 if thread is None:
                     return self.send_html(render.detail_oob(render.thread_detail(None, ctx)), extra={"HX-Reswap": "none"})   # (out of band: a retarget fails when the polling view is already gone)
+                self.mark_read(project, ctx, [thread])
                 text, etag = render.thread_view(thread, ctx, self.steps(project, thread), ident=params.get("ident") or "thread-view")
                 return self.send_html(text, etag=etag)
             raise HttpError(404, "not found")
@@ -1316,6 +1324,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if action == "reply":
                 st.reply(tid, user.name, params.get("text"))
+                self.mark_read(project, ctx, [st.thread(tid)])
                 answer.events["desk-reply-sent"] = {"thread": tid}
                 show = tid if not pick else None
             elif action == "status":

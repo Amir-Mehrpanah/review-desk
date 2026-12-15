@@ -907,8 +907,8 @@ section('requests', 'a source comment with @claude: its request chip queued, cla
              yellow: [rgb('var(--cmt)'), rgb('var(--cmt-fg)')], blue: [rgb('var(--cmt-working)'), rgb('var(--cmt-working-fg)')] };
   }, id);
   const queuedCol = await cmtColours(mine.id);
-  check('comment colour: a new comment (request only queued) is yellow in the editor underline and the list chip, also when selected',
-    queuedCol.line === queuedCol.yellow[0] && queuedCol.chip === queuedCol.yellow[1], JSON.stringify(queuedCol));
+  check('comment colour: a new comment (request only queued) is yellow in the editor underline, also when selected, and has no count chip (nothing unread)',
+    queuedCol.line === queuedCol.yellow[0] && queuedCol.chip === null, JSON.stringify(queuedCol));
   await page.waitForSelector('#detail .request-chip.queued', { timeout: 5000 }).catch(() => {});
   check('request chip: a new @claude comment shows "queued — waiting for Claude" in the thread',
     (await page.textContent('#detail .request-chip.queued').catch(() => '')).includes('queued — waiting for Claude'));
@@ -1952,10 +1952,31 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
   s = await state();
   check('selecting a comment goes to its anchor in source and PDF', s.line === plan.clickLine && s.hl[0] === plan.clickPage, `${s.file}:${s.line}, p${s.pdfPage}`);
   check('comments tab lists the threads', (await page.locator('.thread-row').count()) >= 3, `${await page.locator('.thread-row').count()} rows`);
-  check('comments tab: an unanswered @claude thread carries the queued chip, an answered one the open chip',
-    (await page.locator('.thread-row .chip.note[title="Claude is queued"]').count()) >= 1 &&
-    (await page.locator(`.thread-row[data-id="${mine.id}"] .chip.note[title="Open comments"]`).count()) === 1 &&
-    (await page.locator(`.thread-row[data-id="${mine.id}"] .chip.working`).count()) === 0);
+  check('comments tab: no unread replies and not working: a row has no count chip (a queued request alone shows none)',
+    (await page.locator(`.thread-row[data-id="${mine.id}"] .chip.note`).count()) === 0);
+  // -- the count chip is the viewer's unread replies, in every list --
+  {
+    const hitlThread = await page.evaluate(() => window.reviewDesk.S.threads.find((t) => t.status === 'open' && t.anchor.type === 'hitl'));
+    const other = hitlThread ? hitlThread.id : await page.evaluate((id) => window.reviewDesk.S.threads.find((t) => t.id !== id && t.status === 'open').id, mine.id);
+    const rowChip = (id) => page.locator(`.thread-row[data-id="${id}"] .chip.note`);
+    execFileSync(cli, ['--data', args.data, 'queue', 'answer', args.project, other, 'An unread answer from Claude.']);
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.waitForFunction((id) => (document.querySelector(`.thread-row[data-id="${id}"] .chip.note`) || {}).textContent === '1', other, { timeout: 15000 }).catch(() => {});
+    const unreadChip = [await rowChip(other).textContent().catch(() => null), await rowChip(other).getAttribute('title').catch(() => null)];
+    let itemChip = null;
+    if (hitlThread) {
+      const html = await page.evaluate(async (u) => (await fetch(u, { credentials: 'same-origin' })).text(), `/api/p/${args.project}/ui/hitl`);
+      const row = html.split('<div class="row').find((r) => r.includes(`data-id="${hitlThread.anchor.item}"`)) || '';
+      itemChip = (row.match(/<span class="chip note[^"]*" title="[^"]*">([^<]*)</) || [])[1];
+    }
+    check('count chip: Claude\'s reply makes the row chip show 1 unread reply, and the To decide item chip the same sum',
+      unreadChip[0] === '1' && unreadChip[1] === '1 unread reply' && (!hitlThread || itemChip === '1'), JSON.stringify({ unreadChip, itemChip, hitl: !!hitlThread }));
+    await page.click(`.thread-row[data-id="${other}"]`);
+    await page.waitForSelector(`#detail .thread[data-thread="${other}"]`, { timeout: 5000 }).catch(() => {});
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.waitForFunction((id) => !document.querySelector(`.thread-row[data-id="${id}"] .chip.note`), other, { timeout: 15000 }).catch(() => {});
+    check('count chip: opening the thread clears its unread count', (await rowChip(other).count()) === 0);
+  }
 
   // -- reply drafts: a reply typed in thread A outlives opening thread B; sending it clears it --
   {
@@ -2167,6 +2188,16 @@ section('threads', 'the comments tab, drafts, the list row actions, hitl item co
   await page.fill(`#detail .thread[data-thread="${replying}"] textarea`, '');
   await page.click(`#detail .thread[data-thread="${replying}"] button.quiet`);
   await page.waitForSelector(`#detail .thread.resolved[data-thread="${replying}"]`);
+  {
+    // the To decide item's chip is the sum of the viewer's unread replies over its open threads
+    const second = await page.$$eval('#detail .thread:not(.resolved)', (els) => els.map((e) => e.dataset.thread).filter(Boolean)[0]);
+    execFileSync(cli, ['--data', args.data, 'queue', 'answer', args.project, second, 'An answer on the item.']);
+    const html = await page.evaluate(async (u) => (await fetch(u, { credentials: 'same-origin' })).text(), `/api/p/${args.project}/ui/hitl`);
+    const row = html.split('<div class="row').find((r) => r.includes(`data-id="${plan.hitl}"`)) || '';
+    const chip = (row.match(/<span class="chip note[^"]*" title="([^"]*)">([^<]*)</) || []).slice(1);
+    check('count chip: the To decide item shows the sum of unread replies over its open threads (one Claude reply: 1)',
+      chip[0] === '1 unread reply' && chip[1] === '1', JSON.stringify(chip));
+  }
 
   // -- clicking a comment never changes the layout: a hidden pane stays hidden, a shown one goes to the comment --
   {

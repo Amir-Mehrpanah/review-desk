@@ -78,3 +78,16 @@ class ViewStateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReadsTest(unittest.TestCase):
+    def test_mark_read_keeps_the_last_message_per_thread_beside_the_other_state(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            viewstate.update(d, "p", "Ann", {"sideTab": "plan"})
+            t = {"id": "c-1", "messages": [{"id": "m1"}, {"id": "m2"}]}
+            viewstate.mark_read(d, "p", "Ann", [t])
+            self.assertEqual(viewstate.reads(d, "p", "Ann"), {"c-1": "m2"})
+            self.assertEqual(viewstate.reads(d, "p", "Bob"), {})
+            viewstate.update(d, "p", "Ann", {"sideTab": "x"})
+            self.assertEqual(viewstate.reads(d, "p", "Ann"), {"c-1": "m2"})

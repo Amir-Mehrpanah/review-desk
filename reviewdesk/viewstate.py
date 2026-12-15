@@ -152,3 +152,24 @@ def update(data_dir, project, user, posted):
             util.write_json(mine, new_mine)
         if any(k in posted for k in GLOBAL_KEYS):
             util.write_json(every, new_every)
+
+
+def reads(data_dir, project, user):
+    """thread id -> id of the last message the user saw (mark_read)."""
+    got = (util.read_json(_paths(data_dir, project, user)[0]) or {}).get("reads")
+    return got if isinstance(got, dict) else {}
+
+
+def mark_read(data_dir, project, user, threads):
+    """Record that the user saw `threads` up to their last message, in the project's viewer
+    state (key "reads", server side only: not in KEYS). -> the user's reads."""
+    mine = _paths(data_dir, project, user)[0]
+    seen = {t["id"]: t["messages"][-1]["id"] for t in threads if t.get("messages")}
+    with _LOCK:
+        state = util.read_json(mine) or {}
+        old = state.get("reads") if isinstance(state.get("reads"), dict) else {}
+        new = dict(old, **seen)
+        if new != old:
+            state["reads"] = new
+            util.write_json(mine, state)
+        return new

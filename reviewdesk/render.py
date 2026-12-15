@@ -102,7 +102,7 @@ class Ctx:
     node titles and hitl items (anchor labels), the bundle id, the reviewer's default
     model, and the poll interval in ms."""
 
-    def __init__(self, project, user, titles=None, hitl=None, bundle_id=None, default_model=None, poll=4000):
+    def __init__(self, project, user, titles=None, hitl=None, bundle_id=None, default_model=None, poll=4000, reads=None):
         self.project = project
         self.user = user
         self.titles = titles or {}
@@ -110,6 +110,7 @@ class Ctx:
         self.bundle_id = bundle_id
         self.default_model = default_model
         self.poll = poll
+        self.reads = reads or {}   # thread id -> id of the last message the viewer saw (viewstate.mark_read)
 
     def url(self, *parts):
         return "/api/p/{}/ui/{}".format(self.project, "/".join(parts))
@@ -137,17 +138,32 @@ def request_label(request):
     return "queued — waiting for Claude"
 
 
-def comment_chip(threads):
-    """The count of the open `threads`: blue while Claude works on a request in one of them
-    (their "request" state), else yellow (open, or Claude replied and it waits for the reviewer)."""
+def unread(thread, user, reads):
+    """The unread replies of `thread` for `user`: its messages not by the user after the one
+    the user last saw (`reads`: thread id -> message id), or after the user's own first
+    message when the thread was never opened."""
+    messages = thread["messages"]
+    ids = [m["id"] for m in messages]
+    seen = reads.get(thread["id"])
+    if seen in ids:
+        start = ids.index(seen) + 1
+    else:
+        start = next((i + 1 for i, m in enumerate(messages) if m["author"] == user), len(messages))
+    return sum(1 for m in messages[start:] if m["author"] != user)
+
+
+def comment_chip(threads, ctx):
+    """The unread replies over the open `threads` for the viewer (ctx.user), yellow; blue while
+    Claude works on a request in one of them, then "…" when none is unread; "" otherwise."""
     mine = [t for t in threads if t["status"] == "open"]
-    if not mine:
+    count = sum(unread(t, ctx.user, ctx.reads) for t in mine)
+    working = any((t.get("request") or {}).get("state") == "working" for t in mine)
+    if not count and not working:
         return ""
-    states = [(t.get("request") or {}).get("state") for t in mine]
-    working, queued = "working" in states, "queued" in states
     return '<span{}>{}</span>'.format(
         attrs(class_="chip note" + (" working" if working else ""),
-              title="Claude is working" if working else "Claude is queued" if queued else "Open comments"), len(mine))
+              title="Claude is working" if working else "{} unread repl{}".format(count, "y" if count == 1 else "ies")),
+        count or "…")
 
 
 def badge():
@@ -229,7 +245,7 @@ def comment_row(t, ctx, selected):
         attrs(class_=cls, data_id=t["id"]), draft_icon() if draft else "", badge() if t.get("claude_chat") else "",
         esc(anchor_label(t["anchor"], ctx))),
         '<span class="row-title clamp">{}</span><span class="row-note">{}</span></span>'.format(esc(brief(first["text"])), esc(note))]
-    out.append(comment_chip([t]))
+    out.append(comment_chip([t], ctx))
     if t["status"] == "resolved":
         out.append('<span class="chip ok">resolved</span>')
     if (t.get("at") or {}).get("status") == "unplaced":
