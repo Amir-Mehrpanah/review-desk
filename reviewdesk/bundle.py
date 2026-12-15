@@ -973,8 +973,11 @@ def _write_grounding(project, staging, files, data_dir=None):
     in the staged bundle's sources and its citemarks.json. -> (the manifest field, the lines to say)."""
     said = []
     read_source = util.Sources(os.path.join(staging, "source"), files).text
+    followed = grounding.Marks(data_dir, project["id"]) if data_dir else None
     cites = grounding.read(project, files, read_source, said.append,
-                           marks=citemarks.load(os.path.join(staging, "citemarks.json")))
+                           marks=citemarks.load(os.path.join(staging, "citemarks.json")), followed=followed)
+    if followed:
+        followed.save()
     util.write_json(os.path.join(staging, "grounding.json"), cites)
     return {"grounding": grounding.count(cites)}, said
 
@@ -1070,7 +1073,7 @@ def build_bundle(project, out_base, do_build=True, comments=None, level="normal"
         say("{} source files".format(len(files)))
         # the grounding, in a worker, placed in the sources and the citation marks
         util.write_json(os.path.join(staging, "citemarks.json"), build_info["marks"] if build_info else citemarks.empty())
-        meta_jobs = [early["plan"], submit(_write_grounding, project, staging, [f["path"] for f in files])]
+        meta_jobs = [early["plan"], submit(_write_grounding, project, staging, [f["path"] for f in files], data_dir)]
 
         # pdf
         shutil.copyfile(pdf, os.path.join(staging, "document.pdf"))

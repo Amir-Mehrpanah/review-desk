@@ -340,7 +340,9 @@ class App:
             read_source = util.Sources(os.path.join(directory, "source"), files).text
             try:
                 marks = citemarks_mod.load(os.path.join(directory, "citemarks.json"))
-                data = grounding_mod.place(path if st else None, entry, files, read_source, marks)
+                followed = grounding_mod.Marks(self.data_dir, project)   # anchors followed through the journal
+                data = grounding_mod.place(path if st else None, entry, files, read_source, marks, followed=followed)
+                followed.save()
             except grounding_mod.GroundingError:
                 # half written (the skill is saving it) or broken: keep what was shown, try again next time
                 if cached and cached[0].startswith(manifest["bundle_id"] + ":"):
@@ -373,9 +375,11 @@ class App:
         texts = {name: data_sha[0].decode("utf-8", errors="replace") for name, data_sha in disk.items()
                  if data_sha[0] is not None}
         cites = []
+        followed = grounding_mod.Marks(self.data_dir, project)   # anchors followed through the journal
         for c in data["citations"]:
-            e = grounding_mod.editor_place(c, texts.get(c["file"]), disk.get(c["file"], (None, None))[1])
+            e = grounding_mod.editor_place(c, texts.get(c["file"]), disk.get(c["file"], (None, None))[1], followed)
             cites.append(dict(c, editor=e, stale_reason=grounding_mod.pdf_reason(c, e)))
+        followed.save()
         out = dict(data, citations=cites)
         out["unchecked"] = dict(data.get("unchecked") or {"pdf": []}, editor=grounding_mod.unchecked_editor(
             out, {name: (texts[name], disk[name][1]) for name in texts if name.endswith(".tex")}))

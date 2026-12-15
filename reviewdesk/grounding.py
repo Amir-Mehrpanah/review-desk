@@ -59,6 +59,7 @@ import os
 import re
 
 from . import bib as bib_mod
+from . import follow
 from . import repo
 
 FILE = os.path.join("cited_papers", "grounding.json")
@@ -337,7 +338,47 @@ def _live_cites(text):
 TEXTS = {"build": "the build's source", "disk": "the file on disk"}
 
 
-def find_cite(record, text, against="build"):
+class Marks(follow.Followed):
+    """Where each record's anchor is, kept in <data>/review/<project>/grounding-marks.json
+    (follow.Followed): found by one search of the anchor (_pattern, as rule a reads it), then
+    followed through the edit journal, so a reworded sentence keeps its mark. Keyed by mark_key,
+    with "@disk" for the editor's side (the file on disk), which is followed on its own."""
+
+    NAME = "grounding-marks.json"
+
+    def place(self, record, name, text, against):
+        """follow() the record's anchor in `text` (the file `name`) -> (start, end), ("lost", why),
+        or None: no stored position (the first search did not find it once). The file on disk is
+        reconciled with the journal first (Journal.reconcile), so an unseen write is mapped too."""
+        key = mark_key(record) + ("@disk" if against == "disk" else "")
+        words = record.get("anchor") or ""
+        old = self.records.get(key)
+        if against == "disk":   # also keeps the text as a blob, the base of the next reconcile
+            same = old and old.get("anchor") == words and old.get("file") == name
+            self.journal.reconcile(name, text, base=old["base"] if same else None)
+        found = self.follow(key, name, words, text, lambda t: _cited_spans(record, t))
+        if found[0] == "lost" and key not in self.records:
+            return None
+        return found
+
+
+def _cited_spans(record, text):
+    """The first placement of a mark: the anchor's spans (_pattern), none unless it occurs exactly
+    once with exactly one live \\cite of the key starting inside (rule a); else rule b still applies."""
+    spans = [m.span() for m in _pattern(record.get("anchor") or "", False).finditer(text)]
+    if len(spans) != 1:
+        return spans
+    at, end = spans[0]
+    inside = [c for c in live_cites(text) if at <= c["start"] < end and record.get("key") in c["keys"]]
+    return spans if len(inside) == 1 else []
+
+
+def mark_key(record):
+    """A record's key in Marks: its id, else its citation key and claim."""
+    return str(record.get("id") or "{}#{}".format(record.get("key"), record.get("claim_sha256") or record.get("claim")))
+
+
+def find_cite(record, text, against="build", marks=None, name=None):
     """The exact \\cite of `record` in `text` (a file's text, or None), by these
     rules and nothing else (docs/grounding-format.md, Placement):
       a  the record's anchor occurs exactly once (verbatim, each \\cite in it read
@@ -349,6 +390,9 @@ def find_cite(record, text, against="build"):
       c  else no position.
     `against` ("build": the bundle's copy of the sources, or "disk": the file on
     disk) names the text in the rule c reasons.
+    With `marks` (a Marks; `name` the file's name among the sources) the anchor is searched only
+    until it has a stored position; after that rule a reads the anchor's followed range, and rule b
+    is not tried: a \\cite no longer in the range, or a range deleted, is rule c.
     -> {"rule", "line", "from", "ch", "cite": {nth, count, key_index, keys},
         "anchor_status", "stale", "stale_reason"}; rule c has line, from, ch and cite
         None."""
@@ -360,9 +404,14 @@ def find_cite(record, text, against="build"):
                 else "the file is not on disk"}
     cites = live_cites(text)
     words = record.get("anchor") or ""
-    hits = list(_pattern(words, False).finditer(text)) if words.strip() else []
+    stored = marks.place(record, name or record.get("file"), text, against) \
+        if marks is not None and words.strip() else None
+    if stored is not None:
+        hits = [] if stored[0] == "lost" else [stored]
+    else:
+        hits = [m.span() for m in _pattern(words, False).finditer(text)] if words.strip() else []
     if len(hits) == 1:
-        at, end = hits[0].span()
+        at, end = hits[0]
         inside = [c for c in cites if at <= c["start"] < end and key in c["keys"]]
         if len(inside) == 1:
             c = inside[0]
@@ -374,6 +423,11 @@ def find_cite(record, text, against="build"):
                     out.update(stale=True, stale_reason="claim changed since the check")
             return out
     status = "ambiguous" if len(hits) > 1 else "no cite in anchor" if hits else "not found"
+    if stored is not None:   # a followed position: never searched again
+        why = "the citation is no longer in its sentence" if hits else "the cited sentence was {}".format(
+            "deleted" if stored[1] == "deleted" else "changed by edits the desk did not record")
+        return {"rule": "c", "line": None, "from": None, "ch": None, "cite": None,
+                "anchor_status": status if hits else stored[1], "stale": True, "stale_reason": why}
     holding = [c for c in cites if key in c["keys"]]
     if len(holding) == 1:
         out = _placed("b", holding[0], key)
@@ -391,10 +445,10 @@ def _placed(rule, c, key):
                                            "key_index": c["keys"].index(key), "keys": c["keys"]}}
 
 
-def locate(record, text):
+def locate(record, text, marks=None, name=None):
     """Place one record in `text` (the file's text, or None) -> the fields to add:
     find_cite's, without `from` and `ch` and with `cite` only when placed."""
-    out = find_cite(record, text)
+    out = find_cite(record, text, marks=marks, name=name)
     out.pop("from")
     out.pop("ch")
     out.pop("claim_spans", None)
@@ -403,14 +457,14 @@ def locate(record, text):
     return out
 
 
-def editor_place(record, text, sha):
+def editor_place(record, text, sha, marks=None):
     """Where the editor draws `record`'s icon in `text`, the file as it is on disk
     now (blob id `sha`): {"sha", "rule", "line" (1-based), "from", "ch", "key_index" (the
     key's place in the \\cite's key list), "claim_spans"
     (rule a: _claim_spans, where the claim stands; the page tells while the text is
     edited whether it still does), "stale", "stale_reason"}, line and ch None for rule c. The page draws it only while its
     copy of the file is exactly that blob."""
-    out = find_cite(record, text, "disk")
+    out = find_cite(record, text, "disk", marks, record.get("file"))
     return {"sha": sha, "rule": out["rule"], "line": out["line"], "from": out["from"], "ch": out["ch"],
             "key_index": out["cite"]["key_index"] if out["cite"] else None,
             "claim_spans": out.get("claim_spans", []), "stale": out["stale"], "stale_reason": out["stale_reason"]}
@@ -433,13 +487,15 @@ def pdf_reason(c, editor):
     return c.get("stale_reason")
 
 
-def load(path, files, read_source, project_root=None, latex_root=None, marks=None, read_editor=None):
+def load(path, files, read_source, project_root=None, latex_root=None, marks=None, read_editor=None,
+         followed=None):
     """Read grounding.json at `path` (None or missing: empty) and place every
     record in the sources: `read_source(name)` -> text or None. `marks` (the
     bundle's citemarks.json) gives each record `at`: where its \\cite is typeset.
     `read_editor(name)` -> (text, blob sha) or None: the file as the editor shows
     it (the server: on disk now), each record's `editor` placed in it; default
-    the sources' text."""
+    the sources' text. `followed` (a Marks): the anchors are followed through the edit journal
+    (find_cite); the caller saves it."""
     on_disk = read_editor is not None   # else the editor's place is the sources' own: no PDF-side rewording
     if read_editor is None:
         def read_editor(name):
@@ -474,11 +530,12 @@ def load(path, files, read_source, project_root=None, latex_root=None, marks=Non
         item["anchor"] = record.get("anchor") or ""
         name = _source_name(str(record["file"]), files, project_root, latex_root)
         item["file"] = name or str(record["file"])
-        item.update(locate(record, read_source(name) if name else None))
+        item.update(locate(record, read_source(name) if name else None, followed, name))
         item["at"] = [{k: m[k] for k in ("page", "x", "y", "size")}
                       for m in where.get((item["file"], item["line"], item["cite"]["nth"]), [])] if item.get("cite") else []
         shown = read_editor(name) if name else None
-        item["editor"] = editor_place(record, shown[0], shown[1]) if shown else editor_place(record, None, None)
+        item["editor"] = editor_place(dict(record, file=item["file"]), shown[0], shown[1],
+                                      followed if on_disk else None) if shown else editor_place(record, None, None)
         if on_disk:
             item["stale_reason"] = pdf_reason(item, item["editor"])
         out["citations"].append(item)
@@ -540,25 +597,25 @@ def roots(project):
     return [project.get("writing_root"), _git_top(latex_root) if os.path.isdir(latex_root) else None, latex_root]
 
 
-def place(path, project, files, read_source, marks=None, read_editor=None):
+def place(path, project, files, read_source, marks=None, read_editor=None, followed=None):
     """load() the records at `path` (the project's grounding.json, or None)
     with its project root, and the bundle's unchecked citations (unchecked_pdf).
     Raises GroundingError on a broken file."""
     data = empty() if not path else load(
         path, files, read_source, project_root=os.path.dirname(os.path.dirname(path)),
-        latex_root=project["latex_root"], marks=marks, read_editor=read_editor)
+        latex_root=project["latex_root"], marks=marks, read_editor=read_editor, followed=followed)
     data["unchecked"] = {"pdf": unchecked_pdf(data, files, read_source, marks), "editor": []}
     data["titles"] = bib_titles(files, read_source)
     return data
 
 
-def read(project, files, read_source, say=lambda text: None, marks=None):
+def read(project, files, read_source, say=lambda text: None, marks=None, followed=None):
     """The project's grounding records for the bundle. The project root is the
     first of roots(project) that has cited_papers/grounding.json. A broken
     file is a warning."""
     path = find_file(roots(project))
     try:
-        data = place(path, project, files, read_source, marks)
+        data = place(path, project, files, read_source, marks, followed=followed)
     except GroundingError as error:
         say("warning: grounding records skipped: {}".format(error))
         data = empty()
