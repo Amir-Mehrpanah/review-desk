@@ -268,6 +268,8 @@ class Places:
         now = anchor_mod.text_id(text)
         if record["base"] == now:
             return record["start"], record["end"]
+        # a write the desk did not see is journaled first, so the chain holds (as Store.locate)
+        self.journal.reconcile(record["file"], text, base=record["base"])
         chain = self.journal.chain(record["file"], record["base"], now)
         return None if chain is None else journal_mod.map_through(record["start"], record["end"], chain)
 
@@ -320,6 +322,7 @@ class Places:
             return "lost", "deleted"
         new = dict(record, base=anchor_mod.text_id(text), start=mapped[0], end=mapped[1])
         if new != self.records.get(key):
+            self.journal.put_blob(text)  # the base text, so a later unseen write can be diffed from it
             self.records[key] = new
             self.dirty = True
         return mapped

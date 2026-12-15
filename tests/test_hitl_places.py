@@ -67,10 +67,20 @@ class PlacesTest(unittest.TestCase):
 
     def test_stored_position_never_searches(self):
         self.resolve()
-        # the text changes with no journal entry: no chain, so lost, and the words are not searched
+        # the text changes with no journal entry and the base text is not kept: no chain, so lost,
+        # and the words are not searched
+        os.remove(os.path.join(self.journal.dir, "blobs", anchor.text_id(OLD)))
         self.text = "x\n" + OLD
         place = self.resolve()
         self.assertEqual((place["how"], place["anchor_status"]), ("lost", "no recorded edits"))
+
+    def test_external_write_keeps_place_on_new_text(self):
+        # the file is written directly (no journal entry): one word inside the place changes
+        self.text = OLD.replace("Papers", "papers")
+        place = self.resolve()
+        self.assertEqual((place["how"], place["lines"]), ("anchor", [3, 3]))
+        self.assertEqual(self.covered(place), "With papers we answer this.")
+        self.assertEqual(self.journal.entries("a.tex")[-1]["by"], {"kind": "external"})
 
     def test_changed_anchor_string_searches_again(self):
         self.text = OLD.replace(ANCHOR, "Other words here.")
