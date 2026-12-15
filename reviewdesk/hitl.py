@@ -33,6 +33,7 @@ import os
 import re
 
 from . import anchor as anchor_mod
+from . import follow
 from . import journal as journal_mod
 from . import util
 
@@ -233,99 +234,18 @@ def _derive(item):
     item["pages"] = [min(pages), max(pages)] if pages else None
 
 
-class Places:
+class Places(follow.Followed):
     """The resolved positions of the hitl places, kept in <data>/review/<project>/hitl-places.json:
-    {"<item id>#<place index>": {file, base, start, end, anchor, lost?}}. `base` is the blob id of
-    the file text the character range [start, end) is in; later the range follows the text through
-    the edit journal (journal.map_through), exactly as a comment anchor does. A record is made by
-    one verbatim search of the anchor (in the current text, or failing that in a version the
-    journal recorded, which is then carried to the current text); after that nothing is searched
-    while the anchor string of the hitl file stays the same."""
+    {"<item id>#<place index>": {file, base, start, end, anchor, lost?}} (follow.Followed: found by
+    one verbatim search of the anchor, then followed through the edit journal)."""
 
-    def __init__(self, data_dir, project):
-        self.journal = journal_mod.Journal(data_dir, util.safe_name(project))
-        self.root = self.journal.dir
-        self.path = os.path.join(self.root, "hitl-places.json")
-        self.records = util.read_json(self.path, {})
-        self.dirty = False
-
-    def save(self):
-        if self.dirty:
-            os.makedirs(self.root, exist_ok=True)
-            util.write_json(self.path, self.records)
-            self.dirty = False
-
-    def _blob(self, sha):
-        try:
-            with open(os.path.join(self.root, "blobs", sha), encoding="utf-8", newline="") as handle:
-                return handle.read()
-        except FileNotFoundError:
-            return None
-
-    def _carry(self, record, text):
-        """(start, end) of the record's range in `text`, journal.DELETED, or None (no recorded
-        edits lead from its version to `text`)."""
-        now = anchor_mod.text_id(text)
-        if record["base"] == now:
-            return record["start"], record["end"]
-        # a write the desk did not see is journaled first, so the chain holds (as Store.locate)
-        self.journal.reconcile(record["file"], text, base=record["base"])
-        chain = self.journal.chain(record["file"], record["base"], now)
-        return None if chain is None else journal_mod.map_through(record["start"], record["end"], chain)
-
-    def _recover(self, file, words, text):
-        """A record from the newest recorded version of `file` that holds `words` exactly once and
-        leads through the journal to `text` with some of the range surviving; else None."""
-        seen = set()
-        for entry in reversed(self.journal.entries(file)):
-            sha = entry["before"]
-            if sha in seen:
-                continue
-            seen.add(sha)
-            old = self._blob(sha)
-            if old is None or old.count(words) != 1:
-                continue
-            at = old.find(words)
-            record = {"file": file, "base": sha, "start": at, "end": at + len(words), "anchor": words}
-            mapped = self._carry(record, text)
-            if mapped is not None and mapped != journal_mod.DELETED:
-                return record
-        return None
+    NAME = "hitl-places.json"
 
     def locate(self, item_id, index, place, text):
         """(start, end) of the place in `text`, or ("lost", why); keeps the record."""
-        key = "{}#{}".format(item_id, index)
-        words = place["anchor"]
-        record = self.records.get(key)
-        if record and (record.get("anchor") != words or record.get("file") != place["file"]):
-            record = None
-        if record is None:
-            hits = text.count(words)
-            if hits == 1:
-                at = text.find(words)
-                record = {"file": place["file"], "base": anchor_mod.text_id(text), "start": at,
-                          "end": at + len(words), "anchor": words}
-            elif hits == 0:
-                record = self._recover(place["file"], words, text)
-            if record is None:
-                self.records.pop(key, None)
-                self.dirty = True
-                return "lost", "not found" if not hits else "ambiguous"
-        elif record.get("lost"):
-            return "lost", "deleted"
-        mapped = self._carry(record, text)
-        if mapped is None:
-            return "lost", "no recorded edits"
-        if mapped == journal_mod.DELETED:
-            self.records[key] = dict(record, lost=True)
-            self.dirty = True
-            return "lost", "deleted"
-        new = dict(record, base=anchor_mod.text_id(text), start=mapped[0], end=mapped[1])
-        if new != self.records.get(key):
-            self.journal.put_blob(text)  # the base text, so a later unseen write can be diffed from it
-            self.records[key] = new
-            self.dirty = True
-        return mapped
+        return self.follow("{}#{}".format(item_id, index), place["file"], place["anchor"], text,
+                           reconcile=True)
+
 
 
 def resolve(data, read_source, places=None):
