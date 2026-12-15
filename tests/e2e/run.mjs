@@ -1705,8 +1705,10 @@ section('grounding', 'citation grounding icons, popovers, live updates and reque
     fs.writeFileSync(srcFile, twice);
     const em2 = await edWait({ text: twice, n: 2, stale: 'false' });
     const pdfStill = await page.evaluate((sel) => !!document.querySelector(sel), pdfIconSel(g.page, '[data-verdict="grounded"]'));
-    check('grounding: the key cited twice in the file on disk: no verdict anywhere in the editor (never a guessed place), both \\cites not checked; the PDF keeps its own',
-      em2.length === 2 && em2.every((m) => m.state === 'unchecked' && m.stale === 'false') && pdfStill, JSON.stringify([em2, pdfStill]));
+    // the mark is followed through the journal, not searched again: the \\cite it followed stays its place
+    // (not checked, the sentence changed), the new one is no place of the record; the PDF keeps its own
+    check('grounding: the key cited twice in the file on disk: the followed \\cite stays the record\'s place (not checked, stale), the added one is not checked; the PDF keeps its own',
+      em2.length === 2 && em2.every((m) => m.state === 'unchecked') && em2[0].stale === 'true' && em2[1].stale === 'false' && pdfStill, JSON.stringify([em2, pdfStill]));
     fs.writeFileSync(srcFile, srcText);
     const em3 = await edWait({ text: srcText, n: 1, stale: 'false' });
     check('grounding: the file restored on disk: the verdict icon is back after the anchor\'s \\cite',

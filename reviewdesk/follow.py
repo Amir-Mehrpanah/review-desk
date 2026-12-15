@@ -14,6 +14,9 @@ from . import journal as journal_mod
 from . import util
 
 
+KNOWN = 12   # texts kept per record with the range placed in each
+
+
 def _verbatim(text, words):
     """The spans of the non-overlapping verbatim occurrences of `words` in `text` (as str.count)."""
     out, at = [], text.find(words) if words else -1
@@ -60,6 +63,8 @@ class Followed:
         now = anchor_mod.text_id(text)
         if record["base"] == now:
             return record["start"], record["end"]
+        if now in record.get("known", {}):   # this exact text had the range placed: no mapping can improve on it
+            return tuple(record["known"][now])
         if reconcile:
             self.journal.reconcile(record["file"], text, base=record["base"])
         chain = self.journal.chain(record["file"], record["base"], now)
@@ -107,7 +112,7 @@ class Followed:
                 self.records.pop(key, None)
                 self.dirty = True
                 return "lost", "not found" if not hits else "ambiguous"
-        elif record.get("lost"):
+        elif record.get("lost") and anchor_mod.text_id(text) not in record.get("known", {}):
             return "lost", "deleted"
         mapped = self._carry(record, text, reconcile)
         if mapped is None:
@@ -116,7 +121,15 @@ class Followed:
             self.records[key] = dict(record, lost=True)
             self.dirty = True
             return "lost", "deleted"
-        new = dict(record, base=anchor_mod.text_id(text), start=mapped[0], end=mapped[1])
+        now = anchor_mod.text_id(text)
+        known = dict(record.get("known", {}))   # the ranges placed in the texts met, newest last
+        known.pop(record["base"], None)
+        known[record["base"]] = [record["start"], record["end"]]
+        known.pop(now, None)
+        known[now] = [mapped[0], mapped[1]]
+        new = dict(record, base=now, start=mapped[0], end=mapped[1],
+                   known=dict(list(known.items())[-KNOWN:]))
+        new.pop("lost", None)
         if new != self.records.get(key):
             if reconcile:
                 self.journal.put_blob(text)
