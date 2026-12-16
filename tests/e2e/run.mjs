@@ -914,8 +914,10 @@ section('requests', 'a source comment with @claude: its request chip queued, cla
     (await page.textContent('#detail .request-chip.queued').catch(() => '')).includes('queued — waiting for Claude'));
   execFileSync(cli, ['--data', args.data, 'queue', 'claim', args.project, mine.id, 'reading the plan']);
   await page.waitForSelector('#detail .request-chip.working', { timeout: 15000 }).catch(() => {});
-  check('request chip: after `queue claim` the page shows "Claude is working…" with the note and a spinner, without reload',
-    (await page.textContent('#detail .request-chip.working').catch(() => '')).includes('Claude is working…') &&
+  check('request chip: after `queue claim` the page shows the note and a labelled spinner, no "Claude is working" text, without reload',
+    (await page.textContent('#detail .request-chip.working').catch(() => '')).includes('reading the plan') &&
+    (await page.locator('#detail .request-chip.working .spinner[aria-label="Claude is working"]').count()) === 1 &&
+    !(await page.textContent('#detail .request-chip.working')).includes('Claude is working') &&
     (await page.textContent('#detail .request-chip.working')).includes('reading the plan') &&
     (await page.locator('#detail .request-chip.working .spinner').count()) === 1);
   await page.waitForFunction((id) => document.querySelector(`.CodeMirror .rd-cmt.working[data-thread="${id}"]`) && document.querySelector(`.thread-row[data-id="${id}"] .chip.note.working`), mine.id, { timeout: 15000 }).catch(() => {});
@@ -1247,19 +1249,19 @@ store.Store(sys.argv[2], sys.argv[3]).reply(sys.argv[4], sys.argv[5], "@claude o
     step('Read the plan again');
     const chipSel = `#detail .thread[data-thread="${mine.id}"] .request-chip`;
     await page.waitForSelector(`${chipSel}.working .request-step`, { timeout: 15000 }).catch(() => {});
-    // Stop: at the end of the "Claude is working…" line (the step below it), red (--err)
+    // Stop: at the end of the spinner line (the step below it), red (--err)
     const look = await page.evaluate((sel) => {
-      const chip = document.querySelector(sel), stop = chip.querySelector('.request-stop'), label = chip.querySelector('.request-line > span:not(.spinner)');
+      const chip = document.querySelector(sel), stop = chip.querySelector('.request-stop'), label = chip.querySelector('.request-line > .spinner');
       const probe = document.createElement('span'); probe.style.color = 'var(--err)'; document.body.append(probe);
       const err = getComputedStyle(probe).color; probe.remove();
       const s = stop.getBoundingClientRect(), l = label.getBoundingClientRect(), c = chip.getBoundingClientRect(), st = chip.querySelector('.request-step').getBoundingClientRect();
       const d = chip.querySelector('.request-details').getBoundingClientRect();
-      return { label: label.textContent, sameLine: Math.abs((s.top + s.bottom) / 2 - (l.top + l.bottom) / 2) < 4, atEnd: c.right - s.right < 16,
+      return { label: 'spinner', sameLine: Math.abs((s.top + s.bottom) / 2 - (l.top + l.bottom) / 2) < 4, atEnd: c.right - s.right < 16,
         detailsBefore: Math.abs((d.top + d.bottom) / 2 - (s.top + s.bottom) / 2) < 4 && d.right <= s.left,
         stepBelow: st.top >= s.bottom - 2, red: getComputedStyle(stop).color === err && getComputedStyle(stop).borderTopColor === err };
     }, chipSel);
-    check('request chip: Stop sits at the end of the "Claude is working…" line, Details just before it, the step below, and Stop is red',
-      look.label === 'Claude is working…' && look.sameLine && look.atEnd && look.detailsBefore && look.stepBelow && look.red, JSON.stringify(look));
+    check('request chip: Stop sits at the end of the spinner line, Details just before it, the step below, and Stop is red',
+      look.label === 'spinner' && look.sameLine && look.atEnd && look.detailsBefore && look.stepBelow && look.red, JSON.stringify(look));
     await page.click(`${chipSel} .request-stop`);
     const question = await page.textContent(`${chipSel} .request-confirm`).catch(() => '');
     await page.click(`${chipSel} .request-confirm button.cancel`);

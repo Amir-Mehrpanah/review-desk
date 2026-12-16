@@ -131,6 +131,9 @@ def anchor_label(anchor, ctx):
     return "?"
 
 
+SPINNER = '<span class="spinner" role="img" aria-label="Claude is working" title="Claude is working"></span>'
+
+
 def request_label(request):
     if request["state"] == "working":
         return "Claude is working…" + (" " + request["note"] if request.get("note") else "") + \
@@ -154,7 +157,7 @@ def unread(thread, user, reads):
 
 def comment_chip(threads, ctx):
     """The unread replies over the open `threads` for the viewer (ctx.user), yellow; blue while
-    Claude works on a request in one of them, then "…" when none is unread; "" otherwise."""
+    Claude works on a request in one of them, then a spinner after the count (alone when none is unread); "" otherwise."""
     mine = [t for t in threads if t["status"] == "open"]
     count = sum(unread(t, ctx.user, ctx.reads) for t in mine)
     working = any((t.get("request") or {}).get("state") == "working" for t in mine)
@@ -163,7 +166,7 @@ def comment_chip(threads, ctx):
     return '<span{}>{}</span>'.format(
         attrs(class_="chip note" + (" working" if working else ""),
               title="Claude is working" if working else "{} unread repl{}".format(count, "y" if count == 1 else "ies")),
-        count or "…")
+        "{}{}".format(count or "", SPINNER if working else ""))
 
 
 def badge():
@@ -366,8 +369,7 @@ def request_chip(t, ctx, steps=None):
     its last steps newest first; Stop asks first, in the chip."""
     r, tid = t["request"], t["id"]
     working = r["state"] == "working"
-    line = ['<span class="spinner" aria-hidden="true"></span>' if working else "",
-            "<span>{}</span>".format("Claude is working…" if working else "queued — waiting for Claude")]
+    line = [SPINNER if working else "<span>queued — waiting for Claude</span>"]
     if working and r.get("note"):
         line.append('<span class="request-note">{}</span>'.format(esc(r["note"])))
     if r.get("time"):

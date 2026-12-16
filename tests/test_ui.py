@@ -209,7 +209,8 @@ class UiTest(unittest.TestCase):
         st.claim(tid, "reading")
         st.step(tid, [e["message"] for e in st.queue() if e["thread"] == tid], "Read intro.tex")
         html = ann.html("/api/p/demo/ui/thread/{}?poll=900".format(tid))[1]
-        self.assertIn("Claude is working…", html)
+        self.assertIn('class="spinner"', html)
+        self.assertNotIn("Claude is working…", html)
         self.assertIn('<span class="request-step-text">Read intro.tex</span>', html)
         self.assertIn("<ol class=\"request-activity\"", html)
         self.assertIn('hx-trigger="every 900ms, desk-refresh"', html)

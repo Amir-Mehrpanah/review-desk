@@ -123,7 +123,8 @@ class ListTest(unittest.TestCase):
         blue = render.comment_chip([work], ctx())
         self.assertIn('class="chip note working"', blue)
         self.assertIn('title="Claude is working"', blue)
-        self.assertIn(">…<", blue)
+        self.assertIn('class="spinner"', blue)
+        self.assertNotIn("…", blue)
         work["messages"].append({"id": "m2", "author": "Claude", "time": "t", "text": "x"})
         self.assertIn(">1<", render.comment_chip([work], ctx()))
         before = render.comments_list([work], ctx())[1]
@@ -201,7 +202,8 @@ class DetailTest(unittest.TestCase):
         steps = [{"time": "2026-12-01T10:00:30Z", "text": "List files"}, {"time": "2026-12-01T10:01:00Z", "text": "Read a.tex"},
                  {"time": "soon", "text": "Odd"}, {"id": "x"}]
         html = render.thread_view(working, ctx(), steps)[0]
-        self.assertIn("Claude is working…", html)
+        self.assertIn('class="spinner"', html)
+        self.assertNotIn("Claude is working…", html)
         self.assertIn('<span class="request-step-text">Read a.tex</span>', html)
         self.assertEqual(re.findall(r"<li>.*?<span>(.*?)</span></li>", html), ["Odd", "Read a.tex", "List files"])
         self.assertEqual(html.count("<time "), 2)                         # no time it cannot read

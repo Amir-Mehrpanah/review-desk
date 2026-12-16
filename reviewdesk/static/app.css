@@ -193,10 +193,11 @@ details[open] > .tree-dir .twist::before { content: '▾'; }
 .request-chip .request-activity li { display: flex; gap: 6px; min-width: 0; }
 .request-chip .request-activity time { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
 .request-chip .request-activity span { overflow-wrap: anywhere; min-width: 0; }
-.request-chip .spinner { width: 10px; height: 10px; border-radius: 50%; border: 2px solid currentColor;
+.request-chip .spinner, .chip .spinner { display: inline-block; vertical-align: -1px; width: 10px; height: 10px; border-radius: 50%; border: 2px solid currentColor;
   border-right-color: transparent; animation: rd-spin 0.9s linear infinite; }
+.chip .spinner { width: 8px; height: 8px; }
 @keyframes rd-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .request-chip .spinner { animation: none; opacity: 0.6; } }
+@media (prefers-reduced-motion: reduce) { .request-chip .spinner, .chip .spinner { animation: none; opacity: 0.6; } }
 .thread-row.resolved .row-title { color: var(--muted); }
 .section-head { padding: 6px 8px 3px; font-weight: 600; background: var(--hover); border-bottom: 1px solid var(--line); }
 /* plan markers: an unplanned paragraph under its section's node, with its Add node button */
